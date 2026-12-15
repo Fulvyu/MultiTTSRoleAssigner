@@ -1,0 +1,154 @@
+package com.multitts.assigner.data.db
+
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RoomDatabase
+import androidx.room.Transaction
+import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface BookDao {
+    @Query("SELECT * FROM books ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<BookProjectEntity>>
+
+    @Query("SELECT * FROM books WHERE id = :bookId")
+    fun observeById(bookId: Long): Flow<BookProjectEntity?>
+
+    @Query("SELECT * FROM books WHERE id = :bookId")
+    suspend fun getById(bookId: Long): BookProjectEntity?
+
+    @Insert
+    suspend fun insert(book: BookProjectEntity): Long
+
+    @Update
+    suspend fun update(book: BookProjectEntity)
+
+    @Query("DELETE FROM books WHERE id = :bookId")
+    suspend fun deleteById(bookId: Long)
+}
+
+@Dao
+interface RoleDao {
+    @Query("SELECT * FROM roles WHERE bookId = :bookId ORDER BY isHidden ASC, dialogueCount DESC, totalCount DESC, name ASC")
+    fun observeByBook(bookId: Long): Flow<List<CharacterRoleEntity>>
+
+    @Query("SELECT * FROM roles WHERE bookId = :bookId")
+    suspend fun getByBook(bookId: Long): List<CharacterRoleEntity>
+
+    @Query("SELECT * FROM roles WHERE id = :roleId")
+    suspend fun getById(roleId: Long): CharacterRoleEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(roles: List<CharacterRoleEntity>)
+
+    @Update
+    suspend fun update(role: CharacterRoleEntity)
+
+    @Query("DELETE FROM roles WHERE id = :roleId")
+    suspend fun deleteById(roleId: Long)
+
+    @Query("DELETE FROM roles WHERE bookId = :bookId")
+    suspend fun deleteByBook(bookId: Long)
+
+    @Transaction
+    suspend fun replaceBookRoles(bookId: Long, roles: List<CharacterRoleEntity>) {
+        deleteByBook(bookId)
+        insertAll(roles)
+    }
+}
+
+@Dao
+interface VoiceDao {
+    @Query(
+        "SELECT * FROM voices ORDER BY isPinned DESC, " +
+            "CASE WHEN customOrder >= 0 THEN 0 ELSE 1 END ASC, " +
+            "customOrder ASC, naturalnessScore DESC, id ASC"
+    )
+    fun observeAll(): Flow<List<VoiceProfileEntity>>
+
+    @Query("SELECT * FROM voices")
+    suspend fun getAll(): List<VoiceProfileEntity>
+
+    @Query("SELECT COUNT(*) FROM voices")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(voices: List<VoiceProfileEntity>)
+
+    @Query("UPDATE voices SET isPinned = :pinned, isBlacklisted = CASE WHEN :pinned THEN 0 ELSE isBlacklisted END WHERE id = :id")
+    suspend fun setPinned(id: String, pinned: Boolean)
+
+    @Query("UPDATE voices SET isBlacklisted = :blacklisted, isPinned = CASE WHEN :blacklisted THEN 0 ELSE isPinned END WHERE id = :id")
+    suspend fun setBlacklisted(id: String, blacklisted: Boolean)
+
+    @Query("UPDATE voices SET isNarratorExcluded = :excluded WHERE id = :id")
+    suspend fun setNarratorExcluded(id: String, excluded: Boolean)
+
+    @Query("UPDATE voices SET customOrder = :order WHERE id = :id")
+    suspend fun setCustomOrder(id: String, order: Int)
+
+    @Query("UPDATE voices SET customOrder = -1 WHERE pool = :pool")
+    suspend fun resetPoolOrder(pool: String)
+
+    @Transaction
+    suspend fun updatePoolOrders(orderedVoiceIds: List<String>) {
+        orderedVoiceIds.forEachIndexed { idx, id ->
+            setCustomOrder(id, idx)
+        }
+    }
+
+    @Query("SELECT * FROM engines ORDER BY voiceCount DESC")
+    fun observeEngines(): Flow<List<EngineStateEntity>>
+
+    @Query("SELECT * FROM engines")
+    suspend fun getEngines(): List<EngineStateEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEngines(engines: List<EngineStateEntity>)
+
+    @Query("UPDATE engines SET isEnabled = :enabled WHERE engineCode = :code")
+    suspend fun setEngineEnabled(code: String, enabled: Boolean)
+
+    @Query("DELETE FROM voices WHERE engineCode = :engineCode AND isCustomImported = 1")
+    suspend fun deleteCustomVoicesByEngine(engineCode: String): Int
+
+    @Query("DELETE FROM engines WHERE engineCode = :engineCode")
+    suspend fun deleteEngine(engineCode: String)
+}
+
+@Database(
+    entities = [
+        BookProjectEntity::class,
+        CharacterRoleEntity::class,
+        VoiceProfileEntity::class,
+        EngineStateEntity::class
+    ],
+    version = 3,
+    exportSchema = false
+)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun bookDao(): BookDao
+    abstract fun roleDao(): RoleDao
+    abstract fun voiceDao(): VoiceDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voices ADD COLUMN customOrder INTEGER NOT NULL DEFAULT -1")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE roles ADD COLUMN firstPos INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE roles ADD COLUMN lastPos INTEGER NOT NULL DEFAULT -1")
+            }
+        }
+    }
+}

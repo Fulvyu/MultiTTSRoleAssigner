@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 耳机与音轨书本造型矢量图标 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,46c0,-11.05 8.95,-20 20,-20s20,8.95 20,20v6h-5v-6c0,-8.28 -6.72,-15 -15,-15s-15,6.72 -15,15v6h-5V46z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,52c0,-2.21 1.79,-4 4,-4h4v18h-4c-2.21,0 -4,-1.79 -4,-4V52zM70,48h4c2.21,0 4,1.79 4,4v10c0,2.21 -1.79,4 -4,4h-4V48z" />
+    <path
+        android:fillColor="#E0E7FF"
+        android:pathData="M45,56h4v18h-4zM52,50h4v26h-4zM59,58h4v14h-4z" />
+</vector>

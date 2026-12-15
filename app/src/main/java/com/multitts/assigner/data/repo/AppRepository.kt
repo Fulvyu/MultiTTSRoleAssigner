@@ -1,0 +1,715 @@
+package com.multitts.assigner.data.repo
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.multitts.assigner.data.db.AppDatabase
+import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.db.CharacterRoleEntity
+import com.multitts.assigner.data.db.EngineStateEntity
+import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.AssignOptions
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.RoleItem
+import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.data.model.ScanProgress
+import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.VoiceCatalogFile
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.engine.DialogueScanner
+import com.multitts.assigner.engine.LlmRefiner
+import com.multitts.assigner.engine.MultiTtsExporter
+import com.multitts.assigner.engine.NerModelData
+import com.multitts.assigner.engine.OnnxBertNer
+import com.multitts.assigner.engine.TextExtractor
+import com.multitts.assigner.engine.VoiceAssigner
+import com.multitts.assigner.engine.VoicePackImporter
+import com.multitts.assigner.engine.VoiceTierResolver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
+
+/**
+ * 应用业务仓库：协调文本扫描、音色库持久化、书籍项目管理、增量更新、AI 精修与 MultiTTS Zip 导出。
+ */
+class AppRepository(
+    private val context: Context,
+    private val db: AppDatabase,
+    val settingsStore: SettingsStore
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private var cachedNerModel: NerModelData? = null
+    @Volatile
+    private var cachedOnnxNer: OnnxBertNer? = null
+    private val onnxInitLock = Any()
+
+    fun observeBooks(): Flow<List<BookProjectEntity>> = db.bookDao().observeAll()
+
+    fun observeBook(bookId: Long): Flow<BookProjectEntity?> = db.bookDao().observeById(bookId)
+
+    fun observeRoles(bookId: Long): Flow<List<RoleItem>> =
+        db.roleDao().observeByBook(bookId).map { list -> list.map { it.toDomain() } }
+
+    fun observeVoices(): Flow<List<VoiceProfileEntity>> = db.voiceDao().observeAll()
+
+    fun observeEngines(): Flow<List<EngineStateEntity>> = db.voiceDao().observeEngines()
+
+    suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
+        if (db.voiceDao().count() > 0) return@withContext
+        val catalogText = context.assets.open("voice_catalog.json")
+            .bufferedReader(StandardCharsets.UTF_8)
+            .use { it.readText() }
+        val catalog = json.decodeFromString<VoiceCatalogFile>(catalogText)
+        val entities = catalog.voices.map { VoiceProfileEntity.fromProfile(it) }
+        db.voiceDao().insertAll(entities)
+
+        val engines = catalog.voices.groupBy { it.engineCode }.map { (code, list) ->
+            EngineStateEntity(
+                engineCode = code,
+                engineName = list.first().engineName,
+                isEnabled = true,
+                voiceCount = list.size
+            )
+        }
+        db.voiceDao().insertEngines(engines)
+    }
+
+    private fun getNerModel(): NerModelData {
+        cachedNerModel?.let { return it }
+        val loaded = context.assets.open("ner_model.json").use { NerModelData.load(it) }
+        cachedNerModel = loaded
+        return loaded
+    }
+
+    /**
+     * 懒加载并复用 12 层中文 RoBERTa-base ONNX 模型（首次使用流式解压到 filesDir 以启用 mmap）。
+     */
+    private fun getOrInitOnnxNer(onProgress: (ScanProgress) -> Unit): OnnxBertNer {
+        cachedOnnxNer?.let { return it }
+        synchronized(onnxInitLock) {
+            cachedOnnxNer?.let { return it }
+            val modelDir = File(context.filesDir, "models").apply { mkdirs() }
+            val modelFile = File(modelDir, "model.int8.onnx")
+            val assetSize = runCatching {
+                context.assets.openFd("ner/model.int8.onnx").use { it.length }
+            }.getOrDefault(-1L)
+
+            if (!modelFile.exists() || (assetSize > 0 && modelFile.length() != assetSize)) {
+                onProgress(
+                    ScanProgress(
+                        stage = "初始化 12 层深度学习模型",
+                        progress = 0.03f,
+                        detail = "首次加载正在准备本地神经网络权重 (~98MB)..."
+                    )
+                )
+                val tmp = File(modelDir, "model.int8.onnx.tmp")
+                context.assets.open("ner/model.int8.onnx").use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                }
+                if (modelFile.exists()) modelFile.delete()
+                tmp.renameTo(modelFile)
+            }
+
+            onProgress(
+                ScanProgress(
+                    stage = "加载 12 层中文 NER 引擎",
+                    progress = 0.05f,
+                    detail = "正在构建推理会话..."
+                )
+            )
+            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+            val created = context.assets.open("ner/vocab.txt").use { vocab ->
+                context.assets.open("ner/config.json").use { cfg ->
+                    context.assets.open("ner/common_bigrams.txt").use { bigrams ->
+                        OnnxBertNer(
+                            modelFilePath = modelFile.absolutePath,
+                            vocabStream = vocab,
+                            configStream = cfg,
+                            auxModel = getNerModel(),
+                            numThreads = threads,
+                            commonBigramsStream = bigrams
+                        )
+                    }
+                }
+            }
+            cachedOnnxNer = created
+            return created
+        }
+    }
+
+    /**
+     * 导入 TXT 或 EPUB 文件：扫描人物对话与出场频次，并在本地库中保存/更新独立书籍工程与分配结果。
+     * @param existingBookId 非空时表示对同一本书进行增量更新章节（保留已有角色锁定或旧配音，只给新角色分配新音色）。
+     */
+    suspend fun importAndAnalyzeBook(
+        uri: Uri,
+        existingBookId: Long? = null,
+        scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (ScanProgress) -> Unit
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSeeded()
+            val fileName = resolveDisplayName(uri)
+            val baseBookTitle = fileName
+                .substringBeforeLast('.')
+                .trim()
+                .ifEmpty { "未命名小说" }
+
+            val bertNer = getOrInitOnnxNer(onProgress)
+            onProgress(ScanProgress("读取文本文件", 0.07f, "正在解析 $fileName"))
+
+            val tmpFile = File.createTempFile("scan_para_", ".txt", context.cacheDir)
+            try {
+                var paragraphCount = 0
+                val (totalChars, formatLabel) = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    tmpFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                        TextExtractor.extract(fileName, stream) { para ->
+                            writer.write(para)
+                            writer.newLine()
+                            paragraphCount++
+                        }
+                    }
+                } ?: throw IllegalStateException("无法打开所选文件")
+
+                if (totalChars == 0L || paragraphCount == 0) {
+                    throw IllegalStateException("文件中未提取到有效正文内容")
+                }
+
+                val scanner = DialogueScanner(getNerModel(), bertNer)
+                val candidates = scanner.scanParagraphFile(
+                    tempParagraphFile = tmpFile,
+                    totalParagraphs = paragraphCount,
+                    scanMode = scanMode,
+                    isCancelled = isCancelled
+                ) { p ->
+                    onProgress(
+                        ScanProgress(
+                            stage = p.stage,
+                            progress = 0.08f + p.progress * 0.84f,
+                            detail = p.detail,
+                            discoveredRoles = p.discoveredRoles,
+                            canStopEarly = p.canStopEarly
+                        )
+                    )
+                }
+
+                onProgress(ScanProgress("智能顺延分配音色", 0.94f, "正在按拟人度分池匹配音色", candidates.size))
+
+                val existingBook = existingBookId?.let { db.bookDao().getById(it) }
+                val existingRoles = if (existingBook != null) {
+                    db.roleDao().getByBook(existingBook.id).map { it.toDomain() }
+                } else {
+                    emptyList()
+                }
+                val existingByName = existingRoles.associateBy { it.name }
+                val existingByAlias = HashMap<String, RoleItem>()
+                existingRoles.forEach { r -> r.aliases.forEach { a -> existingByAlias[a] = r } }
+
+                val settings = settingsStore.settings.value
+                val rawRoles = candidates.map { cand ->
+                    val prev = existingByName[cand.name] ?: existingByAlias[cand.name]
+                    if (prev != null) {
+                        val (mergedFirst, mergedLast) = mergeBounds(
+                            prev.firstPos, prev.lastPos,
+                            cand.firstPos, cand.lastPos
+                        )
+                        // 追更增量时保留老角色的性别/年龄修正、别名、隐藏状态以及已配音色并临时锁定以防撞车重配
+                        prev.copy(
+                            dialogueCount = maxOf(cand.dialogueCount, prev.dialogueCount),
+                            totalCount = maxOf(cand.totalCount, prev.totalCount),
+                            sampleContexts = if (cand.sampleContexts.isNotEmpty()) cand.sampleContexts else prev.sampleContexts,
+                            isLocked = prev.isLocked || !prev.speakerId.isNullOrBlank(),
+                            firstPos = mergedFirst,
+                            lastPos = mergedLast
+                        )
+                    } else {
+                        RoleItem(
+                            name = cand.name,
+                            aliases = cand.aliases,
+                            dialogueCount = cand.dialogueCount,
+                            totalCount = cand.totalCount,
+                            gender = cand.gender,
+                            ageGroup = cand.ageGroup,
+                            sampleContexts = cand.sampleContexts,
+                            firstPos = cand.firstPos,
+                            lastPos = cand.lastPos
+                        )
+                    }
+                }
+
+                val assignResult = runAssignmentInternal(
+                    roles = rawRoles,
+                    options = buildOptionsForBook(existingBook, settings, totalCharsOverride = totalChars)
+                )
+
+                // 如果刚才为了保留追更旧角色临时设为锁定，对于此前未锁定的旧角色保持原 isLocked 状态即可
+                val finalRoles = assignResult.roles.map { r ->
+                    val prev = existingByName[r.name] ?: existingByAlias[r.name]
+                    if (prev != null) r.copy(isLocked = prev.isLocked) else r
+                }
+
+                val now = System.currentTimeMillis()
+                val bookId = if (existingBook != null) {
+                    db.bookDao().update(
+                        existingBook.copy(
+                            fileName = fileName,
+                            format = formatLabel,
+                            totalChars = totalChars,
+                            roleCount = finalRoles.count { !it.isHidden },
+                            assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
+                            updatedAt = now
+                        )
+                    )
+                    existingBook.id
+                } else {
+                    db.bookDao().insert(
+                        BookProjectEntity(
+                            title = baseBookTitle,
+                            fileName = fileName,
+                            format = formatLabel,
+                            totalChars = totalChars,
+                            sortMetric = settings.defaultSortMetric.name,
+                            minSpeakThreshold = settings.defaultMinSpeakThreshold,
+                            exclusiveHeroCount = settings.defaultExclusiveHeroCount,
+                            includeGenericRoles = settings.defaultIncludeGenericRoles,
+                            roleCount = finalRoles.count { !it.isHidden },
+                            assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                    )
+                }
+
+                val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
+                db.roleDao().replaceBookRoles(bookId, entities)
+
+                onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色"))
+                bookId
+            } finally {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    /**
+     * 按当前最新音色排序、开关及书籍设置重新分配未锁定的角色音色。
+     */
+    suspend fun reassignBook(bookId: Long) = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: return@withContext
+        val roles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+        val settings = settingsStore.settings.value
+        val result = runAssignmentInternal(roles, buildOptionsForBook(book, settings))
+        db.roleDao().replaceBookRoles(
+            bookId,
+            result.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
+        )
+        refreshBookCounters(bookId)
+    }
+
+    suspend fun updateBookConfig(
+        bookId: Long,
+        title: String? = null,
+        sortMetric: SortMetric? = null,
+        minThreshold: Int? = null,
+        exclusiveHeroes: Int? = null,
+        includeGeneric: Boolean? = null,
+        autoReassign: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: return@withContext
+        val updated = book.copy(
+            title = title?.trim()?.ifEmpty { book.title } ?: book.title,
+            sortMetric = sortMetric?.name ?: book.sortMetric,
+            minSpeakThreshold = minThreshold?.coerceIn(1, 50) ?: book.minSpeakThreshold,
+            exclusiveHeroCount = exclusiveHeroes?.coerceIn(0, 100) ?: book.exclusiveHeroCount,
+            includeGenericRoles = includeGeneric ?: book.includeGenericRoles,
+            updatedAt = System.currentTimeMillis()
+        )
+        db.bookDao().update(updated)
+        if (autoReassign) {
+            reassignBook(bookId)
+        }
+    }
+
+    suspend fun updateRoleGenderAndAge(roleId: Long, gender: Gender, ageGroup: AgeGroup) =
+        withContext(Dispatchers.IO) {
+            val entity = db.roleDao().getById(roleId) ?: return@withContext
+            db.roleDao().update(entity.copy(gender = gender.name, ageGroup = ageGroup.name))
+            if (!entity.isLocked) {
+                reassignBook(entity.bookId)
+            }
+        }
+
+    suspend fun updateRoleVoice(roleId: Long, voice: VoiceProfile, lock: Boolean = true) =
+        withContext(Dispatchers.IO) {
+            val entity = db.roleDao().getById(roleId) ?: return@withContext
+            db.roleDao().update(
+                entity.copy(
+                    speakerId = voice.id,
+                    speakerName = voice.speakerName,
+                    isLocked = lock
+                )
+            )
+            refreshBookCounters(entity.bookId)
+        }
+
+    suspend fun toggleRoleLock(roleId: Long) = withContext(Dispatchers.IO) {
+        val entity = db.roleDao().getById(roleId) ?: return@withContext
+        db.roleDao().update(entity.copy(isLocked = !entity.isLocked))
+    }
+
+    suspend fun toggleRoleHidden(roleId: Long) = withContext(Dispatchers.IO) {
+        val entity = db.roleDao().getById(roleId) ?: return@withContext
+        val nextHidden = !entity.isHidden
+        db.roleDao().update(
+            entity.copy(
+                isHidden = nextHidden,
+                speakerId = if (nextHidden) null else entity.speakerId,
+                speakerName = if (nextHidden) null else entity.speakerName
+            )
+        )
+        refreshBookCounters(entity.bookId)
+    }
+
+    suspend fun mergeRoleInto(sourceRoleId: Long, targetRoleId: Long) = withContext(Dispatchers.IO) {
+        if (sourceRoleId == targetRoleId) return@withContext
+        val source = db.roleDao().getById(sourceRoleId)?.toDomain() ?: return@withContext
+        val target = db.roleDao().getById(targetRoleId)?.toDomain() ?: return@withContext
+        val mergedAliases = (target.aliases + source.aliases + listOf(source.name))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != target.name }
+            .distinct()
+        val (mergedFirst, mergedLast) = mergeBounds(
+            target.firstPos, target.lastPos,
+            source.firstPos, source.lastPos
+        )
+        val updatedTarget = target.copy(
+            aliases = mergedAliases,
+            dialogueCount = target.dialogueCount + source.dialogueCount,
+            totalCount = target.totalCount + source.totalCount,
+            sampleContexts = (target.sampleContexts + source.sampleContexts).distinct().take(6),
+            firstPos = mergedFirst,
+            lastPos = mergedLast
+        )
+        db.roleDao().update(CharacterRoleEntity.fromDomain(target.bookId, updatedTarget))
+        db.roleDao().deleteById(sourceRoleId)
+        refreshBookCounters(target.bookId)
+    }
+
+    suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
+        db.bookDao().deleteById(bookId)
+    }
+
+    suspend fun refineBookWithLlm(
+        bookId: Long,
+        onProgress: (String) -> Unit
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val cfg = settingsStore.currentLlmConfig()
+        val roles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+        val refinedResult = LlmRefiner.refineRoles(cfg, roles, onProgress)
+        refinedResult.map { refinedRoles ->
+            val book = db.bookDao().getById(bookId)
+            val settings = settingsStore.settings.value
+            val assignResult = runAssignmentInternal(refinedRoles, buildOptionsForBook(book, settings))
+            db.roleDao().replaceBookRoles(
+                bookId,
+                assignResult.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
+            )
+            refreshBookCounters(bookId)
+            assignResult.assignedCount
+        }
+    }
+
+    /**
+     * 导出独立单书 MultiTTS 配置 Zip 字节（供 SAF 写出或 FileProvider 分享）。
+     */
+    suspend fun buildBookZipBytes(bookId: Long): Pair<String, ByteArray> = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: throw IllegalArgumentException("书籍不存在")
+        val roles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+        val settings = settingsStore.settings.value
+        val options = buildOptionsForBook(book, settings)
+
+        val genericRoles = if (book.includeGenericRoles) {
+            val voices = db.voiceDao().getAll()
+            val profiles = voices.map { it.toProfile() }
+            val prefs = voices.associate { it.id to it.toPreference() }
+            val assignedSorted = roles
+                .filter { !it.isHidden && !it.speakerId.isNullOrBlank() }
+                .sortedByDescending {
+                    if (options.sortMetric == SortMetric.DIALOGUE_COUNT) it.dialogueCount else it.totalCount
+                }
+            val heroIds = assignedSorted.take(options.exclusiveHeroCount).mapNotNull { it.speakerId }.toSet()
+            VoiceAssigner.buildGenericRoles(book.title, profiles, prefs, options, heroIds)
+        } else {
+            emptyList()
+        }
+
+        val zipBytes = MultiTtsExporter.buildZipBytes(book.title, roles, genericRoles)
+        val safeTitle = book.title.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "MultiTTS角色配置" }
+        "${safeTitle}_MultiTTS.zip" to zipBytes
+    }
+
+    suspend fun writeBookZipToCacheForShare(bookId: Long): File = withContext(Dispatchers.IO) {
+        val (fileName, bytes) = buildBookZipBytes(bookId)
+        val shareDir = File(context.cacheDir, "shared").apply { mkdirs() }
+        val outFile = File(shareDir, fileName)
+        FileOutputStream(outFile).use { it.write(bytes) }
+        outFile
+    }
+
+    suspend fun setVoicePinned(voiceId: String, pinned: Boolean) = withContext(Dispatchers.IO) {
+        db.voiceDao().setPinned(voiceId, pinned)
+    }
+
+    suspend fun setVoiceBlacklisted(voiceId: String, blacklisted: Boolean) = withContext(Dispatchers.IO) {
+        db.voiceDao().setBlacklisted(voiceId, blacklisted)
+    }
+
+    suspend fun setVoiceNarratorExcluded(voiceId: String, excluded: Boolean) = withContext(Dispatchers.IO) {
+        db.voiceDao().setNarratorExcluded(voiceId, excluded)
+    }
+
+    suspend fun setEngineEnabled(engineCode: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        db.voiceDao().setEngineEnabled(engineCode, enabled)
+    }
+
+    suspend fun savePoolOrder(orderedVoiceIds: List<String>) = withContext(Dispatchers.IO) {
+        val pinnedIds = db.voiceDao().getAll()
+            .filter { it.isPinned }
+            .map { it.id }
+            .toHashSet()
+        var seenUnpinned = false
+        for (id in orderedVoiceIds) {
+            val isPinned = id in pinnedIds
+            if (!isPinned) {
+                seenUnpinned = true
+            } else if (seenUnpinned) {
+                // 被用户手动拖到非置顶项之后，解除大头针防止重排弹回顶部
+                db.voiceDao().setPinned(id, false)
+            }
+        }
+        db.voiceDao().updatePoolOrders(orderedVoiceIds)
+    }
+
+    suspend fun moveVoiceToRank(
+        poolVoices: List<VoiceProfileEntity>,
+        voiceId: String,
+        targetRankOneBased: Int
+    ) = withContext(Dispatchers.IO) {
+        val currentIds = poolVoices.map { it.id }.toMutableList()
+        val fromIdx = currentIds.indexOf(voiceId)
+        if (fromIdx < 0 || currentIds.size <= 1) return@withContext
+        val clampedTarget = (targetRankOneBased - 1).coerceIn(0, currentIds.lastIndex)
+        currentIds.removeAt(fromIdx)
+        currentIds.add(clampedTarget, voiceId)
+        db.voiceDao().updatePoolOrders(currentIds)
+    }
+
+    suspend fun resetPoolOrder(poolName: String) = withContext(Dispatchers.IO) {
+        db.voiceDao().resetPoolOrder(poolName)
+    }
+
+    /**
+     * 点击某音色的 S/A/B/C/D 等级徽章时，将该音色直接插入对应等级段的开头（并自动处理置顶冲突）。
+     */
+    suspend fun moveVoiceToTier(
+        poolName: String,
+        voiceId: String,
+        targetTier: VoiceTier
+    ): Int = withContext(Dispatchers.IO) {
+        val allVoices = db.voiceDao().getAll()
+        val enabledEngines = db.voiceDao().getEngines()
+            .filter { it.isEnabled }
+            .map { it.engineCode }
+            .toSet()
+        val settings = settingsStore.settings.value
+        val poolVoices = allVoices.filter { it.pool == poolName }
+        val (eligible, ineligible) = VoiceTierResolver.orderedPoolEntities(
+            poolVoices = poolVoices,
+            enabledEngines = enabledEngines,
+            excludeAllNarrators = settings.excludeAllNarrators
+        )
+        val curIdx = eligible.indexOfFirst { it.id == voiceId }
+        if (curIdx < 0) return@withContext -1
+
+        val targetEntity = eligible[curIdx]
+        val bounds = VoiceTierResolver.computeBounds(eligible.size, settings.tierCutoffs)
+        val rawTargetIdx = VoiceTierResolver.targetInsertIndexForTier(
+            targetTier = targetTier,
+            poolSize = eligible.size,
+            cutoffs = settings.tierCutoffs
+        )
+        val remaining = eligible.filterNot { it.id == voiceId }.toMutableList()
+        val otherPinnedCount = remaining.count { it.isPinned }
+
+        val becomesPinned = when {
+            targetTier != VoiceTier.S -> {
+                if (targetEntity.isPinned) db.voiceDao().setPinned(voiceId, false)
+                false
+            }
+            otherPinnedCount >= bounds.aStart -> {
+                if (!targetEntity.isPinned) db.voiceDao().setPinned(voiceId, true)
+                true
+            }
+            else -> targetEntity.isPinned
+        }
+
+        val safeTargetIdx = if (becomesPinned) {
+            0
+        } else {
+            maxOf(rawTargetIdx, otherPinnedCount).coerceIn(0, remaining.size)
+        }
+        remaining.add(safeTargetIdx, targetEntity)
+
+        val finalPoolOrder = (remaining + ineligible).map { it.id }
+        db.voiceDao().updatePoolOrders(finalPoolOrder)
+        safeTargetIdx + 1
+    }
+
+    /**
+     * 从用户选中的新语音包 .zip 或 config.yaml 动态导入音色，保留既有置顶/拉黑态。
+     */
+    suspend fun importVoicePack(uri: Uri): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSeeded()
+            val fileName = resolveDisplayName(uri)
+            val imported = context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).channel.use { ch ->
+                    runCatching { VoicePackImporter.importFromChannelOrNull(fileName, ch) }.getOrNull()
+                }
+            } ?: context.contentResolver.openInputStream(uri)?.use { stream ->
+                VoicePackImporter.importFromStream(fileName, stream)
+            } ?: throw IllegalStateException("无法读取所选语音包文件")
+
+            val existingMap = db.voiceDao().getAll().associateBy { it.id }
+            val merged = imported.map { profile ->
+                val old = existingMap[profile.id]
+                VoiceProfileEntity.fromProfile(profile, old?.toPreference())
+            }
+            db.voiceDao().insertAll(merged)
+
+            // 刷新引擎统计
+            val allAfter = db.voiceDao().getAll()
+            val existingEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
+            val refreshedEngines = allAfter.groupBy { it.engineCode }.map { (code, list) ->
+                EngineStateEntity(
+                    engineCode = code,
+                    engineName = list.first().engineName,
+                    isEnabled = existingEngines[code]?.isEnabled ?: true,
+                    voiceCount = list.size
+                )
+            }
+            db.voiceDao().insertEngines(refreshedEngines)
+            imported.size
+        }
+    }
+
+    /**
+     * 删除指定引擎下用户手动导入的自定义音色配置；若该引擎下已无剩余音色则一并移除引擎条目。
+     */
+    suspend fun deleteCustomVoicePack(engineCode: String): Int = withContext(Dispatchers.IO) {
+        val deleted = db.voiceDao().deleteCustomVoicesByEngine(engineCode)
+        val allAfter = db.voiceDao().getAll()
+        val remaining = allAfter.count { it.engineCode == engineCode }
+        if (remaining == 0) {
+            db.voiceDao().deleteEngine(engineCode)
+        } else {
+            val engineName = allAfter.first { it.engineCode == engineCode }.engineName
+            val wasEnabled = db.voiceDao().getEngines()
+                .firstOrNull { it.engineCode == engineCode }?.isEnabled ?: true
+            db.voiceDao().insertEngines(
+                listOf(
+                    EngineStateEntity(
+                        engineCode = engineCode,
+                        engineName = engineName,
+                        isEnabled = wasEnabled,
+                        voiceCount = remaining
+                    )
+                )
+            )
+        }
+        deleted
+    }
+
+    private suspend fun runAssignmentInternal(
+        roles: List<RoleItem>,
+        options: AssignOptions
+    ): VoiceAssigner.AssignmentResult {
+        val voiceEntities = db.voiceDao().getAll()
+        val profiles = voiceEntities.map { it.toProfile() }
+        val prefs = voiceEntities.associate { it.id to it.toPreference() }
+        return VoiceAssigner.assign(roles, profiles, prefs, options)
+    }
+
+    private suspend fun buildOptionsForBook(
+        book: BookProjectEntity?,
+        settings: AppSettings,
+        totalCharsOverride: Long? = null
+    ): AssignOptions {
+        val enabledEngines = db.voiceDao().getEngines()
+            .filter { it.isEnabled }
+            .map { it.engineCode }
+            .toSet()
+        val sort = book?.let {
+            runCatching { SortMetric.valueOf(it.sortMetric) }.getOrNull()
+        } ?: settings.defaultSortMetric
+        return AssignOptions(
+            sortMetric = sort,
+            minSpeakThreshold = book?.minSpeakThreshold ?: settings.defaultMinSpeakThreshold,
+            exclusiveHeroCount = book?.exclusiveHeroCount ?: settings.defaultExclusiveHeroCount,
+            includeGenericRoles = book?.includeGenericRoles ?: settings.defaultIncludeGenericRoles,
+            excludeAllNarrators = settings.excludeAllNarrators,
+            enabledEngines = enabledEngines,
+            enableIntervalRecycle = settings.enableIntervalRecycle,
+            recycleSafeGapChars = settings.recycleSafeGapChars,
+            bookTotalChars = totalCharsOverride ?: book?.totalChars ?: 0L,
+            tierCutoffs = settings.tierCutoffs
+        )
+    }
+
+    private fun mergeBounds(firstA: Long, lastA: Long, firstB: Long, lastB: Long): Pair<Long, Long> {
+        val f = when {
+            firstA >= 0L && firstB >= 0L -> minOf(firstA, firstB)
+            firstA >= 0L -> firstA
+            else -> firstB
+        }
+        val l = maxOf(lastA, lastB)
+        return f to if (f >= 0L && l < f) f else l
+    }
+
+    private suspend fun refreshBookCounters(bookId: Long) {
+        val book = db.bookDao().getById(bookId) ?: return
+        val roles = db.roleDao().getByBook(bookId)
+        db.bookDao().update(
+            book.copy(
+                roleCount = roles.count { !it.isHidden },
+                assignedCount = roles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "novel.txt"
+    }
+}

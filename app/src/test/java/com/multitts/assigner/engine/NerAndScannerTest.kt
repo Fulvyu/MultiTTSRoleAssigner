@@ -1,0 +1,148 @@
+package com.multitts.assigner.engine
+
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.ScanMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class NerAndScannerTest {
+
+    private fun resolveAsset(relPath: String): File {
+        val candidates = listOf(
+            File("src/main/assets/$relPath"),
+            File("app/src/main/assets/$relPath")
+        )
+        return candidates.firstOrNull { it.exists() }
+            ?: error("未找到测试资产文件: $relPath")
+    }
+
+    private fun loadAuxModel(): NerModelData {
+        return resolveAsset("ner_model.json").inputStream().use { NerModelData.load(it) }
+    }
+
+    @Test
+    fun realOnnxBertNerHandlesDifficultNovelSentencesAndPreventsSwallowing() {
+        val aux = loadAuxModel()
+        val modelFile = resolveAsset("ner/model.int8.onnx")
+        val vocabFile = resolveAsset("ner/vocab.txt")
+        val cfgFile = resolveAsset("ner/config.json")
+        val bigramsFile = resolveAsset("ner/common_bigrams.txt")
+
+        val bertNer = OnnxBertNer(
+            modelFilePath = modelFile.absolutePath,
+            vocabStream = vocabFile.inputStream(),
+            configStream = cfgFile.inputStream(),
+            auxModel = aux,
+            numThreads = 2,
+            commonBigramsStream = bigramsFile.inputStream()
+        )
+
+        bertNer.use { ner ->
+            val scanner = DialogueScanner(aux, ner)
+            val paragraphs = listOf(
+                "杨间冷哼一声：“你算什么东西？”",
+                "杨间正要开口：“别动。”",
+                "杨间扫了一眼四周，说道：“没人。”",
+                "杨间压低声音：“小心后面。”",
+                "杨间眼神冰冷：“滚出去。”",
+                "“别过来！”杨间后退两步，死死盯着走廊尽头。",
+                "王小明推了推眼镜，淡淡开口：“这个方案可行。”",
+                "王小明说道：“大家先准备一下。”",
+                "杨雪站在门口，说道：“我先走了。”",
+                "李追远皱了皱眉，对赵文说道：“这里水太深，别下去。”",
+                "“我倒要看看。”李追远冷笑道。",
+                "李追远走了进来，问道：“事情办妥了吗？”",
+                "秦叔摸了摸胡须，沉声道：“先听山大爷的安排。”",
+                "山大爷拄着拐杖，白发苍苍地叹道：“老了。”",
+                "“前面有人！”欧阳雪惊呼道，她柳眉微蹙。",
+                "众人议论纷纷：“怎么回事？”",
+                "有人急忙问道：“谁在说话？”",
+                "突然冷笑道：“你太天真了。”"
+            )
+
+            val roles = scanner.scanParagraphs(paragraphs, ScanMode.DIALOGUE_WINDOW)
+            val byName = roles.associateBy { it.name }
+            println("ONNX v3识别结果: " + roles.joinToString { "${it.name}(发言=${it.dialogueCount},总=${it.totalCount},${it.gender})" })
+
+            // 核心痛点验证：绝对不可出现 杨间正 / 杨间扫 / 杨间压 / 杨间冷
+            assertFalse("不应误切为杨间冷", byName.containsKey("杨间冷"))
+            assertFalse("不应误切为杨间正", byName.containsKey("杨间正"))
+            assertFalse("不应误切为杨间扫", byName.containsKey("杨间扫"))
+            assertFalse("不应误切为杨间压", byName.containsKey("杨间压"))
+            assertEquals("杨间 6 句发言应全数聚合", 6, byName["杨间"]?.dialogueCount)
+
+            // 验证三字真名绝不被双字词库误切（如“王小明说道”“李追远走了”）
+            assertFalse("真三字名王小明不应被误切", byName.containsKey("王小"))
+            assertFalse("真三字名李追远不应被误切", byName.containsKey("李追"))
+            assertEquals(2, byName["王小明"]?.dialogueCount)
+            assertEquals(3, byName["李追远"]?.dialogueCount)
+            assertEquals(1, byName["杨雪"]?.dialogueCount)
+            assertEquals(1, byName["秦叔"]?.dialogueCount)
+            assertEquals(1, byName["山大爷"]?.dialogueCount)
+            assertEquals(1, byName["欧阳雪"]?.dialogueCount)
+
+            assertFalse("听话人赵文不应计为说话人", byName.containsKey("赵文"))
+            assertFalse("停用词众人不应识别为角色", byName.containsKey("众人"))
+            assertFalse("停用词有人不应识别为角色", byName.containsKey("有人"))
+            assertFalse("停用词突然不应识别为角色", byName.containsKey("突然"))
+
+            assertEquals(Gender.FEMALE, byName["杨雪"]?.gender)
+            assertEquals(Gender.FEMALE, byName["欧阳雪"]?.gender)
+            assertEquals(Gender.MALE, byName["秦叔"]?.gender)
+            assertEquals(AgeGroup.MATURE, byName["秦叔"]?.ageGroup)
+            assertEquals(Gender.MALE, byName["山大爷"]?.gender)
+            assertEquals(AgeGroup.ELDER, byName["山大爷"]?.ageGroup)
+
+            // 验证 v4.0 人物出场区间追踪（杨间首段登场、欧阳雪靠后登场）
+            val yj = byName["杨间"]!!
+            val oyx = byName["欧阳雪"]!!
+            assertTrue("杨间应有有效出场区间", yj.firstPos >= 0L && yj.lastPos >= yj.firstPos)
+            assertTrue("欧阳雪应晚于杨间首次出场", oyx.firstPos > yj.firstPos)
+        }
+    }
+
+    @Test
+    fun globalNameCleanerMergesArbitraryMultiBranchTwoCharSwallowsWhileProtectingTitles() {
+        val aux = loadAuxModel()
+        val map = linkedMapOf(
+            "杨间" to GlobalNameCleaner.CleanableStats("杨间", 120, 500, mutableListOf("杨间说道"), firstPos = 100L, lastPos = 1200L),
+            "杨间正" to GlobalNameCleaner.CleanableStats("杨间正", 3, 38, mutableListOf("杨间正要开口"), firstPos = 50L, lastPos = 2400L),
+            "杨间扫" to GlobalNameCleaner.CleanableStats("杨间扫", 23, 32, mutableListOf("杨间扫了一眼"), firstPos = 300L, lastPos = 1500L),
+            "杨间压" to GlobalNameCleaner.CleanableStats("杨间压", 10, 27, mutableListOf("杨间压低声音"), firstPos = 500L, lastPos = 9000L),
+            "杨间爸" to GlobalNameCleaner.CleanableStats("杨间爸", 4, 8, mutableListOf("杨间爸问道")),
+            "欧阳" to GlobalNameCleaner.CleanableStats("欧阳", 15, 40, mutableListOf("欧阳笑道")),
+            "欧阳雪" to GlobalNameCleaner.CleanableStats("欧阳雪", 2, 5, mutableListOf("欧阳雪说道"))
+        )
+        GlobalNameCleaner.clean(map, aux)
+
+        assertFalse(map.containsKey("杨间正"))
+        assertFalse(map.containsKey("杨间扫"))
+        assertFalse(map.containsKey("杨间压"))
+        assertEquals(120 + 3 + 23 + 10, map["杨间"]?.dialogueCount)
+        assertEquals(500 + 38 + 32 + 27, map["杨间"]?.totalCount)
+        assertEquals(50L, map["杨间"]?.firstPos)
+        assertEquals(9000L, map["杨间"]?.lastPos)
+
+        // 称谓白名单与复姓保护必须完好无损
+        assertTrue("亲属称谓 杨间爸 应受保护不被合并", map.containsKey("杨间爸"))
+        assertTrue("复姓姓名 欧阳雪 应受保护不被合并", map.containsKey("欧阳雪"))
+    }
+
+    @Test
+    fun profileInfererUsesStrippedSurnameGradientFromRegexFile() {
+        val aux = loadAuxModel()
+        val inferer = ProfileInferer(aux)
+
+        assertTrue(aux.maleRegexChars.size > 500)
+        assertTrue(aux.femaleRegexChars.size > 300)
+
+        assertEquals(Gender.FEMALE, inferer.infer("杨雪", emptyList()).gender)
+        assertEquals(Gender.FEMALE, inferer.infer("张婷", emptyList()).gender)
+        assertEquals(Gender.MALE, inferer.infer("林锴", emptyList()).gender)
+        assertEquals(Gender.MALE, inferer.infer("陈策", emptyList()).gender)
+    }
+}

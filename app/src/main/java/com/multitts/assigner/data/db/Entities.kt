@@ -1,0 +1,191 @@
+package com.multitts.assigner.data.db
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.RoleItem
+import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoicePreference
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceTier
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+private val dbJson = Json { ignoreUnknownKeys = true }
+
+@Entity(tableName = "books")
+data class BookProjectEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val fileName: String,
+    val format: String,
+    val totalChars: Long,
+    val sortMetric: String = SortMetric.DIALOGUE_COUNT.name,
+    val minSpeakThreshold: Int = 2,
+    val exclusiveHeroCount: Int = 15,
+    val includeGenericRoles: Boolean = true,
+    val roleCount: Int = 0,
+    val assignedCount: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "roles",
+    foreignKeys = [
+        ForeignKey(
+            entity = BookProjectEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["bookId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("bookId")]
+)
+data class CharacterRoleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val bookId: Long,
+    val name: String,
+    val aliasesJson: String = "[]",
+    val dialogueCount: Int = 0,
+    val totalCount: Int = 0,
+    val sampleContextsJson: String = "[]",
+    val gender: String = Gender.UNKNOWN.name,
+    val ageGroup: String = AgeGroup.YOUNG.name,
+    val speakerId: String? = null,
+    val speakerName: String? = null,
+    val isLocked: Boolean = false,
+    val isHidden: Boolean = false,
+    val firstPos: Long = -1L,
+    val lastPos: Long = -1L
+) {
+    fun toDomain(): RoleItem = RoleItem(
+        id = id,
+        bookId = bookId,
+        name = name,
+        aliases = runCatching { dbJson.decodeFromString<List<String>>(aliasesJson) }.getOrDefault(emptyList()),
+        dialogueCount = dialogueCount,
+        totalCount = totalCount,
+        gender = runCatching { Gender.valueOf(gender) }.getOrDefault(Gender.UNKNOWN),
+        ageGroup = runCatching { AgeGroup.valueOf(ageGroup) }.getOrDefault(AgeGroup.YOUNG),
+        sampleContexts = runCatching { dbJson.decodeFromString<List<String>>(sampleContextsJson) }.getOrDefault(emptyList()),
+        speakerId = speakerId,
+        speakerName = speakerName,
+        isLocked = isLocked,
+        isHidden = isHidden,
+        firstPos = firstPos,
+        lastPos = lastPos
+    )
+
+    companion object {
+        fun fromDomain(bookId: Long, role: RoleItem): CharacterRoleEntity = CharacterRoleEntity(
+            id = if (role.id > 0 && role.bookId == bookId) role.id else 0,
+            bookId = bookId,
+            name = role.name,
+            aliasesJson = dbJson.encodeToString(role.aliases),
+            dialogueCount = role.dialogueCount,
+            totalCount = role.totalCount,
+            sampleContextsJson = dbJson.encodeToString(role.sampleContexts),
+            gender = role.gender.name,
+            ageGroup = role.ageGroup.name,
+            speakerId = role.speakerId,
+            speakerName = role.speakerName,
+            isLocked = role.isLocked,
+            isHidden = role.isHidden,
+            firstPos = role.firstPos,
+            lastPos = role.lastPos
+        )
+    }
+}
+
+@Entity(tableName = "voices")
+data class VoiceProfileEntity(
+    @PrimaryKey val id: String,
+    val engineCode: String,
+    val engineName: String,
+    val speakerCode: String,
+    val displayName: String,
+    val speakerName: String,
+    val desc: String,
+    val sampleRate: Int,
+    val gender: String,
+    val pool: String,
+    val isNarrator: Boolean,
+    val isDuplicateLowQuality: Boolean,
+    val tier: String,
+    val naturalnessScore: Double,
+    val isCustomImported: Boolean = false,
+    val isEnabled: Boolean = true,
+    val isPinned: Boolean = false,
+    val isBlacklisted: Boolean = false,
+    val isNarratorExcluded: Boolean = false,
+    val customBoost: Double = 0.0,
+    val customOrder: Int = -1
+) {
+    fun toProfile(): VoiceProfile = VoiceProfile(
+        id = id,
+        engineCode = engineCode,
+        engineName = engineName,
+        speakerCode = speakerCode,
+        displayName = displayName,
+        speakerName = speakerName,
+        desc = desc,
+        sampleRate = sampleRate,
+        gender = runCatching { Gender.valueOf(gender) }.getOrDefault(Gender.MALE),
+        pool = runCatching { VoicePool.valueOf(pool) }.getOrDefault(VoicePool.YOUNG_MALE),
+        isNarrator = isNarrator,
+        isDuplicateLowQuality = isDuplicateLowQuality,
+        tier = runCatching { VoiceTier.valueOf(tier) }.getOrDefault(VoiceTier.B),
+        naturalnessScore = naturalnessScore,
+        isCustomImported = isCustomImported
+    )
+
+    fun toPreference(): VoicePreference = VoicePreference(
+        voiceId = id,
+        isEnabled = isEnabled,
+        isPinned = isPinned,
+        isBlacklisted = isBlacklisted,
+        isNarratorExcluded = isNarratorExcluded,
+        customBoost = customBoost,
+        customOrder = customOrder
+    )
+
+    companion object {
+        fun fromProfile(profile: VoiceProfile, pref: VoicePreference? = null): VoiceProfileEntity =
+            VoiceProfileEntity(
+                id = profile.id,
+                engineCode = profile.engineCode,
+                engineName = profile.engineName,
+                speakerCode = profile.speakerCode,
+                displayName = profile.displayName,
+                speakerName = profile.speakerName,
+                desc = profile.desc,
+                sampleRate = profile.sampleRate,
+                gender = profile.gender.name,
+                pool = profile.pool.name,
+                isNarrator = profile.isNarrator,
+                isDuplicateLowQuality = profile.isDuplicateLowQuality,
+                tier = profile.tier.name,
+                naturalnessScore = profile.naturalnessScore,
+                isCustomImported = profile.isCustomImported,
+                isEnabled = pref?.isEnabled ?: true,
+                isPinned = pref?.isPinned ?: false,
+                isBlacklisted = pref?.isBlacklisted ?: false,
+                isNarratorExcluded = pref?.isNarratorExcluded ?: false,
+                customBoost = pref?.customBoost ?: 0.0,
+                customOrder = pref?.customOrder ?: -1
+            )
+    }
+}
+
+@Entity(tableName = "engines")
+data class EngineStateEntity(
+    @PrimaryKey val engineCode: String,
+    val engineName: String,
+    val isEnabled: Boolean = true,
+    val voiceCount: Int = 0
+)

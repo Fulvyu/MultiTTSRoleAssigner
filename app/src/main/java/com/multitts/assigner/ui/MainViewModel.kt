@@ -1,0 +1,325 @@
+package com.multitts.assigner.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.multitts.assigner.MultiTtsApp
+import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.db.EngineStateEntity
+import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.RoleItem
+import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.data.model.ScanProgress
+import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.data.repo.AppSettings
+import com.multitts.assigner.engine.LlmRefiner
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as MultiTtsApp
+    private val repo = app.repository
+    val settingsStore = app.settingsStore
+
+    val books: StateFlow<List<BookProjectEntity>> = repo.observeBooks()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val voices: StateFlow<List<VoiceProfileEntity>> = repo.observeVoices()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val engines: StateFlow<List<EngineStateEntity>> = repo.observeEngines()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<AppSettings> = settingsStore.settings
+
+    private val _selectedBookId = MutableStateFlow<Long?>(null)
+    val selectedBookId: StateFlow<Long?> = _selectedBookId.asStateFlow()
+
+    val currentBook: StateFlow<BookProjectEntity?> = _selectedBookId
+        .flatMapLatest { id -> if (id == null) flowOf(null) else repo.observeBook(id) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val currentRoles: StateFlow<List<RoleItem>> = _selectedBookId
+        .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else repo.observeRoles(id) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _scanProgress = MutableStateFlow<ScanProgress?>(null)
+    val scanProgress: StateFlow<ScanProgress?> = _scanProgress.asStateFlow()
+
+    private val cancelScanFlag = AtomicBoolean(false)
+
+    private val _llmProgress = MutableStateFlow<String?>(null)
+    val llmProgress: StateFlow<String?> = _llmProgress.asStateFlow()
+
+    private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toastEvent = _toastEvent.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            repo.ensureSeeded()
+        }
+    }
+
+    fun selectBook(bookId: Long?) {
+        _selectedBookId.value = bookId
+    }
+
+    fun stopBookScan() {
+        cancelScanFlag.set(true)
+        _toastEvent.tryEmit("正在停止扫描并保留已识别角色...")
+    }
+
+    fun importBook(
+        uri: Uri,
+        existingBookId: Long? = null,
+        scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        openAfter: Boolean = true
+    ) {
+        viewModelScope.launch {
+            cancelScanFlag.set(false)
+            _scanProgress.value = ScanProgress("准备中", 0.02f, "正在打开文件...")
+            val result = repo.importAndAnalyzeBook(
+                uri = uri,
+                existingBookId = existingBookId,
+                scanMode = scanMode,
+                isCancelled = { cancelScanFlag.get() }
+            ) { progress ->
+                _scanProgress.value = progress
+            }
+            val wasStopped = cancelScanFlag.get()
+            _scanProgress.value = null
+            result.onSuccess { bookId ->
+                if (openAfter) {
+                    _selectedBookId.value = bookId
+                }
+                val msg = when {
+                    wasStopped -> "已保留中断前扫描出的角色并完成配音"
+                    existingBookId != null -> "追更增量分析完成"
+                    else -> "小说解析与自动配音完成"
+                }
+                _toastEvent.tryEmit(msg)
+            }.onFailure { err ->
+                _toastEvent.tryEmit("导入失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun deleteBook(bookId: Long) {
+        viewModelScope.launch {
+            if (_selectedBookId.value == bookId) _selectedBookId.value = null
+            repo.deleteBook(bookId)
+            _toastEvent.tryEmit("已删除书籍项目")
+        }
+    }
+
+    fun reassignCurrentBook() {
+        val bookId = _selectedBookId.value ?: return
+        viewModelScope.launch {
+            repo.reassignBook(bookId)
+            _toastEvent.tryEmit("已按最新策略顺延重分音色")
+        }
+    }
+
+    fun updateBookOptions(
+        bookId: Long,
+        title: String? = null,
+        sortMetric: SortMetric? = null,
+        minThreshold: Int? = null,
+        exclusiveHeroes: Int? = null,
+        includeGeneric: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            repo.updateBookConfig(
+                bookId = bookId,
+                title = title,
+                sortMetric = sortMetric,
+                minThreshold = minThreshold,
+                exclusiveHeroes = exclusiveHeroes,
+                includeGeneric = includeGeneric,
+                autoReassign = (sortMetric != null || minThreshold != null || exclusiveHeroes != null)
+            )
+        }
+    }
+
+    fun updateRoleGenderAndAge(roleId: Long, gender: Gender, ageGroup: AgeGroup) {
+        viewModelScope.launch {
+            repo.updateRoleGenderAndAge(roleId, gender, ageGroup)
+        }
+    }
+
+    fun updateRoleVoice(roleId: Long, voice: VoiceProfile) {
+        viewModelScope.launch {
+            repo.updateRoleVoice(roleId, voice, lock = true)
+        }
+    }
+
+    fun toggleRoleLock(roleId: Long) {
+        viewModelScope.launch {
+            repo.toggleRoleLock(roleId)
+        }
+    }
+
+    fun toggleRoleHidden(roleId: Long) {
+        viewModelScope.launch {
+            repo.toggleRoleHidden(roleId)
+        }
+    }
+
+    fun mergeRoleInto(sourceRoleId: Long, targetRoleId: Long) {
+        viewModelScope.launch {
+            repo.mergeRoleInto(sourceRoleId, targetRoleId)
+            _toastEvent.tryEmit("已合并角色别名正则")
+        }
+    }
+
+    fun runLlmRefineForCurrentBook() {
+        val bookId = _selectedBookId.value ?: return
+        viewModelScope.launch {
+            _llmProgress.value = "正在请求 AI 精修..."
+            val res = repo.refineBookWithLlm(bookId) { msg ->
+                _llmProgress.value = msg
+            }
+            _llmProgress.value = null
+            res.onSuccess { count ->
+                _toastEvent.tryEmit("AI 精修完成并已重新分配 $count 个角色")
+            }.onFailure { err ->
+                _toastEvent.tryEmit("AI 精修失败：${err.message ?: "请检查网络或配置"}")
+            }
+        }
+    }
+
+    fun testLlmConnection() {
+        viewModelScope.launch {
+            _llmProgress.value = "正在测试 API 连通性..."
+            val res = LlmRefiner.testConnection(settingsStore.currentLlmConfig())
+            _llmProgress.value = null
+            res.onSuccess { msg ->
+                _toastEvent.tryEmit(msg)
+            }.onFailure { err ->
+                _toastEvent.tryEmit("连通测试失败：${err.message ?: "请检查 URL 或 Key"}")
+            }
+        }
+    }
+
+    fun prepareExportZipBytes(bookId: Long, onReady: (suggestedName: String, bytes: ByteArray) -> Unit) {
+        viewModelScope.launch {
+            runCatching { repo.buildBookZipBytes(bookId) }
+                .onSuccess { (name, bytes) -> onReady(name, bytes) }
+                .onFailure { _toastEvent.tryEmit("导出准备失败：${it.message}") }
+        }
+    }
+
+    fun prepareShareZipFile(bookId: Long, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            runCatching { repo.writeBookZipToCacheForShare(bookId) }
+                .onSuccess { file -> onReady(file) }
+                .onFailure { _toastEvent.tryEmit("分享准备失败：${it.message}") }
+        }
+    }
+
+    fun setVoicePinned(voiceId: String, pinned: Boolean) {
+        viewModelScope.launch { repo.setVoicePinned(voiceId, pinned) }
+    }
+
+    fun setVoiceBlacklisted(voiceId: String, blacklisted: Boolean) {
+        viewModelScope.launch { repo.setVoiceBlacklisted(voiceId, blacklisted) }
+    }
+
+    fun setVoiceNarratorExcluded(voiceId: String, excluded: Boolean) {
+        viewModelScope.launch { repo.setVoiceNarratorExcluded(voiceId, excluded) }
+    }
+
+    fun setEngineEnabled(engineCode: String, enabled: Boolean) {
+        viewModelScope.launch { repo.setEngineEnabled(engineCode, enabled) }
+    }
+
+    fun savePoolOrder(orderedVoiceIds: List<String>) {
+        viewModelScope.launch { repo.savePoolOrder(orderedVoiceIds) }
+    }
+
+    fun moveVoiceToRank(
+        poolVoices: List<VoiceProfileEntity>,
+        voiceId: String,
+        targetRankOneBased: Int
+    ) {
+        viewModelScope.launch {
+            repo.moveVoiceToRank(poolVoices, voiceId, targetRankOneBased)
+            _toastEvent.tryEmit("已调整至该池第 $targetRankOneBased 名")
+        }
+    }
+
+    fun resetPoolOrder(poolName: String) {
+        viewModelScope.launch {
+            repo.resetPoolOrder(poolName)
+            _toastEvent.tryEmit("已恢复默认拟人度排序")
+        }
+    }
+
+    fun moveVoiceToTier(poolName: String, voiceId: String, targetTier: VoiceTier) {
+        viewModelScope.launch {
+            val newRank = repo.moveVoiceToTier(poolName, voiceId, targetTier)
+            if (newRank > 0) {
+                _toastEvent.tryEmit("已调整为 ${targetTier.badge} 级（池内第 #$newRank 名）")
+            } else {
+                _toastEvent.tryEmit("当前音色已被禁用或拉黑，暂不参与池内分级")
+            }
+        }
+    }
+
+    fun updateRecycleSettings(enabled: Boolean, safeGapChars: Int, reassignCurrent: Boolean) {
+        viewModelScope.launch {
+            settingsStore.update {
+                it.copy(
+                    enableIntervalRecycle = enabled,
+                    recycleSafeGapChars = safeGapChars
+                )
+            }
+            val activeBookId = _selectedBookId.value
+            if (reassignCurrent && activeBookId != null) {
+                repo.reassignBook(activeBookId)
+                val msg = if (enabled) {
+                    "已按 ${safeGapChars.coerceIn(10_000, 500_000) / 10_000}万字 安全间隔重分音色"
+                } else {
+                    "已关闭区间回收并重分未锁定角色"
+                }
+                _toastEvent.tryEmit(msg)
+            }
+        }
+    }
+
+    fun importVoicePack(uri: Uri) {
+        viewModelScope.launch {
+            val res = repo.importVoicePack(uri)
+            res.onSuccess { count ->
+                _toastEvent.tryEmit("成功提取并合并 $count 个发音人配置")
+            }.onFailure { err ->
+                _toastEvent.tryEmit("语音包导入失败：${err.message ?: "格式不支持"}")
+            }
+        }
+    }
+
+    fun deleteCustomVoicePack(engineCode: String, engineName: String) {
+        viewModelScope.launch {
+            val deleted = repo.deleteCustomVoicePack(engineCode)
+            _toastEvent.tryEmit("已移除「$engineName」导入的 $deleted 个发音人")
+        }
+    }
+}

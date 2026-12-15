@@ -1,0 +1,105 @@
+package com.multitts.assigner.data.repo
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.ThemeMode
+import com.multitts.assigner.data.model.TierCutoffs
+import com.multitts.assigner.engine.LlmConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class AppSettings(
+    val defaultSortMetric: SortMetric = SortMetric.DIALOGUE_COUNT,
+    val defaultMinSpeakThreshold: Int = 2,
+    val defaultExclusiveHeroCount: Int = 15,
+    val defaultIncludeGenericRoles: Boolean = true,
+    val excludeAllNarrators: Boolean = true,
+    val enableIntervalRecycle: Boolean = true,
+    val recycleSafeGapChars: Int = 100_000,
+    val tierCutoffs: TierCutoffs = TierCutoffs(),
+    val themeMode: ThemeMode = ThemeMode.LIGHT,
+    val llmBaseUrl: String = "https://api.deepseek.com/v1",
+    val llmApiKey: String = "",
+    val llmModel: String = "deepseek-chat"
+)
+
+/**
+ * 轻量本地配置存储，用于保存默认分配策略、声音区间回收间隔、动态等级切线、主题模式与可选 AI 精修接口配置（绝不硬编码任何 Key）。
+ */
+class SettingsStore(context: Context) {
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("multitts_assigner_prefs", Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(read())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private fun read(): AppSettings {
+        val sortStr = prefs.getString("defaultSortMetric", SortMetric.DIALOGUE_COUNT.name)
+            ?: SortMetric.DIALOGUE_COUNT.name
+        val sort = runCatching { SortMetric.valueOf(sortStr) }.getOrDefault(SortMetric.DIALOGUE_COUNT)
+        val themeStr = prefs.getString("themeMode", ThemeMode.LIGHT.name) ?: ThemeMode.LIGHT.name
+        val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.LIGHT)
+        val cutoffs = TierCutoffs(
+            sPercent = prefs.getInt("tierSPercent", 10),
+            aPercent = prefs.getInt("tierAPercent", 30),
+            bPercent = prefs.getInt("tierBPercent", 65),
+            cPercent = prefs.getInt("tierCPercent", 85)
+        ).normalized()
+        return AppSettings(
+            defaultSortMetric = sort,
+            defaultMinSpeakThreshold = prefs.getInt("defaultMinSpeakThreshold", 2),
+            defaultExclusiveHeroCount = prefs.getInt("defaultExclusiveHeroCount", 15),
+            defaultIncludeGenericRoles = prefs.getBoolean("defaultIncludeGenericRoles", true),
+            excludeAllNarrators = prefs.getBoolean("excludeAllNarrators", true),
+            enableIntervalRecycle = prefs.getBoolean("enableIntervalRecycle", true),
+            recycleSafeGapChars = prefs.getInt("recycleSafeGapChars", 100_000).coerceIn(10_000, 500_000),
+            tierCutoffs = cutoffs,
+            themeMode = theme,
+            llmBaseUrl = prefs.getString("llmBaseUrl", "https://api.deepseek.com/v1") ?: "https://api.deepseek.com/v1",
+            llmApiKey = prefs.getString("llmApiKey", "") ?: "",
+            llmModel = prefs.getString("llmModel", "deepseek-chat") ?: "deepseek-chat"
+        )
+    }
+
+    fun update(transform: (AppSettings) -> AppSettings) {
+        val raw = transform(_settings.value)
+        val next = raw.copy(
+            defaultMinSpeakThreshold = raw.defaultMinSpeakThreshold.coerceIn(1, 20),
+            defaultExclusiveHeroCount = raw.defaultExclusiveHeroCount.coerceIn(0, 100),
+            recycleSafeGapChars = raw.recycleSafeGapChars.coerceIn(10_000, 500_000),
+            tierCutoffs = raw.tierCutoffs.normalized(),
+            llmBaseUrl = raw.llmBaseUrl.trim(),
+            llmApiKey = raw.llmApiKey.trim(),
+            llmModel = raw.llmModel.trim()
+        )
+        prefs.edit()
+            .putString("defaultSortMetric", next.defaultSortMetric.name)
+            .putInt("defaultMinSpeakThreshold", next.defaultMinSpeakThreshold)
+            .putInt("defaultExclusiveHeroCount", next.defaultExclusiveHeroCount)
+            .putBoolean("defaultIncludeGenericRoles", next.defaultIncludeGenericRoles)
+            .putBoolean("excludeAllNarrators", next.excludeAllNarrators)
+            .putBoolean("enableIntervalRecycle", next.enableIntervalRecycle)
+            .putInt("recycleSafeGapChars", next.recycleSafeGapChars)
+            .putInt("tierSPercent", next.tierCutoffs.sPercent)
+            .putInt("tierAPercent", next.tierCutoffs.aPercent)
+            .putInt("tierBPercent", next.tierCutoffs.bPercent)
+            .putInt("tierCPercent", next.tierCutoffs.cPercent)
+            .putString("themeMode", next.themeMode.name)
+            .putString("llmBaseUrl", next.llmBaseUrl)
+            .putString("llmApiKey", next.llmApiKey)
+            .putString("llmModel", next.llmModel)
+            .apply()
+        _settings.value = next
+    }
+
+    fun currentLlmConfig(): LlmConfig {
+        val s = _settings.value
+        return LlmConfig(
+            baseUrl = s.llmBaseUrl,
+            apiKey = s.llmApiKey,
+            model = s.llmModel
+        )
+    }
+}

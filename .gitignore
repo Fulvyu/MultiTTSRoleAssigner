@@ -1,0 +1,28 @@
+# Gradle / Android / Kotlin 构建产物与本地环境配置
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# 超限成品安装包与本地签名密钥（请通过 GitHub Releases 分发 APK）
+release/
+*.apk
+*.aab
+*.ap_
+*.jks
+*.keystore
+
+# 97.7 MB 中文 BERT-base ONNX 模型权重（克隆后请运行 tools/download_bert_ner.py 自动获取）
+app/src/main/assets/ner/model.int8.onnx
+
+# Python / 系统临时文件
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

@@ -1,0 +1,999 @@
+package com.multitts.assigner.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallMerge
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Autorenew
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Update
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.RoleItem
+import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.TierCutoffs
+import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.engine.VoiceTierResolver
+import com.multitts.assigner.ui.components.BentoCard
+import com.multitts.assigner.ui.components.BentoExpressiveSlider
+import com.multitts.assigner.ui.components.BentoNestedTile
+import com.multitts.assigner.ui.components.BentoSearchField
+import com.multitts.assigner.ui.components.BentoSegmentedBar
+import com.multitts.assigner.ui.components.StatusTagChip
+import com.multitts.assigner.ui.theme.LocalBentoPalette
+import com.multitts.assigner.ui.theme.tierContainerColor
+import com.multitts.assigner.ui.theme.tierTextColor
+import kotlin.math.roundToInt
+
+private enum class RoleFilterTab(val label: String) {
+    ALL("全部"),
+    MALE("男"),
+    FEMALE("女"),
+    UNKNOWN("未知性别"),
+    HIDDEN("已屏蔽")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RolesScreen(
+    book: BookProjectEntity,
+    roles: List<RoleItem>,
+    voices: List<VoiceProfileEntity>,
+    llmProgress: String?,
+    hasLlmApiKey: Boolean,
+    enableIntervalRecycle: Boolean,
+    recycleSafeGapChars: Int,
+    tierCutoffs: TierCutoffs,
+    enabledEngines: Set<String>,
+    excludeAllNarrators: Boolean,
+    onBack: () -> Unit,
+    onExportZip: () -> Unit,
+    onShareZip: () -> Unit,
+    onReassign: () -> Unit,
+    onRunLlmRefine: () -> Unit,
+    onIncrementalUpdate: () -> Unit,
+    onUpdateBookOptions: (
+        title: String?,
+        sortMetric: SortMetric?,
+        minThreshold: Int?,
+        includeGeneric: Boolean?
+    ) -> Unit,
+    onUpdateRecycleConfig: (enabled: Boolean, safeGapChars: Int, autoReassign: Boolean) -> Unit,
+    onUpdateRoleGenderAndAge: (Long, Gender, AgeGroup) -> Unit,
+    onUpdateRoleVoice: (Long, VoiceProfile) -> Unit,
+    onToggleRoleLock: (Long) -> Unit,
+    onToggleRoleHidden: (Long) -> Unit,
+    onMergeRoleInto: (sourceId: Long, targetId: Long) -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var filterTab by remember { mutableStateOf(RoleFilterTab.ALL) }
+    var searchQuery by remember { mutableStateOf("") }
+    var editingBookTitle by remember { mutableStateOf(false) }
+    var editingProfileRole by remember { mutableStateOf<RoleItem?>(null) }
+    var pickingVoiceRole by remember { mutableStateOf<RoleItem?>(null) }
+    var mergingSourceRole by remember { mutableStateOf<RoleItem?>(null) }
+    var showNoKeyHint by remember { mutableStateOf(false) }
+    var showRecycleSlider by remember { mutableStateOf(false) }
+    var draftGapWan by remember(recycleSafeGapChars) {
+        mutableFloatStateOf((recycleSafeGapChars / 10_000).coerceIn(1, 50).toFloat())
+    }
+
+    val voiceById = remember(voices) { voices.associateBy { it.id } }
+    val dynamicTierMap = remember(voices, enabledEngines, excludeAllNarrators, tierCutoffs) {
+        VoiceTierResolver.resolveEntityTiers(
+            voices = voices,
+            enabledEngines = enabledEngines,
+            excludeAllNarrators = excludeAllNarrators,
+            cutoffs = tierCutoffs
+        )
+    }
+    val speakerUsageCounts = remember(roles) {
+        roles.filter { !it.isHidden && !it.speakerId.isNullOrBlank() }
+            .groupingBy { it.speakerId!! }
+            .eachCount()
+    }
+    val currentSort = runCatching { SortMetric.valueOf(book.sortMetric) }.getOrDefault(SortMetric.DIALOGUE_COUNT)
+
+    val filteredRoles = remember(roles, filterTab, searchQuery, currentSort) {
+        roles.filter { r ->
+            val matchTab = when (filterTab) {
+                RoleFilterTab.ALL -> !r.isHidden
+                RoleFilterTab.MALE -> !r.isHidden && r.gender == Gender.MALE
+                RoleFilterTab.FEMALE -> !r.isHidden && r.gender == Gender.FEMALE
+                RoleFilterTab.UNKNOWN -> !r.isHidden && r.gender == Gender.UNKNOWN
+                RoleFilterTab.HIDDEN -> r.isHidden
+            }
+            val matchQuery = searchQuery.isBlank() ||
+                r.name.contains(searchQuery, ignoreCase = true) ||
+                r.aliases.any { it.contains(searchQuery, ignoreCase = true) } ||
+                (r.speakerName?.contains(searchQuery, ignoreCase = true) == true)
+            matchTab && matchQuery
+        }.sortedWith(
+            compareByDescending<RoleItem> {
+                if (currentSort == SortMetric.DIALOGUE_COUNT) it.dialogueCount else it.totalCount
+            }.thenByDescending { it.totalCount }
+                .thenBy { it.name }
+        )
+    }
+
+    Scaffold(
+        containerColor = palette.canvas,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = palette.canvas,
+                    titleContentColor = palette.textPrimary
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { editingBookTitle = true }
+                    ) {
+                        Text(
+                            text = book.title,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "编辑组名",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    Surface(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onExportZip),
+                        shape = CircleShape,
+                        color = palette.card,
+                        border = BorderStroke(1.dp, palette.border)
+                    ) {
+                        Icon(
+                            Icons.Default.Download,
+                            contentDescription = "保存Zip",
+                            tint = palette.textPrimary,
+                            modifier = Modifier
+                                .padding(8.dp)
+                                .size(19.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        modifier = Modifier
+                            .padding(end = 10.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onShareZip),
+                        shape = CircleShape,
+                        color = palette.accent
+                    ) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = "分享给MultiTTS",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .padding(8.dp)
+                                .size(19.dp)
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 14.dp)
+        ) {
+            // 快捷动作胶囊行
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    ActionPill(icon = Icons.Default.Refresh, label = "重分未锁定", onClick = onReassign)
+                }
+                item {
+                    ActionPill(
+                        icon = Icons.Default.AutoAwesome,
+                        label = "AI精修合并",
+                        onClick = { if (hasLlmApiKey) onRunLlmRefine() else showNoKeyHint = true }
+                    )
+                }
+                item {
+                    ActionPill(icon = Icons.Default.Update, label = "追更增量", onClick = onIncrementalUpdate)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Bento 策略控制卡
+            BentoCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 20.dp,
+                contentPadding = PaddingValues(12.dp)
+            ) {
+                BentoSegmentedBar(
+                    items = SortMetric.entries,
+                    selected = currentSort,
+                    labelProvider = { it.label },
+                    onSelect = { m -> onUpdateBookOptions(null, m, null, null) }
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "阈值 ${book.minSpeakThreshold}次",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        MiniRoundStepButton("-1") {
+                            if (book.minSpeakThreshold > 1) {
+                                onUpdateBookOptions(null, null, book.minSpeakThreshold - 1, null)
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        MiniRoundStepButton("+1") {
+                            onUpdateBookOptions(null, null, book.minSpeakThreshold + 1, null)
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "路人甲规则",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textSecondary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Switch(
+                            checked = book.includeGenericRoles,
+                            onCheckedChange = { onUpdateBookOptions(null, null, null, it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = palette.accent,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = palette.border,
+                                uncheckedBorderColor = Color.Transparent
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // 区间回收开关与可展开间隔滑块
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showRecycleSlider = !showRecycleSlider }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Autorenew,
+                            contentDescription = null,
+                            tint = if (enableIntervalRecycle) palette.accent else palette.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (enableIntervalRecycle) "区间回收 · ${recycleSafeGapChars / 10_000}万字" else "区间回收 · 已关闭",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = if (showRecycleSlider) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = "展开调节",
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Switch(
+                        checked = enableIntervalRecycle,
+                        onCheckedChange = { onUpdateRecycleConfig(it, recycleSafeGapChars, true) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = palette.accent,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = palette.border,
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
+                }
+
+                if (showRecycleSlider) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val wan = draftGapWan.roundToInt().coerceIn(1, 50)
+                            val approxChapters = (wan * 10_000 / 3000).coerceAtLeast(1)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "安全间隔：$wan 万字（约 $approxChapters 章）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "松手即重分",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.accent
+                                )
+                            }
+                            BentoExpressiveSlider(
+                                value = draftGapWan,
+                                valueRange = 1f..50f,
+                                stepSize = 1f,
+                                enabled = enableIntervalRecycle,
+                                onValueChange = { draftGapWan = it },
+                                onValueChangeFinished = {
+                                    val targetChars = draftGapWan.roundToInt().coerceIn(1, 50) * 10_000
+                                    onUpdateRecycleConfig(enableIntervalRecycle, targetChars, true)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            BentoSearchField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = "搜索角色名、别名或已配音色..."
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(RoleFilterTab.entries.toTypedArray()) { tab ->
+                    val cnt = remember(roles, tab) {
+                        when (tab) {
+                            RoleFilterTab.ALL -> roles.count { !it.isHidden }
+                            RoleFilterTab.MALE -> roles.count { !it.isHidden && it.gender == Gender.MALE }
+                            RoleFilterTab.FEMALE -> roles.count { !it.isHidden && it.gender == Gender.FEMALE }
+                            RoleFilterTab.UNKNOWN -> roles.count { !it.isHidden && it.gender == Gender.UNKNOWN }
+                            RoleFilterTab.HIDDEN -> roles.count { it.isHidden }
+                        }
+                    }
+                    val selected = filterTab == tab
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { filterTab = tab },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) palette.accent else palette.card,
+                        border = if (selected) null else BorderStroke(1.dp, palette.border)
+                    ) {
+                        Text(
+                            text = "${tab.label}($cnt)",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else palette.textSecondary
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                itemsIndexed(filteredRoles, key = { _, r -> r.id }) { idx, role ->
+                    val voiceEntity = role.speakerId?.let { voiceById[it] }
+                    val dynTier = role.speakerId?.let { dynamicTierMap[it] }
+                    val isReused = role.speakerId != null && (speakerUsageCounts[role.speakerId] ?: 0) > 1
+                    BentoRoleCard(
+                        rank = idx + 1,
+                        role = role,
+                        voiceEntity = voiceEntity,
+                        dynamicTier = dynTier,
+                        bookTotalChars = book.totalChars,
+                        isIntervalReused = isReused,
+                        onEditProfile = { editingProfileRole = role },
+                        onPickVoice = { pickingVoiceRole = role },
+                        onToggleLock = { onToggleRoleLock(role.id) },
+                        onToggleHidden = { onToggleRoleHidden(role.id) },
+                        onMerge = { mergingSourceRole = role }
+                    )
+                }
+            }
+        }
+    }
+
+    // 修改 MultiTTS group 分组名弹窗
+    if (editingBookTitle) {
+        var draftTitle by remember(book.title) { mutableStateOf(book.title) }
+        AlertDialog(
+            onDismissRequest = { editingBookTitle = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("修改书名（MultiTTS group 名）", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = draftTitle,
+                    onValueChange = { draftTitle = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateBookOptions(draftTitle, null, null, null)
+                    editingBookTitle = false
+                }) { Text("保存", color = palette.accent, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingBookTitle = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // 修改性别与年龄段弹窗
+    editingProfileRole?.let { target ->
+        var g by remember(target.id) { mutableStateOf(target.gender) }
+        var a by remember(target.id) { mutableStateOf(target.ageGroup) }
+        AlertDialog(
+            onDismissRequest = { editingProfileRole = null },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("调整「${target.name}」性别与年龄", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("性别", style = MaterialTheme.typography.labelLarge)
+                    BentoSegmentedBar(
+                        items = Gender.entries,
+                        selected = g,
+                        labelProvider = { it.label },
+                        onSelect = { g = it }
+                    )
+                    Text("年龄段", style = MaterialTheme.typography.labelLarge)
+                    BentoSegmentedBar(
+                        items = AgeGroup.entries,
+                        selected = a,
+                        labelProvider = { it.label },
+                        onSelect = { a = it }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateRoleGenderAndAge(target.id, g, a)
+                    editingProfileRole = null
+                }) { Text("确定并更新音色", color = palette.accent, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingProfileRole = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 更换音色弹窗
+    pickingVoiceRole?.let { target ->
+        VoicePickerDialog(
+            role = target,
+            voices = voices,
+            dynamicTierMap = dynamicTierMap,
+            onDismiss = { pickingVoiceRole = null },
+            onSelect = { vp ->
+                onUpdateRoleVoice(target.id, vp)
+                pickingVoiceRole = null
+            }
+        )
+    }
+
+    // 合并角色别名弹窗
+    mergingSourceRole?.let { src ->
+        val candidates = remember(roles, src) {
+            roles.filter { !it.isHidden && it.id != src.id }
+        }
+        var mergeSearch by remember { mutableStateOf("") }
+        val filteredCands = remember(candidates, mergeSearch) {
+            if (mergeSearch.isBlank()) candidates.take(40)
+            else candidates.filter { it.name.contains(mergeSearch, ignoreCase = true) }.take(40)
+        }
+        AlertDialog(
+            onDismissRequest = { mergingSourceRole = null },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("将「${src.name}」合并为他人别名", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.height(340.dp)) {
+                    BentoSearchField(
+                        value = mergeSearch,
+                        onValueChange = { mergeSearch = it },
+                        placeholder = "搜索目标主名..."
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(filteredCands, key = { it.id }) { tgt ->
+                            BentoNestedTile(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    onMergeRoleInto(src.id, tgt.id)
+                                    mergingSourceRole = null
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(tgt.name, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                    Text("发言 ${tgt.dialogueCount}次", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { mergingSourceRole = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (llmProgress != null) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("AI 精修角色", fontWeight = FontWeight.Bold) },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), color = palette.accent)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(llmProgress)
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    if (showNoKeyHint) {
+        AlertDialog(
+            onDismissRequest = { showNoKeyHint = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("尚未填写 AI API Key", fontWeight = FontWeight.Bold) },
+            text = { Text("AI 精修是可选功能。如需使用大模型进一步合并别名或精修角色属性，请先到底部「设置」页填入你自己的 OpenAI / DeepSeek API Key。") },
+            confirmButton = {
+                TextButton(onClick = { showNoKeyHint = false }) {
+                    Text("知道了", color = palette.accent)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ActionPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.accent)
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = palette.textPrimary, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun MiniRoundStepButton(text: String, onClick: () -> Unit) {
+    val palette = LocalBentoPalette.current
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = palette.nestedTile
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = palette.accent
+        )
+    }
+}
+
+@Composable
+private fun BentoRoleCard(
+    rank: Int,
+    role: RoleItem,
+    voiceEntity: VoiceProfileEntity?,
+    dynamicTier: VoiceTier?,
+    bookTotalChars: Long,
+    isIntervalReused: Boolean,
+    onEditProfile: () -> Unit,
+    onPickVoice: () -> Unit,
+    onToggleLock: () -> Unit,
+    onToggleHidden: () -> Unit,
+    onMerge: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var expandedContext by remember { mutableStateOf(false) }
+    val tier = dynamicTier ?: voiceEntity?.let { runCatching { VoiceTier.valueOf(it.tier) }.getOrNull() }
+    val hasValidSpan = role.firstPos >= 0L && role.lastPos >= role.firstPos && bookTotalChars > 0L
+
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 20.dp,
+        contentPadding = PaddingValues(13.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusTagChip(
+                text = "#$rank",
+                containerColor = palette.accentSoft,
+                textColor = palette.accent
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = role.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                if (role.aliases.isNotEmpty()) {
+                    Text(
+                        text = "正则: ${role.buildRegex()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            StatusTagChip(text = "发言 ${role.dialogueCount} · 总 ${role.totalCount}")
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            BentoNestedTile(
+                modifier = Modifier,
+                cornerRadius = 12.dp,
+                onClick = onEditProfile
+            ) {
+                Text(
+                    text = "${role.gender.label} · ${role.ageGroup.label}",
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textPrimary
+                )
+            }
+
+            BentoNestedTile(
+                modifier = Modifier.weight(1f),
+                cornerRadius = 12.dp,
+                onClick = onPickVoice
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (tier != null) {
+                        Surface(
+                            color = tierContainerColor(tier, palette.isDark),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = tier.badge,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                color = tierTextColor(tier, palette.isDark),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = role.speakerName ?: "未分配（低于阈值）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        if (hasValidSpan || isIntervalReused) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (hasValidSpan) {
+                    val startPct = ((role.firstPos * 100.0) / bookTotalChars).roundToInt().coerceIn(0, 100)
+                    val endPct = ((role.lastPos * 100.0) / bookTotalChars).roundToInt().coerceIn(startPct, 100)
+                    StatusTagChip(
+                        text = if (startPct == endPct) "出场 ${startPct}%" else "出场 ${startPct}%~${endPct}%"
+                    )
+                }
+                if (isIntervalReused) {
+                    StatusTagChip(
+                        text = "区间复用",
+                        containerColor = palette.statusGreenBg,
+                        textColor = palette.statusGreen
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (expandedContext) "收起语境" else "查看语境 (${role.sampleContexts.size})",
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.accent,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { expandedContext = !expandedContext }
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
+            )
+
+            Row {
+                IconButton(onClick = onToggleLock, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = if (role.isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                        contentDescription = "锁定音色",
+                        modifier = Modifier.size(18.dp),
+                        tint = if (role.isLocked) palette.accent else palette.textSecondary
+                    )
+                }
+                IconButton(onClick = onMerge, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.CallMerge,
+                        contentDescription = "合并为他人别名",
+                        modifier = Modifier.size(18.dp),
+                        tint = palette.textSecondary
+                    )
+                }
+                IconButton(onClick = onToggleHidden, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = if (role.isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                        contentDescription = if (role.isHidden) "恢复显示" else "屏蔽此条目",
+                        modifier = Modifier.size(18.dp),
+                        tint = palette.textSecondary
+                    )
+                }
+            }
+        }
+
+        if (expandedContext && role.sampleContexts.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            BentoNestedTile(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 12.dp
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    role.sampleContexts.forEach { ctx ->
+                        Text("· $ctx", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoicePickerDialog(
+    role: RoleItem,
+    voices: List<VoiceProfileEntity>,
+    dynamicTierMap: Map<String, VoiceTier>,
+    onDismiss: () -> Unit,
+    onSelect: (VoiceProfile) -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var query by remember { mutableStateOf("") }
+    val preferredPool = VoicePool.from(role.gender, role.ageGroup)
+    val candidates = remember(voices, query, preferredPool) {
+        voices.filter { !it.isBlacklisted }
+            .filter {
+                query.isBlank() ||
+                    it.speakerName.contains(query, ignoreCase = true) ||
+                    it.desc.contains(query, ignoreCase = true)
+            }
+            .sortedWith(
+                compareByDescending<VoiceProfileEntity> { preferredPool != null && it.pool == preferredPool.name }
+                    .thenByDescending { it.isPinned }
+                    .thenBy { if (it.customOrder >= 0) 0 else 1 }
+                    .thenBy { if (it.customOrder >= 0) it.customOrder else Int.MAX_VALUE }
+                    .thenByDescending { it.naturalnessScore }
+            )
+            .take(80)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("为「${role.name}」选音色", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.height(380.dp)) {
+                BentoSearchField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "搜索音色名..."
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(candidates, key = { it.id }) { entity ->
+                        val vp = entity.toProfile()
+                        BentoNestedTile(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { onSelect(vp) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val tier = dynamicTierMap[vp.id] ?: vp.tier
+                                Surface(
+                                    color = tierContainerColor(tier, palette.isDark),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = tier.badge,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        color = tierTextColor(tier, palette.isDark),
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        vp.speakerName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        "${vp.pool.label} · ${vp.sampleRate / 1000}k · ${vp.desc}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
