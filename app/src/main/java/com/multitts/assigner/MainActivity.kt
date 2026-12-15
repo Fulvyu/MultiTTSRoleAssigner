@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,10 +52,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.ui.BooksScreen
+import com.multitts.assigner.ui.LegadoBridgeScreen
 import com.multitts.assigner.ui.MainViewModel
 import com.multitts.assigner.ui.RolesScreen
 import com.multitts.assigner.ui.ScanProgressDialog
@@ -82,6 +86,7 @@ class MainActivity : ComponentActivity() {
                 val engines by viewModel.engines.collectAsState()
                 val scanProgress by viewModel.scanProgress.collectAsState()
                 val llmProgress by viewModel.llmProgress.collectAsState()
+                val legadoState by viewModel.legadoState.collectAsState()
 
                 val snackbarHostState = remember { SnackbarHostState() }
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -92,6 +97,17 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     viewModel.toastEvent.collect { msg ->
                         snackbarHostState.showSnackbar(msg)
+                    }
+                }
+
+                // 首次切到「阅读」Tab 时自动刷新书架，免去手动点一次刷新
+                LaunchedEffect(selectedTab) {
+                    if (selectedTab == 1 &&
+                        legadoState.books.isEmpty() &&
+                        !legadoState.isLoading &&
+                        legadoState.errorMessage == null
+                    ) {
+                        viewModel.refreshLegadoBookshelf()
                     }
                 }
 
@@ -247,7 +263,23 @@ class MainActivity : ComponentActivity() {
                                     onDeleteBook = { id -> viewModel.deleteBook(id) }
                                 )
 
-                                1 -> VoicesScreen(
+                                1 -> LegadoBridgeScreen(
+                                    state = legadoState,
+                                    localProjects = books,
+                                    settings = settings,
+                                    onRefresh = { viewModel.refreshLegadoBookshelf() },
+                                    onUpdateConnection = { mode, customPkg, httpUrl ->
+                                        viewModel.updateLegadoConnection(mode, customPkg, httpUrl)
+                                    },
+                                    onStartExtract = { lBook, rMode, start1, end1, sMode ->
+                                        viewModel.importFromLegado(lBook, rMode, start1, end1, sMode)
+                                    },
+                                    onOpenLinkedProject = { bookId ->
+                                        viewModel.selectBook(bookId)
+                                    }
+                                )
+
+                                2 -> VoicesScreen(
                                     voices = voices,
                                     engines = engines,
                                     excludeAllNarrators = settings.excludeAllNarrators,
@@ -292,7 +324,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
 
-                                2 -> SettingsScreen(
+                                3 -> SettingsScreen(
                                     settings = settings,
                                     settingsStore = viewModel.settingsStore,
                                     onTestLlm = { viewModel.testLlmConnection() }
@@ -394,8 +426,9 @@ private fun BentoBottomBar(
     val palette = LocalBentoPalette.current
     val tabs = listOf(
         Triple(0, "仪表盘", Icons.AutoMirrored.Filled.MenuBook),
-        Triple(1, "音色库", Icons.Default.RecordVoiceOver),
-        Triple(2, "设置", Icons.Default.Settings)
+        Triple(1, "阅读", Icons.Default.Sync),
+        Triple(2, "音色库", Icons.Default.RecordVoiceOver),
+        Triple(3, "设置", Icons.Default.Settings)
     )
     Surface(color = palette.card) {
         Column {
@@ -404,8 +437,8 @@ private fun BentoBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 tabs.forEach { (idx, title, icon) ->
                     val active = selectedTab == idx
@@ -431,26 +464,29 @@ private fun BentoNavPill(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalBentoPalette.current
-    Row(
+    Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(if (active) palette.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(vertical = 9.dp, horizontal = 8.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = if (active) palette.accent else palette.textSecondary
         )
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            fontSize = 11.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            color = if (active) palette.accent else palette.textSecondary
+            color = if (active) palette.accent else palette.textSecondary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

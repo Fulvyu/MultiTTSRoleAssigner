@@ -31,7 +31,10 @@ data class BookProjectEntity(
     val roleCount: Int = 0,
     val assignedCount: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val legadoBookUrl: String = "",
+    val legadoLastChapterIndex: Int = -1,
+    val legadoScannedChapters: Int = 0
 )
 
 @Entity(

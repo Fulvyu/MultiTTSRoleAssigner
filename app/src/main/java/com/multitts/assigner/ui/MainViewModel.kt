@@ -10,6 +10,10 @@ import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.LegadoBookInfo
+import com.multitts.assigner.data.model.LegadoBridgeState
+import com.multitts.assigner.data.model.LegadoConnectionMode
+import com.multitts.assigner.data.model.LegadoRangeMode
 import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
@@ -71,6 +75,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvent = _toastEvent.asSharedFlow()
+
+    private val _legadoState = MutableStateFlow(LegadoBridgeState())
+    val legadoState: StateFlow<LegadoBridgeState> = _legadoState.asStateFlow()
+
+    private var lastLegadoAuthority: String? = null
 
     init {
         viewModelScope.launch {
@@ -320,6 +329,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val deleted = repo.deleteCustomVoicePack(engineCode)
             _toastEvent.tryEmit("已移除「$engineName」导入的 $deleted 个发音人")
+        }
+    }
+
+    fun refreshLegadoBookshelf() {
+        viewModelScope.launch {
+            _legadoState.value = _legadoState.value.copy(isLoading = true, errorMessage = null)
+            val res = repo.fetchLegadoBookshelf()
+            res.onSuccess { resp ->
+                lastLegadoAuthority = resp.resolvedAuthority
+                _legadoState.value = LegadoBridgeState(
+                    isLoading = false,
+                    connectedLabel = resp.channelLabel,
+                    errorMessage = null,
+                    books = resp.books
+                )
+            }.onFailure { err ->
+                _legadoState.value = _legadoState.value.copy(
+                    isLoading = false,
+                    connectedLabel = null,
+                    errorMessage = err.message ?: "连接阅读失败"
+                )
+            }
+        }
+    }
+
+    fun updateLegadoConnection(
+        mode: LegadoConnectionMode,
+        customPackage: String,
+        httpBaseUrl: String
+    ) {
+        settingsStore.update {
+            it.copy(
+                legadoMode = mode,
+                legadoCustomPackage = customPackage,
+                legadoHttpBaseUrl = httpBaseUrl
+            )
+        }
+        refreshLegadoBookshelf()
+    }
+
+    fun importFromLegado(
+        legadoBook: LegadoBookInfo,
+        rangeMode: LegadoRangeMode,
+        customStartOneBased: Int,
+        customEndOneBased: Int,
+        scanMode: ScanMode
+    ) {
+        viewModelScope.launch {
+            cancelScanFlag.set(false)
+            _scanProgress.value = ScanProgress("准备联动阅读", 0.02f, "正在连接阅读书架...")
+            val result = repo.importAndAnalyzeLegadoBook(
+                legadoBook = legadoBook,
+                resolvedAuthority = lastLegadoAuthority,
+                rangeMode = rangeMode,
+                customStartOneBased = customStartOneBased,
+                customEndOneBased = customEndOneBased,
+                scanMode = scanMode,
+                isCancelled = { cancelScanFlag.get() },
+                onResetCancelForAnalysis = { cancelScanFlag.set(false) }
+            ) { progress ->
+                _scanProgress.value = progress
+            }
+            val wasStopped = cancelScanFlag.get()
+            _scanProgress.value = null
+            result.onSuccess { bookId ->
+                _selectedBookId.value = bookId
+                val msg = if (wasStopped) "已保留中断前识别出的角色并完成配音"
+                else "《${legadoBook.name}》提取与配音完成"
+                _toastEvent.tryEmit(msg)
+            }.onFailure { err ->
+                _toastEvent.tryEmit("阅读联动提取失败：${err.message ?: "未知错误"}")
+            }
         }
     }
 }

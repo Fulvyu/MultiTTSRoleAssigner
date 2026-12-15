@@ -11,6 +11,9 @@ import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
 import com.multitts.assigner.data.model.AssignOptions
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.LegadoBookInfo
+import com.multitts.assigner.data.model.LegadoChapterInfo
+import com.multitts.assigner.data.model.LegadoRangeMode
 import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
@@ -19,6 +22,9 @@ import com.multitts.assigner.data.model.VoiceCatalogFile
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.DialogueScanner
+import com.multitts.assigner.engine.LegadoBookshelfResponse
+import com.multitts.assigner.engine.LegadoClient
+import com.multitts.assigner.engine.LegadoConfig
 import com.multitts.assigner.engine.LlmRefiner
 import com.multitts.assigner.engine.MultiTtsExporter
 import com.multitts.assigner.engine.NerModelData
@@ -28,6 +34,7 @@ import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.engine.VoicePackImporter
 import com.multitts.assigner.engine.VoiceTierResolver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -295,6 +302,297 @@ class AppRepository(
                 db.roleDao().replaceBookRoles(bookId, entities)
 
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色"))
+                bookId
+            } finally {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    /**
+     * 读取 Legado 阅读书架。
+     */
+    suspend fun fetchLegadoBookshelf(): Result<LegadoBookshelfResponse> = withContext(Dispatchers.IO) {
+        val s = settingsStore.settings.value
+        val cfg = LegadoConfig(
+            mode = s.legadoMode,
+            customPackage = s.legadoCustomPackage,
+            httpBaseUrl = s.legadoHttpBaseUrl
+        )
+        LegadoClient.fetchBookshelf(context, cfg)
+    }
+
+    /**
+     * 从阅读软件拉取指定书籍的章节范围，自动提取人物并按顺延/区间回收策略完成配音，写入本地独立书籍工程。
+     */
+    suspend fun importAndAnalyzeLegadoBook(
+        legadoBook: LegadoBookInfo,
+        resolvedAuthority: String?,
+        rangeMode: LegadoRangeMode,
+        customStartOneBased: Int,
+        customEndOneBased: Int,
+        scanMode: ScanMode,
+        isCancelled: () -> Boolean,
+        onResetCancelForAnalysis: () -> Unit,
+        onProgress: (ScanProgress) -> Unit
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSeeded()
+            val settings = settingsStore.settings.value
+            val cfg = LegadoConfig(
+                mode = settings.legadoMode,
+                customPackage = settings.legadoCustomPackage,
+                httpBaseUrl = settings.legadoHttpBaseUrl
+            )
+
+            val bertNer = getOrInitOnnxNer(onProgress)
+            onProgress(ScanProgress("读取阅读目录", 0.04f, "正在获取《${legadoBook.name}》目录..."))
+
+            val existingBook = db.bookDao().getByLegadoUrl(legadoBook.bookUrl)
+            val chapters = LegadoClient.fetchChapterList(context, cfg, legadoBook.bookUrl, resolvedAuthority)
+                .getOrElse {
+                    val count = legadoBook.totalChapterNum.coerceAtLeast(1)
+                    (0 until count).map { idx -> LegadoChapterInfo(idx, "第${idx + 1}章") }
+                }
+
+            val effectiveTotal = maxOf(chapters.size, legadoBook.totalChapterNum).coerceAtLeast(1)
+            val lastScanned = existingBook?.legadoLastChapterIndex ?: -1
+            val targetRange = LegadoClient.resolveChapterRange(
+                mode = rangeMode,
+                totalChapters = effectiveTotal,
+                durChapterIndex = legadoBook.durChapterIndex,
+                lastScannedIndex = lastScanned,
+                customStartOneBased = customStartOneBased,
+                customEndOneBased = customEndOneBased
+            )
+
+            if (targetRange.isEmpty()) {
+                throw IllegalStateException("已扫至当前最新章（共 $effectiveTotal 章），暂无新章节需要追更")
+            }
+
+            val chapterByIdx = chapters.associateBy { it.index }
+            val targetChapters = targetRange.mapNotNull { idx ->
+                val ch = chapterByIdx[idx] ?: LegadoChapterInfo(idx, "第${idx + 1}章")
+                if (ch.isVolume) null else ch
+            }.ifEmpty {
+                targetRange.map { idx -> LegadoChapterInfo(idx, "第${idx + 1}章") }
+            }
+
+            val tmpFile = File.createTempFile("legado_para_", ".txt", context.cacheDir)
+            try {
+                var totalChars = 0L
+                var paragraphCount = 0
+                var fetchedChapters = 0
+                var skippedChapters = 0
+                var maxFetchedIdx = -1
+
+                tmpFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                    val totalTarget = targetChapters.size.coerceAtLeast(1)
+                    for (i in targetChapters.indices) {
+                        if (isCancelled()) break
+                        val ch = targetChapters[i]
+                        onProgress(
+                            ScanProgress(
+                                stage = "正在从阅读读取正文",
+                                progress = 0.05f + 0.37f * ((i + 1).toFloat() / totalTarget),
+                                detail = "${ch.title} (${i + 1}/$totalTarget · 已获取 $fetchedChapters 章" +
+                                    (if (skippedChapters > 0) " · 跳过 $skippedChapters" else "") + ")",
+                                canStopEarly = fetchedChapters > 0
+                            )
+                        )
+                        val contentRes = LegadoClient.fetchChapterContent(
+                            context = context,
+                            config = cfg,
+                            bookUrl = legadoBook.bookUrl,
+                            chapterIndex = ch.index,
+                            resolvedAuthority = resolvedAuthority
+                        )
+                        if (contentRes.isSuccess) {
+                            val paras = LegadoClient.splitContentToParagraphs(contentRes.getOrThrow())
+                            if (paras.isNotEmpty()) {
+                                if (ch.title.isNotBlank()) {
+                                    writer.write(ch.title)
+                                    writer.newLine()
+                                    totalChars += ch.title.length
+                                    paragraphCount++
+                                }
+                                for (p in paras) {
+                                    writer.write(p)
+                                    writer.newLine()
+                                    totalChars += p.length
+                                    paragraphCount++
+                                }
+                                fetchedChapters++
+                                maxFetchedIdx = maxOf(maxFetchedIdx, ch.index)
+                            } else {
+                                skippedChapters++
+                            }
+                        } else {
+                            skippedChapters++
+                        }
+                        if (!legadoBook.isLocal && i + 1 < targetChapters.size && !isCancelled()) {
+                            delay(40)
+                        }
+                    }
+                }
+
+                if (fetchedChapters == 0 || totalChars == 0L || paragraphCount == 0) {
+                    val reason = if (isCancelled()) "已取消读取，尚未拉取到章节内容"
+                    else "所选范围未获取到正文内容（请确认书源可用或先在阅读中缓存章节）"
+                    throw IllegalStateException(reason)
+                }
+
+                // 若在拉取章节阶段点击停止且已拿到正文，重置取消标志以平滑完成这批正文的 NER 识别
+                if (isCancelled()) {
+                    onResetCancelForAnalysis()
+                }
+
+                val scanner = DialogueScanner(getNerModel(), bertNer)
+                val candidates = scanner.scanParagraphFile(
+                    tempParagraphFile = tmpFile,
+                    totalParagraphs = paragraphCount,
+                    scanMode = scanMode,
+                    isCancelled = isCancelled
+                ) { p ->
+                    onProgress(
+                        ScanProgress(
+                            stage = p.stage,
+                            progress = 0.42f + p.progress * 0.50f,
+                            detail = p.detail,
+                            discoveredRoles = p.discoveredRoles,
+                            canStopEarly = p.canStopEarly
+                        )
+                    )
+                }
+
+                onProgress(ScanProgress("智能顺延分配音色", 0.94f, "正在按拟人度分池匹配音色", candidates.size))
+
+                val existingRoles = if (existingBook != null) {
+                    db.roleDao().getByBook(existingBook.id).map { it.toDomain() }
+                } else {
+                    emptyList()
+                }
+                val isAppendRange = existingBook != null && (
+                    rangeMode == LegadoRangeMode.INCREMENTAL ||
+                        (existingBook.legadoLastChapterIndex >= 0 && targetRange.first > existingBook.legadoLastChapterIndex)
+                    )
+                val offsetBase = if (isAppendRange && existingBook != null) existingBook.totalChars else 0L
+
+                val existingByName = existingRoles.associateBy { it.name }
+                val existingByAlias = HashMap<String, RoleItem>()
+                existingRoles.forEach { r -> r.aliases.forEach { a -> existingByAlias[a] = r } }
+
+                val originalLockByKey = HashMap<String, Boolean>(existingRoles.size)
+                existingRoles.forEach { r -> originalLockByKey[legacyRoleKey(r)] = r.isLocked }
+                val matchedExistingIds = HashSet<Long>()
+
+                val mergedFromScan = candidates.map { cand ->
+                    val adjFirst = if (cand.firstPos >= 0L) cand.firstPos + offsetBase else -1L
+                    val adjLast = if (cand.lastPos >= 0L) cand.lastPos + offsetBase else -1L
+                    val prev = existingByName[cand.name] ?: existingByAlias[cand.name]
+                    if (prev != null) {
+                        matchedExistingIds.add(prev.id)
+                        val (mergedFirst, mergedLast) = mergeBounds(prev.firstPos, prev.lastPos, adjFirst, adjLast)
+                        val nextDialogue = if (isAppendRange) prev.dialogueCount + cand.dialogueCount
+                        else maxOf(prev.dialogueCount, cand.dialogueCount)
+                        val nextTotal = if (isAppendRange) prev.totalCount + cand.totalCount
+                        else maxOf(prev.totalCount, cand.totalCount)
+                        prev.copy(
+                            dialogueCount = nextDialogue,
+                            totalCount = nextTotal,
+                            sampleContexts = if (cand.sampleContexts.isNotEmpty()) cand.sampleContexts else prev.sampleContexts,
+                            isLocked = prev.isLocked || !prev.speakerId.isNullOrBlank(),
+                            firstPos = mergedFirst,
+                            lastPos = mergedLast
+                        )
+                    } else {
+                        RoleItem(
+                            name = cand.name,
+                            aliases = cand.aliases,
+                            dialogueCount = cand.dialogueCount,
+                            totalCount = cand.totalCount,
+                            gender = cand.gender,
+                            ageGroup = cand.ageGroup,
+                            sampleContexts = cand.sampleContexts,
+                            firstPos = adjFirst,
+                            lastPos = adjLast
+                        )
+                    }
+                }
+
+                // 保留上次已扫出但本次新增范围未出现的老角色（防追更时前期角色丢失）
+                val carriedOldRoles = existingRoles
+                    .filter { it.id !in matchedExistingIds }
+                    .map { prev -> prev.copy(isLocked = prev.isLocked || !prev.speakerId.isNullOrBlank()) }
+                val rawRoles = mergedFromScan + carriedOldRoles
+
+                val nextBookTotalChars = if (existingBook != null) {
+                    if (isAppendRange) existingBook.totalChars + totalChars
+                    else maxOf(existingBook.totalChars, totalChars)
+                } else {
+                    totalChars
+                }
+
+                val assignResult = runAssignmentInternal(
+                    roles = rawRoles,
+                    options = buildOptionsForBook(existingBook, settings, totalCharsOverride = nextBookTotalChars)
+                )
+
+                val finalRoles = assignResult.roles.map { r ->
+                    val origLock = originalLockByKey[legacyRoleKey(r)]
+                    if (origLock != null) r.copy(isLocked = origLock) else r
+                }
+
+                val now = System.currentTimeMillis()
+                val formatLabel = if (legadoBook.isLocal) "阅读本地" else "阅读网文"
+                val finalLastIdx = maxOf(existingBook?.legadoLastChapterIndex ?: -1, maxFetchedIdx)
+                val finalScannedCount = if (isAppendRange && existingBook != null) {
+                    existingBook.legadoScannedChapters + fetchedChapters
+                } else {
+                    fetchedChapters
+                }
+
+                val bookId = if (existingBook != null) {
+                    db.bookDao().update(
+                        existingBook.copy(
+                            fileName = "Legado·${legadoBook.name}",
+                            format = formatLabel,
+                            totalChars = nextBookTotalChars,
+                            roleCount = finalRoles.count { !it.isHidden },
+                            assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
+                            updatedAt = now,
+                            legadoBookUrl = legadoBook.bookUrl,
+                            legadoLastChapterIndex = finalLastIdx,
+                            legadoScannedChapters = finalScannedCount
+                        )
+                    )
+                    existingBook.id
+                } else {
+                    db.bookDao().insert(
+                        BookProjectEntity(
+                            title = legadoBook.name,
+                            fileName = "Legado·${legadoBook.name}",
+                            format = formatLabel,
+                            totalChars = nextBookTotalChars,
+                            sortMetric = settings.defaultSortMetric.name,
+                            minSpeakThreshold = settings.defaultMinSpeakThreshold,
+                            exclusiveHeroCount = settings.defaultExclusiveHeroCount,
+                            includeGenericRoles = settings.defaultIncludeGenericRoles,
+                            roleCount = finalRoles.count { !it.isHidden },
+                            assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
+                            createdAt = now,
+                            updatedAt = now,
+                            legadoBookUrl = legadoBook.bookUrl,
+                            legadoLastChapterIndex = finalLastIdx,
+                            legadoScannedChapters = finalScannedCount
+                        )
+                    )
+                }
+
+                val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
+                db.roleDao().replaceBookRoles(bookId, entities)
+
+                onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色（读取 $fetchedChapters 章）"))
                 bookId
             } finally {
                 tmpFile.delete()
@@ -686,6 +984,8 @@ class AppRepository(
         val l = maxOf(lastA, lastB)
         return f to if (f >= 0L && l < f) f else l
     }
+
+    private fun legacyRoleKey(r: RoleItem): String = if (r.id > 0L) "id:${r.id}" else "name:${r.name}"
 
     private suspend fun refreshBookCounters(bookId: Long) {
         val book = db.bookDao().getById(bookId) ?: return

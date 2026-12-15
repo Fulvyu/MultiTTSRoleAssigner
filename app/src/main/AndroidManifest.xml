@@ -1,8 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 仅在用户主动填写并点击可选 AI 精修接口时使用网络 -->
+    <!-- 仅在用户主动填写 AI 精修接口或连接阅读 HTTP Web 服务时使用网络 -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android 11+ 包可见性声明：允许直连阅读软件导出的 ReaderProvider -->
+    <queries>
+        <package android:name="io.legato.kazusa" />
+        <package android:name="io.legato.kazusa.debug" />
+        <package android:name="io.legado.app.release" />
+        <package android:name="io.legado.app" />
+        <package android:name="io.legado.app.beta" />
+        <provider android:authorities="io.legato.kazusa.readerProvider" />
+        <provider android:authorities="io.legato.kazusa.debug.readerProvider" />
+        <provider android:authorities="io.legado.app.release.readerProvider" />
+        <provider android:authorities="io.legado.app.readerProvider" />
+        <provider android:authorities="io.legado.app.beta.readerProvider" />
+    </queries>
 
     <application
         android:name=".MultiTtsApp"
@@ -11,7 +25,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.MultiTTSRoleAssigner">
+        android:theme="@style/Theme.MultiTTSRoleAssigner"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

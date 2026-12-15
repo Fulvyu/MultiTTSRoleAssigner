@@ -2,6 +2,7 @@ package com.multitts.assigner.data.repo
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.multitts.assigner.data.model.LegadoConnectionMode
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.ThemeMode
 import com.multitts.assigner.data.model.TierCutoffs
@@ -22,7 +23,10 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.LIGHT,
     val llmBaseUrl: String = "https://api.deepseek.com/v1",
     val llmApiKey: String = "",
-    val llmModel: String = "deepseek-chat"
+    val llmModel: String = "deepseek-chat",
+    val legadoMode: LegadoConnectionMode = LegadoConnectionMode.PROVIDER,
+    val legadoCustomPackage: String = "",
+    val legadoHttpBaseUrl: String = "http://127.0.0.1:1122"
 )
 
 /**
@@ -41,6 +45,10 @@ class SettingsStore(context: Context) {
         val sort = runCatching { SortMetric.valueOf(sortStr) }.getOrDefault(SortMetric.DIALOGUE_COUNT)
         val themeStr = prefs.getString("themeMode", ThemeMode.LIGHT.name) ?: ThemeMode.LIGHT.name
         val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.LIGHT)
+        val legadoModeStr = prefs.getString("legadoMode", LegadoConnectionMode.PROVIDER.name)
+            ?: LegadoConnectionMode.PROVIDER.name
+        val legadoMode = runCatching { LegadoConnectionMode.valueOf(legadoModeStr) }
+            .getOrDefault(LegadoConnectionMode.PROVIDER)
         val cutoffs = TierCutoffs(
             sPercent = prefs.getInt("tierSPercent", 10),
             aPercent = prefs.getInt("tierAPercent", 30),
@@ -59,7 +67,10 @@ class SettingsStore(context: Context) {
             themeMode = theme,
             llmBaseUrl = prefs.getString("llmBaseUrl", "https://api.deepseek.com/v1") ?: "https://api.deepseek.com/v1",
             llmApiKey = prefs.getString("llmApiKey", "") ?: "",
-            llmModel = prefs.getString("llmModel", "deepseek-chat") ?: "deepseek-chat"
+            llmModel = prefs.getString("llmModel", "deepseek-chat") ?: "deepseek-chat",
+            legadoMode = legadoMode,
+            legadoCustomPackage = prefs.getString("legadoCustomPackage", "") ?: "",
+            legadoHttpBaseUrl = prefs.getString("legadoHttpBaseUrl", "http://127.0.0.1:1122") ?: "http://127.0.0.1:1122"
         )
     }
 
@@ -72,7 +83,9 @@ class SettingsStore(context: Context) {
             tierCutoffs = raw.tierCutoffs.normalized(),
             llmBaseUrl = raw.llmBaseUrl.trim(),
             llmApiKey = raw.llmApiKey.trim(),
-            llmModel = raw.llmModel.trim()
+            llmModel = raw.llmModel.trim(),
+            legadoCustomPackage = raw.legadoCustomPackage.trim(),
+            legadoHttpBaseUrl = raw.legadoHttpBaseUrl.trim().trimEnd('/').ifEmpty { "http://127.0.0.1:1122" }
         )
         prefs.edit()
             .putString("defaultSortMetric", next.defaultSortMetric.name)
@@ -90,6 +103,9 @@ class SettingsStore(context: Context) {
             .putString("llmBaseUrl", next.llmBaseUrl)
             .putString("llmApiKey", next.llmApiKey)
             .putString("llmModel", next.llmModel)
+            .putString("legadoMode", next.legadoMode.name)
+            .putString("legadoCustomPackage", next.legadoCustomPackage)
+            .putString("legadoHttpBaseUrl", next.legadoHttpBaseUrl)
             .apply()
         _settings.value = next
     }

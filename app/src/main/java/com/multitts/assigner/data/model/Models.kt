@@ -279,3 +279,64 @@ data class ScanProgress(
     val discoveredRoles: Int = 0,
     val canStopEarly: Boolean = false
 )
+
+/**
+ * 与 Legado 阅读软件的连接通道模式。
+ */
+@Serializable
+enum class LegadoConnectionMode(val label: String) {
+    PROVIDER("免配置直连（推荐）"),
+    HTTP("HTTP Web服务")
+}
+
+/**
+ * 从 Legado 阅读书架读取到的书籍摘要信息。
+ */
+data class LegadoBookInfo(
+    val bookUrl: String,
+    val name: String,
+    val author: String = "",
+    val origin: String = "",
+    val originName: String = "",
+    val totalChapterNum: Int = 0,
+    val durChapterIndex: Int = 0,
+    val durChapterTitle: String = "",
+    val durChapterTime: Long = 0L,
+    val latestChapterTitle: String = "",
+    val type: Int = 0
+) {
+    /** 本地导入书籍在 Legado 中的 origin 固定为 loc_book（或以 ::loc_book 标识） */
+    val isLocal: Boolean
+        get() = origin == "loc_book" || origin.startsWith("loc_book")
+}
+
+/**
+ * 从 Legado 目录接口获取的单章元数据。
+ */
+data class LegadoChapterInfo(
+    val index: Int,
+    val title: String,
+    val url: String = "",
+    val isVolume: Boolean = false
+)
+
+/**
+ * 从阅读书架提取正文时的章节范围预设。
+ */
+enum class LegadoRangeMode(val label: String, val desc: String) {
+    INCREMENTAL("增量追更", "仅拉取上次已扫之后的最新章节并保留老角色音色"),
+    AROUND_CURRENT("围绕当前进度（推荐）", "前20章 ~ 后50章，开听即用且不易触发书源限流"),
+    READ_SO_FAR("已读进度全部", "第1章 ~ 当前阅读章节，完整覆盖至今人物"),
+    CUSTOM("自定义起止章", "手动输入起始与结束章节号"),
+    FULL_BOOK("全书所有章节", "适合本地书或已全本缓存的网文")
+}
+
+/**
+ * 阅读联动页面状态。
+ */
+data class LegadoBridgeState(
+    val isLoading: Boolean = false,
+    val connectedLabel: String? = null,
+    val errorMessage: String? = null,
+    val books: List<LegadoBookInfo> = emptyList()
+)

@@ -23,6 +23,9 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE id = :bookId")
     suspend fun getById(bookId: Long): BookProjectEntity?
 
+    @Query("SELECT * FROM books WHERE legadoBookUrl = :bookUrl LIMIT 1")
+    suspend fun getByLegadoUrl(bookUrl: String): BookProjectEntity?
+
     @Insert
     suspend fun insert(book: BookProjectEntity): Long
 
@@ -129,7 +132,7 @@ interface VoiceDao {
         VoiceProfileEntity::class,
         EngineStateEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -148,6 +151,14 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE roles ADD COLUMN firstPos INTEGER NOT NULL DEFAULT -1")
                 db.execSQL("ALTER TABLE roles ADD COLUMN lastPos INTEGER NOT NULL DEFAULT -1")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN legadoBookUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE books ADD COLUMN legadoLastChapterIndex INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE books ADD COLUMN legadoScannedChapters INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

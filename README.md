@@ -1,6 +1,6 @@
 # MultiTTS 配角助手（MultiTTS Role Assigner）
 
-面向有声小说阅读器 **MultiTTS** 的原生 Android 辅助配角配音工具（当前版本 `v4.1.0`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。支持本地离线导入 `.txt`（UTF-8 / UTF-16 / GB18030）与 `.epub` 小说，使用 12 层中文 NER 深度学习模型自动识别人物姓名、推测性别与年龄段、统计对话出场频次与活跃区间，并按自然度分池顺延分配 MultiTTS 音色，一键导出标准 `roles.yaml` `.zip` 配置包。
+面向有声小说阅读器 **MultiTTS** 的原生 Android 辅助配角配音工具（当前版本 `v5.0.0`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。支持本地导入 `.txt`（UTF-8 / UTF-16 / GB18030）与 `.epub` 小说，也支持直接联动 **Legado（阅读 MD3 / 原版）** 书架、正在阅读进度与净化正文；内置 12 层中文 NER 深度学习模型自动识别人物姓名、推测性别与年龄段、统计对话频次与活跃区间，并按自然度与区间回收策略分池顺延分配 MultiTTS 音色，一键导出标准 `roles.yaml` `.zip` 配置包。
 
 ---
 
@@ -23,31 +23,46 @@
    - 导入语音包 `.zip` / `config.yaml` 时基于 `FileChannel` 从 ZIP 中央目录直接定位配置段，**只读取发音人名称与 ID，跳过音频/模型大文件且不复制落盘**；支持删除已导入的自定义语音包；
    - 导出单书 `roles.yaml` 打包 `.zip`（`!!org.nobody.multitts.tts.role.RoleConfig`），并可选择附加常见路人甲兜底规则或连接用户自填的 OpenAI 兼容接口进行二次精修合并。
 
+5. **Legado 阅读软件双通道联动（v5.0 新增）**
+   - 新增独立底部 Tab「阅读」，默认免配置通过 Android `ReaderProvider` 自动探测 `io.legato.kazusa`（阅读 MD3）及原版 Legado 变体，亦可在右上角「连接」切至 HTTP `WebService`（默认 `http://127.0.0.1:1122`）；
+   - 自动置顶高亮「正在阅读」书籍，提供 4 档章节范围选择（围绕当前进度前 20 ~ 后 50 章 / 已读全部 / 自定义起止章 / 全书）与自动记忆已扫章节一键增量追更，提取途中随时可点「停止并保留」立即完成当前部分配音。
+
 ---
 
-## 构建前准备
+## 本地开发与构建
 
-由于体积约 `97.7 MB` 的中文 BERT ONNX 量化权重未直接提交到源码树，克隆仓库后请先拉取模型文件：
+### 1. 环境准备（JDK 17 + Android SDK API 34）
+
+- 可直接用 **Android Studio** 打开本项目根目录进行开发与运行；
+- 本项目在 `.gitignore` 中排除了约 `97.7 MB` 的中文 BERT ONNX 量化权重。若你是新克隆仓库（非完整本地迁移包）且 `app/src/main/assets/ner/model.int8.onnx` 不存在，请先执行：
 
 ```bash
 python tools/download_bert_ner.py
 ```
 
-脚本会自动下载模型至 `app/src/main/assets/ner/model.int8.onnx` 并校验文件大小（`102,458,627` 字节）。
+### 2. 命令行编译与测试
 
-### 编译与测试（JDK 17 + Android SDK API 34）
+- **方式 A：使用自带的一键构建脚本（推荐）**
 
-在工程根目录确保已配置 Android SDK（或存在含 `sdk.dir` 的 `local.properties`）后执行：
-
-```bash
-gradle testDebugUnitTest assembleDebug
+```powershell
+.\build-apk.ps1              # 本地离线运行全量单测并打包 Debug APK
+.\build-apk.ps1 -SkipTests   # 跳过单元测试直接打包
+.\build-apk.ps1 -Online      # 允许 Gradle 联网同步依赖
 ```
 
-输出 Debug APK 位于 `app/build/outputs/apk/debug/app-debug.apk`（本项目针对 `arm64-v8a` 架构打包；如需直接安装，可前往仓库 **Releases** 页面下载编译好的成品 APK）。
+- **方式 B：使用标准 Gradle Wrapper**
+
+```powershell
+.\gradlew.bat testDebugUnitTest assembleDebug --offline
+```
+
+输出 Debug APK 位于 `app\build\outputs\apk\debug\app-debug.apk`（脚本会自动复制一份至 `release\MultiTTS配角助手-latest.apk`，仅含 `arm64-v8a` 架构）。
 
 ---
 
 ## 目录结构
 
-- `app/`：Android 主工程源码（`data/` 模型与 Room 数据库、`engine/` NER 扫描与音色分配/导出引擎、`ui/` Bento 风格 Compose 界面与单测）
+- `app/`：Android 主工程源码（`data/` 模型与 Room 数据库、`engine/` NER 扫描、Legado 联动、音色分配与导出引擎、`ui/` Bento 风格 Compose 界面与单测）
+- `gradle/` & `gradlew*`：Gradle Wrapper 配置与启动脚本
 - `tools/`：离线预处理与模型构建脚本（音色库整理、双字词库生成、性别正则提取及 ONNX 模型下载脚本）
+- `build-apk.ps1`：Windows 本地一键测试与打包脚本
