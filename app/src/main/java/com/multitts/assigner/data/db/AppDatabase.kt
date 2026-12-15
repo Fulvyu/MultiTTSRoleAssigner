@@ -17,6 +17,9 @@ interface BookDao {
     @Query("SELECT * FROM books ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<BookProjectEntity>>
 
+    @Query("SELECT * FROM books ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<BookProjectEntity>
+
     @Query("SELECT * FROM books WHERE id = :bookId")
     fun observeById(bookId: Long): Flow<BookProjectEntity?>
 
@@ -46,6 +49,12 @@ interface RoleDao {
 
     @Query("SELECT * FROM roles WHERE id = :roleId")
     suspend fun getById(roleId: Long): CharacterRoleEntity?
+
+    @Query("SELECT * FROM roles WHERE bookId = :bookId AND name = :name LIMIT 1")
+    suspend fun findByBookAndName(bookId: Long, name: String): CharacterRoleEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSingle(role: CharacterRoleEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(roles: List<CharacterRoleEntity>)
@@ -125,20 +134,37 @@ interface VoiceDao {
     suspend fun deleteEngine(engineCode: String)
 }
 
+@Dao
+interface BlacklistDao {
+    @Query("SELECT word FROM blacklist_words ORDER BY word ASC")
+    fun observeAll(): Flow<List<String>>
+
+    @Query("SELECT word FROM blacklist_words")
+    suspend fun getAll(): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: BlacklistWordEntity)
+
+    @Query("DELETE FROM blacklist_words WHERE word = :word")
+    suspend fun delete(word: String)
+}
+
 @Database(
     entities = [
         BookProjectEntity::class,
         CharacterRoleEntity::class,
         VoiceProfileEntity::class,
-        EngineStateEntity::class
+        EngineStateEntity::class,
+        BlacklistWordEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
     abstract fun roleDao(): RoleDao
     abstract fun voiceDao(): VoiceDao
+    abstract fun blacklistDao(): BlacklistDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -159,6 +185,17 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE books ADD COLUMN legadoBookUrl TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE books ADD COLUMN legadoLastChapterIndex INTEGER NOT NULL DEFAULT -1")
                 db.execSQL("ALTER TABLE books ADD COLUMN legadoScannedChapters INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE roles ADD COLUMN isDynamic INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS blacklist_words (" +
+                        "word TEXT NOT NULL, " +
+                        "PRIMARY KEY(word))"
+                )
             }
         }
     }

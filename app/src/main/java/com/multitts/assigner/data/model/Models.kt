@@ -225,6 +225,7 @@ data class RoleItem(
     val speakerName: String? = null,
     val isLocked: Boolean = false,
     val isHidden: Boolean = false,
+    val isDynamic: Boolean = false,
     val firstPos: Long = -1L,
     val lastPos: Long = -1L
 ) {

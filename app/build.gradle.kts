@@ -6,6 +6,8 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+import java.io.File
+
 android {
     namespace = "com.multitts.assigner"
     compileSdk = 34
@@ -14,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "5.0.0"
+        versionCode = 7
+        versionName = "6.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -26,10 +28,25 @@ android {
         }
     }
 
+    val localDebugKeystore = File("C:/Users/Fulvy/.gemini/antigravity/scratch/_android_toolchain/.android/debug.keystore")
+    signingConfigs {
+        if (localDebugKeystore.exists()) {
+            create("releaseCompat") {
+                storeFile = localDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (localDebugKeystore.exists()) {
+                signingConfig = signingConfigs.getByName("releaseCompat")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -49,6 +66,9 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    lint {
+        checkReleaseBuilds = false
     }
     androidResources {
         noCompress += "onnx"

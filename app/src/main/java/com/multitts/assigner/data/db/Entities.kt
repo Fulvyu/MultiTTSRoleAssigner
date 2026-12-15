@@ -63,6 +63,7 @@ data class CharacterRoleEntity(
     val speakerName: String? = null,
     val isLocked: Boolean = false,
     val isHidden: Boolean = false,
+    val isDynamic: Boolean = false,
     val firstPos: Long = -1L,
     val lastPos: Long = -1L
 ) {
@@ -80,6 +81,7 @@ data class CharacterRoleEntity(
         speakerName = speakerName,
         isLocked = isLocked,
         isHidden = isHidden,
+        isDynamic = isDynamic,
         firstPos = firstPos,
         lastPos = lastPos
     )
@@ -99,6 +101,7 @@ data class CharacterRoleEntity(
             speakerName = role.speakerName,
             isLocked = role.isLocked,
             isHidden = role.isHidden,
+            isDynamic = role.isDynamic,
             firstPos = role.firstPos,
             lastPos = role.lastPos
         )
@@ -191,4 +194,9 @@ data class EngineStateEntity(
     val engineName: String,
     val isEnabled: Boolean = true,
     val voiceCount: Int = 0
+)
+
+@Entity(tableName = "blacklist_words")
+data class BlacklistWordEntity(
+    @PrimaryKey val word: String
 )

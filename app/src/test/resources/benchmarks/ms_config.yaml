@@ -1,0 +1,31 @@
+microsoft:
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: null
+  code: zh-CN-XiaoxiaoNeural
+  desc: zh-CN,Xiaoxiao
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 晓晓
+  note: v1.0.9.0
+  param: Microsoft Xiaoxiao (Natural) - Chinese (Simplified, China)
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: null
+  code: zh-CN-YunxiNeural
+  desc: zh-CN,Yunxi
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 云希
+  note: v1.0.4.0
+  param: Microsoft Yunxi (Natural) - Chinese (Simplified, China)
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0

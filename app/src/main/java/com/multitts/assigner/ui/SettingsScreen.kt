@@ -42,6 +42,7 @@ import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoExpressiveSlider
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSegmentedBar
+import com.multitts.assigner.ui.components.BentoSubPageScaffold
 import com.multitts.assigner.ui.components.BentoToggleCard
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.components.TierCutoffsEditorContent
@@ -52,25 +53,31 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: AppSettings,
     settingsStore: SettingsStore,
-    onTestLlm: () -> Unit
+    onTestLlm: () -> Unit,
+    onBack: (() -> Unit)? = null
 ) {
     val palette = LocalBentoPalette.current
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.canvas)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "策略与外观设置",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = palette.textPrimary
-        )
+    val body: @Composable (Modifier) -> Unit = { modifier ->
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(palette.canvas)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (onBack == null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "策略与外观设置",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+            }
 
         // 1. 外观主题模式（图二同款分段胶囊）
         BentoCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
@@ -359,6 +366,15 @@ fun SettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+
+    if (onBack != null) {
+        BentoSubPageScaffold(title = "配角策略与外观设置", onBack = onBack) { inner ->
+            body(Modifier.padding(inner))
+        }
+    } else {
+        body(Modifier)
     }
 }
 

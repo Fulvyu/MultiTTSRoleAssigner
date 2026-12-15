@@ -1,0 +1,640 @@
+package com.multitts.assigner.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Rule
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.repo.AppSettings
+import com.multitts.assigner.ui.components.BentoCard
+import com.multitts.assigner.ui.components.BentoMenuItemRow
+import com.multitts.assigner.ui.components.BentoSubPageScaffold
+import com.multitts.assigner.ui.components.BentoSwitchRow
+import com.multitts.assigner.ui.theme.LocalBentoPalette
+
+/**
+ * Tab 4：更多工具与设置中心（合并代理进阶工具与配角/外观设置）。
+ */
+@Composable
+fun MoreHubScreen(
+    viewModel: ProxyViewModel,
+    appSettings: AppSettings,
+    onOpenDecisions: () -> Unit,
+    onOpenSandbox: () -> Unit,
+    onOpenTextRules: () -> Unit,
+    onOpenLocalLlm: () -> Unit,
+    onOpenAdvanced: () -> Unit,
+    onOpenAssignerSettings: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    val mem by viewModel.memoryStats.collectAsState()
+    val logs by viewModel.liveLogs.collectAsState()
+    val blacklist by viewModel.blacklistWords.collectAsState()
+    var showBlacklistDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.canvas)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "更多",
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            color = palette.textPrimary
+        )
+
+        BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.Psychology,
+                iconTint = palette.accent,
+                iconBg = palette.accentSoft,
+                title = "疑难判定中心与角色纠偏",
+                subtitle = "已记录 ${logs.size} 条对话归属依据 · 纠偏实时同步书库",
+                onClick = onOpenDecisions
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.Science,
+                iconTint = palette.statusGreen,
+                iconBg = palette.statusGreenBg,
+                title = "真声试听与疑难试测台",
+                subtitle = "粘贴任意小说片段现场试听多角色切换效果",
+                onClick = onOpenSandbox
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.Rule,
+                iconTint = palette.accent,
+                iconBg = palette.accentSoft,
+                title = "特殊文体识别规则",
+                subtitle = "第一人称“我”、系统面板、心理独白与转述隔离",
+                onClick = onOpenTextRules
+            )
+        }
+
+        BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.Memory,
+                iconTint = palette.amber,
+                iconBg = palette.amberSoft,
+                title = "增强档端侧大模型 (GGUF)",
+                subtitle = "当前内存 ${mem.totalMb}MB · ${if (settings.ggufModelName.isNotBlank()) settings.ggufModelName else "未导入外置模型（含可复制下载链接）"}",
+                onClick = onOpenLocalLlm
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.Build,
+                iconTint = palette.textSecondary,
+                iconBg = palette.nestedTile,
+                title = "高级连接与老版兼容",
+                subtitle = "默认旁白、语音包导入、端口与系统 TTS 兜底设置",
+                onClick = onOpenAdvanced
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.Block,
+                iconTint = palette.danger,
+                iconBg = palette.dangerSoft,
+                title = "全局非人名黑名单",
+                subtitle = "已过滤 ${blacklist.size} 个误判词（同时作用于扫描与听书代理）",
+                onClick = { showBlacklistDialog = true }
+            )
+        }
+
+        BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.Tune,
+                iconTint = palette.accent,
+                iconBg = palette.accentSoft,
+                title = "配角策略、音色梯队与外观设置",
+                subtitle = "当前主题：${appSettings.themeMode.label} · 区间回收 / 梯队比例 / AI 精修",
+                onClick = onOpenAssignerSettings
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.ContentCopy,
+                iconTint = palette.statusGreen,
+                iconBg = palette.statusGreenBg,
+                title = "复制阅读 (legado-MD3) JSON 配置",
+                subtitle = "若一键跳转无响应，可手动粘贴到阅读朗读引擎",
+                onClick = { viewModel.copyLegadoJsonToClipboard(context) }
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.HelpOutline,
+                iconTint = palette.textSecondary,
+                iconBg = palette.nestedTile,
+                title = "重新显示首页“3 步快速启用”引导",
+                subtitle = "随时核对选书、MultiTTS 连通与真声试听状态",
+                onClick = { viewModel.resetOnboarding() }
+            )
+        }
+    }
+
+    if (showBlacklistDialog) {
+        AlertDialog(
+            onDismissRequest = { showBlacklistDialog = false },
+            title = { Text("全局非人名黑名单") },
+            text = {
+                if (blacklist.isEmpty()) {
+                    Text("暂无黑名单词。在「疑难判定」里把误判词拉黑后会显示在此。", fontSize = 13.sp, color = palette.textSecondary)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.height(240.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(blacklist, key = { it }) { word ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.nestedTile)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(word, fontSize = 14.sp, color = palette.textPrimary)
+                                TextButton(onClick = { viewModel.removeBlacklistWord(word) }) {
+                                    Text("移除", fontSize = 12.sp, color = palette.danger)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBlacklistDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+}
+
+/** 二级页：特殊文体识别规则 */
+@Composable
+fun TextRulesSubScreen(
+    viewModel: ProxyViewModel,
+    onBack: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    BentoSubPageScaffold(title = "特殊文体识别规则", onBack = onBack) { inner ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.canvas)
+                .padding(inner)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                BentoSwitchRow(
+                    title = "第一人称“我”专属主角音色",
+                    subtitle = "开启后把主角“我”的对话与旁白音色区分开",
+                    checked = settings.enableFirstPersonProtagonist,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableFirstPersonProtagonist = v) } }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
+                BentoSwitchRow(
+                    title = "系统提示 / 属性面板音色",
+                    subtitle = "自动识别【叮！…】、[系统提示] 等框体提示",
+                    checked = settings.enableSystemVoice,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableSystemVoice = v) } }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
+                BentoSwitchRow(
+                    title = "心理独白归属对应角色",
+                    subtitle = "把段外‘…’、（…）心理活动判给当前焦点角色",
+                    checked = settings.enableThoughtAttribution,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableThoughtAttribution = v) } }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
+                BentoSwitchRow(
+                    title = "对话内嵌转述隔离",
+                    subtitle = "防止“张三说：‘李四……’”被内嵌的李四抢麦",
+                    checked = settings.enableNestedQuoteIsolation,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableNestedQuoteIsolation = v) } }
+                )
+            }
+        }
+    }
+}
+
+/** 二级页：增强档端侧大模型 (GGUF) 与内存保护（下方附带灰色小字可复制下载链接） */
+@Composable
+fun LocalLlmSubScreen(
+    viewModel: ProxyViewModel,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    val ggufInfo by viewModel.ggufInfo.collectAsState()
+    val mem by viewModel.memoryStats.collectAsState()
+
+    val importGgufLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importGgufModel(uri)
+    }
+
+    BentoSubPageScaffold(title = "增强档端侧大模型", onBack = onBack) { inner ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.canvas)
+                .padding(inner)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                Text("当前内存占用", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text("${mem.totalMb} MB · ${mem.engineSummary}", fontSize = 13.sp, color = palette.textSecondary)
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { viewModel.releaseLoadedModels() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.padding(end = 6.dp))
+                    Text("立即释放模型内存")
+                }
+            }
+
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                Text("外置 GGUF 模型管理", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (settings.ggufModelName.isNotBlank()) "已导入：${settings.ggufModelName} (${settings.ggufModelSizeMb} MB)" else "未导入外置模型（仅在切到“增强精准”且多人歧义时使用）",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                ggufInfo?.let { info ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(info.advice, fontSize = 12.sp, color = palette.accent)
+                }
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = { importGgufLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("导入本地 .gguf 模型（建议 0.5B~1.5B Q4）")
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = settings.localLlmEndpoint,
+                    onValueChange = { v -> viewModel.updateSettings { it.copy(localLlmEndpoint = v) } },
+                    label = { Text("本机离线推理地址") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = settings.localLlmTimeoutMs.toString(),
+                    onValueChange = { v ->
+                        val ms = v.toLongOrNull() ?: return@OutlinedTextField
+                        viewModel.updateSettings { it.copy(localLlmTimeoutMs = ms.coerceIn(300L, 4000L)) }
+                    },
+                    label = { Text("防卡音超时限制 (毫秒)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // 推荐端侧本地模型下载链接（灰色小字，可自由选中且点击一键复制）
+            RecommendedGgufLinksBlock(
+                compact = false,
+                onCopyUrl = { url, title ->
+                    viewModel.copyTextToClipboard(
+                        context = context,
+                        label = "gguf_download_url",
+                        text = url,
+                        toast = "已复制 $title 下载链接"
+                    )
+                }
+            )
+        }
+    }
+}
+
+/**
+ * 疑难问题增强本地 GGUF 模型下载链接提示区（灰色小字，支持长按选中与点击一键复制）。
+ */
+@Composable
+fun RecommendedGgufLinksBlock(
+    compact: Boolean = false,
+    onCopyUrl: (url: String, title: String) -> Unit,
+    onOpenModelSettings: (() -> Unit)? = null
+) {
+    val palette = LocalBentoPalette.current
+    val mutedColor = palette.textSecondary.copy(alpha = 0.85f)
+
+    SelectionContainer {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "疑难对话增强模型下载链接（点击链接即可复制，下载后导入 .gguf）：",
+                    fontSize = 11.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onOpenModelSettings != null) {
+                    Text(
+                        text = "配置模型 >",
+                        fontSize = 11.sp,
+                        color = palette.accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenModelSettings)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            ProxyViewModel.RECOMMENDED_GGUF_MODELS.forEach { model ->
+                Text(
+                    text = "${model.title}（${model.spec}）",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = mutedColor
+                )
+                CopyableGrayLinkRow(
+                    tag = "镜像",
+                    url = model.mirrorUrl,
+                    onClick = { onCopyUrl(model.mirrorUrl, "${model.title} 国内镜像") }
+                )
+                if (!compact) {
+                    CopyableGrayLinkRow(
+                        tag = "官方",
+                        url = model.officialUrl,
+                        onClick = { onCopyUrl(model.officialUrl, "${model.title} 官方") }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyableGrayLinkRow(
+    tag: String,
+    url: String,
+    onClick: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "$tag：$url",
+            fontSize = 10.sp,
+            color = palette.textMuted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(6.dp))
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier.size(22.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.ContentCopy,
+                contentDescription = "复制链接",
+                tint = palette.textMuted,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}
+
+/** 二级页：高级连接与老版兼容 */
+@Composable
+fun AdvancedSubScreen(
+    viewModel: ProxyViewModel,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    val voices by viewModel.voices.collectAsState()
+    var showNarratorPicker by remember { mutableStateOf(false) }
+
+    val importVoicePackLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importVoicePack(uri)
+    }
+    val exportAnchorLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) viewModel.exportAnchorCompatBundle(uri)
+    }
+
+    val currentNarrator = remember(voices, settings.narratorSpeakerId) {
+        voices.firstOrNull { it.id == settings.narratorSpeakerId || it.effectiveVoiceKey() == settings.narratorSpeakerId }
+    }
+
+    BentoSubPageScaffold(title = "高级连接与老版兼容", onBack = onBack) { inner ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.canvas)
+                .padding(inner)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                Text("默认旁白与原版语音包", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "当前默认旁白：${currentNarrator?.speakerName ?: settings.narratorSpeakerId} · 共有 ${voices.size} 个统一音色",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { showNarratorPicker = true },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("切换旁白音色")
+                    }
+                    FilledTonalButton(
+                        onClick = { importVoicePackLauncher.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("导入语音包.zip")
+                    }
+                }
+            }
+
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                Text("幕后 MultiTTS 桥接参数", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                BentoSwitchRow(
+                    title = "优先直连 MultiTTS 转发服务",
+                    subtitle = "关闭则切到系统 TTS 桥接兜底",
+                    checked = settings.useDownstreamForwarder,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(useDownstreamForwarder = v) } }
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = settings.downstreamPort.toString(),
+                        onValueChange = { v ->
+                            val p = v.toIntOrNull() ?: return@OutlinedTextField
+                            viewModel.updateSettings { it.copy(downstreamPort = p.coerceIn(1024, 65535)) }
+                        },
+                        label = { Text("MultiTTS 转发端口") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = settings.httpServerPort.toString(),
+                        onValueChange = { v ->
+                            val p = v.toIntOrNull() ?: return@OutlinedTextField
+                            viewModel.updateSettings { it.copy(httpServerPort = p.coerceIn(1024, 65535)) }
+                        },
+                        label = { Text("本代理端口") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { viewModel.openOriginalMultiTts(context) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("打开原版 MultiTTS")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.openSystemTtsSettings(context) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("系统 TTS 设置")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { exportAnchorLauncher.launch("multitts_anchor_compat.zip") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("导出老版无转发器隐形锚点兼容包")
+                }
+            }
+        }
+    }
+
+    if (showNarratorPicker) {
+        AlertDialog(
+            onDismissRequest = { showNarratorPicker = false },
+            title = { Text("选择默认旁白音色") },
+            text = {
+                LazyColumn(modifier = Modifier.height(300.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(voices.take(40), key = { it.id }) { v ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.nestedTile)
+                                .clickable {
+                                    viewModel.setNarratorVoice(v)
+                                    showNarratorPicker = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(v.displayName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text(v.speakerName, fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                            Text(if (v.gender == Gender.FEMALE) "女" else "男", fontSize = 11.sp, color = palette.accent)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showNarratorPicker = false }) { Text("关闭") }
+            }
+        )
+    }
+}

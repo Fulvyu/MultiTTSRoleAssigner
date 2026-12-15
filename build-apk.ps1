@@ -1,4 +1,6 @@
 ﻿param(
+    [ValidateSet('Release', 'Debug')]
+    [string]$BuildType = 'Release',
     [switch]$SkipTests,
     [switch]$Online
 )
@@ -10,10 +12,12 @@ Set-Location $projectRoot
 # 仅在当前进程会话内按优先级探测 JDK 17 与 Android SDK，绝不修改系统环境变量
 $portableRoot = 'C:\Users\Fulvy\.gemini\antigravity\scratch\_android_toolchain'
 $jdkCandidates = @(
-    $env:JAVA_HOME,
-    (Join-Path $portableRoot 'jdk17'),
-    'C:\Program Files\Android\Android Studio\jbr'
-) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\java.exe')) }
+    @(
+        $env:JAVA_HOME,
+        (Join-Path $portableRoot 'jdk17'),
+        'C:\Program Files\Android\Android Studio\jbr'
+    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\java.exe')) }
+)
 
 if (-not $jdkCandidates) {
     throw '未找到 JDK 17（请安装 Android Studio 或配置 JAVA_HOME）'
@@ -34,11 +38,13 @@ if (Test-Path $localPropsPath) {
 }
 
 $sdkCandidates = @(
-    $env:ANDROID_HOME,
-    $localPropsSdk,
-    (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
-    (Join-Path $portableRoot 'android-sdk')
-) | Where-Object { $_ -and (Test-Path $_) }
+    @(
+        $env:ANDROID_HOME,
+        $localPropsSdk,
+        (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
+        (Join-Path $portableRoot 'android-sdk')
+    ) | Where-Object { $_ -and (Test-Path $_) }
+)
 
 if (-not $sdkCandidates) {
     throw '未找到 Android SDK（请在 local.properties 中设置 sdk.dir 或配置 ANDROID_HOME）'
@@ -57,7 +63,7 @@ $tasks = @()
 if (-not $SkipTests) {
     $tasks += 'testDebugUnitTest'
 }
-$tasks += 'assembleDebug'
+$tasks += if ($BuildType -eq 'Debug') { 'assembleDebug' } else { 'assembleRelease' }
 
 $gradleArgs = @() + $tasks + @('--no-daemon', '--console=plain')
 if (-not $Online) {
@@ -66,6 +72,7 @@ if (-not $Online) {
 
 Write-Host "使用 JDK: $env:JAVA_HOME"
 Write-Host "使用 SDK: $env:ANDROID_HOME"
+Write-Host "构建类型: $BuildType"
 Write-Host "执行任务: $($gradleArgs -join ' ')"
 
 $gradlew = Join-Path $projectRoot 'gradlew.bat'
@@ -83,12 +90,25 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$builtApk = Join-Path $projectRoot 'app\build\outputs\apk\debug\app-debug.apk'
-if (Test-Path $builtApk) {
-    $releaseDir = Join-Path $projectRoot 'release'
-    New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-    $outApk = Join-Path $releaseDir 'MultiTTS配角助手-latest.apk'
-    Copy-Item -Force $builtApk $outApk
-    $sizeMb = [Math]::Round((Get-Item $outApk).Length / 1MB, 2)
-    Write-Host "构建完成！输出 APK: $outApk ($sizeMb MB)"
+$releaseDir = Join-Path $projectRoot 'release'
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+if ($BuildType -eq 'Debug') {
+    $builtApk = Join-Path $projectRoot 'app\build\outputs\apk\debug\app-debug.apk'
+    if (Test-Path $builtApk) {
+        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v6.0.0-debug.apk'
+        Copy-Item -Force $builtApk $outApk
+        $sizeMb = [Math]::Round((Get-Item $outApk).Length / 1MB, 2)
+        Write-Host "构建完成！输出 Debug APK: $outApk ($sizeMb MB)"
+    }
+} else {
+    $builtApk = Join-Path $projectRoot 'app\build\outputs\apk\release\app-release.apk'
+    if (Test-Path $builtApk) {
+        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v6.0.0.apk'
+        $latestApk = Join-Path $releaseDir 'MultiTTS听书助手-latest.apk'
+        Copy-Item -Force $builtApk $outApk
+        Copy-Item -Force $builtApk $latestApk
+        $sizeMb = [Math]::Round((Get-Item $outApk).Length / 1MB, 2)
+        Write-Host "构建完成！输出 Release APK: $outApk ($sizeMb MB)"
+    }
 }

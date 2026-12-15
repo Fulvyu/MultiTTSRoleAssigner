@@ -2,6 +2,7 @@ package com.multitts.assigner.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -68,6 +70,8 @@ fun BooksScreen(
     books: List<BookProjectEntity>,
     voices: List<VoiceProfileEntity>,
     engines: List<EngineStateEntity>,
+    activeBookId: Long? = null,
+    onSetActiveBook: (Long) -> Unit = {},
     onImportBook: () -> Unit,
     onOpenBook: (Long) -> Unit,
     onExportBookZip: (Long) -> Unit,
@@ -287,6 +291,8 @@ fun BooksScreen(
                 items(books, key = { it.id }) { book ->
                     BentoBookCard(
                         book = book,
+                        isActiveListening = (book.id == activeBookId),
+                        onSetActiveBook = { onSetActiveBook(book.id) },
                         onClick = { onOpenBook(book.id) },
                         onExport = { onExportBookZip(book.id) },
                         onShare = { onShareBookZip(book.id) },
@@ -322,6 +328,8 @@ fun BooksScreen(
 @Composable
 private fun BentoBookCard(
     book: BookProjectEntity,
+    isActiveListening: Boolean,
+    onSetActiveBook: () -> Unit,
     onClick: () -> Unit,
     onExport: () -> Unit,
     onShare: () -> Unit,
@@ -333,6 +341,7 @@ private fun BentoBookCard(
     BentoCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 22.dp,
+        borderColor = if (isActiveListening) palette.statusGreen else null,
         onClick = onClick,
         contentPadding = PaddingValues(15.dp)
     ) {
@@ -344,26 +353,39 @@ private fun BentoBookCard(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(palette.accentSoft),
+                    .background(if (isActiveListening) palette.statusGreenBg else palette.accentSoft),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                    imageVector = if (isActiveListening) Icons.Default.Headphones else Icons.AutoMirrored.Filled.MenuBook,
                     contentDescription = null,
-                    tint = palette.accent,
+                    tint = if (isActiveListening) palette.statusGreen else palette.accent,
                     modifier = Modifier.size(20.dp)
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = book.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = book.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isActiveListening) {
+                        StatusTagChip(
+                            text = "听书中",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "${book.format} · ${formatCharCount(book.totalChars)} · ${dateFmt.format(Date(book.updatedAt))}",
@@ -372,6 +394,24 @@ private fun BentoBookCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (!isActiveListening) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onSetActiveBook),
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.accentSoft
+                ) {
+                    Text(
+                        text = "设为听书",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accent
+                    )
+                }
+                Spacer(modifier = Modifier.width(2.dp))
             }
             IconButton(onClick = onDelete) {
                 Icon(

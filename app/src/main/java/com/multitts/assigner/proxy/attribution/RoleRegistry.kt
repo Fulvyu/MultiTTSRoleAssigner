@@ -1,0 +1,511 @@
+package com.multitts.assigner.proxy.attribution
+
+import com.multitts.assigner.engine.NerModelData
+import com.multitts.assigner.proxy.compat.AgeGroup
+import com.multitts.assigner.proxy.compat.Gender
+import com.multitts.assigner.proxy.compat.ProxySettings
+import com.multitts.assigner.proxy.compat.RoleEntry
+import com.multitts.assigner.proxy.compat.RolesZipCodec
+import com.multitts.assigner.proxy.compat.SpecialRoles
+import com.multitts.assigner.proxy.compat.VoicePool
+import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 动态角色与音色映射注册表：
+ *   1. 优先严格匹配并保留书库分析结果或外部导入 `roles.zip` 中的角色与配音；
+ *   2. 遇到未收录的新角色时，根据姓名特征/语境推断性别与年龄段，并从已启用音色池稳定分配专属音色；
+ *   3. 支持特殊固定角色（旁白、第一人称“我”、系统提示）、黑名单误判词过滤、全书原子替换及实时纠错回写。
+ */
+class RoleRegistry(
+    private val modelData: NerModelData,
+    initialVoices: List<VoiceSpeaker> = emptyList(),
+    initialRoles: List<RoleEntry> = emptyList()
+) {
+    private val voiceMap = LinkedHashMap<String, VoiceSpeaker>()
+    private val voiceBySpeakerCode = LinkedHashMap<String, VoiceSpeaker>()
+    private var selectableVoiceIds: Set<String>? = null
+    private val bookRoles = ConcurrentHashMap<String, LinkedHashMap<String, RoleEntry>>()
+    private val aliasLookup = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+    private val blacklistedWords = ConcurrentHashMap.newKeySet<String>()
+    private val maleRegexChars = modelData.maleRegexChars.mapNotNull { it.firstOrNull() }.toHashSet()
+    private val femaleRegexChars = modelData.femaleRegexChars.mapNotNull { it.firstOrNull() }.toHashSet()
+    private val maleNameChars = modelData.maleNameChars.mapNotNull { it.firstOrNull() }.toHashSet()
+    private val femaleNameChars = modelData.femaleNameChars.mapNotNull { it.firstOrNull() }.toHashSet()
+
+    var onRolePersisted: ((RoleEntry) -> Unit)? = null
+    var onBlacklistAdded: ((String) -> Unit)? = null
+
+    init {
+        setVoices(initialVoices)
+        importRoles(initialRoles)
+    }
+
+    /**
+     * 更新可用音色全集：
+     * @param voices 全量音色（含旁白音色，确保 findVoice 能正常解析旁白/主角/系统/手动指定音色）；
+     * @param selectableIds 允许自动为新角色抽选的音色 ID 集合；传 null 时默认除旁白和重复低质外全部可选。
+     */
+    @Synchronized
+    fun setVoices(voices: List<VoiceSpeaker>, selectableIds: Set<String>? = null) {
+        voiceMap.clear()
+        voiceBySpeakerCode.clear()
+        for (v in voices) {
+            voiceMap[v.id] = v
+            if (v.speakerCode.isNotBlank()) voiceBySpeakerCode[v.speakerCode] = v
+        }
+        selectableVoiceIds = selectableIds
+    }
+
+    @Synchronized
+    fun getAllVoices(): List<VoiceSpeaker> = voiceMap.values.toList()
+
+    @Synchronized
+    fun findVoice(idOrCode: String): VoiceSpeaker? {
+        return voiceMap[idOrCode] ?: voiceBySpeakerCode[idOrCode]
+    }
+
+    @Synchronized
+    fun importRoles(roles: List<RoleEntry>, defaultGroup: String? = null) {
+        for (r in roles) {
+            val group = defaultGroup?.takeIf { it.isNotBlank() } ?: r.group.ifBlank { "默认小说" }
+            val normalized = r.copy(group = group)
+            val map = bookRoles.getOrPut(group) { LinkedHashMap() }
+            map[normalized.name] = normalized
+            rebuildAliasIndex(group)
+        }
+    }
+
+    /**
+     * 原子替换指定书籍的角色表（用于从 Room 书库同步最新状态，不触发回写避免死循环）。
+     */
+    @Synchronized
+    fun replaceBookRoles(bookGroup: String, roles: List<RoleEntry>) {
+        val group = bookGroup.ifBlank { "默认小说" }
+        val map = LinkedHashMap<String, RoleEntry>(roles.size)
+        for (r in roles) {
+            val normalized = r.copy(group = group)
+            map[normalized.name] = normalized
+        }
+        bookRoles[group] = map
+        rebuildAliasIndex(group)
+    }
+
+    @Synchronized
+    fun removeBookGroup(bookGroup: String) {
+        bookRoles.remove(bookGroup)
+        aliasLookup.remove(bookGroup)
+    }
+
+    @Synchronized
+    fun setBlacklist(words: Collection<String>) {
+        blacklistedWords.clear()
+        blacklistedWords.addAll(words.map { it.trim() }.filter { it.isNotEmpty() })
+    }
+
+    fun isBlacklisted(name: String): Boolean = name.trim() in blacklistedWords
+
+    @Synchronized
+    fun addBlacklistWord(word: String, bookGroup: String? = null) {
+        val clean = word.trim()
+        if (clean.isEmpty()) return
+        blacklistedWords.add(clean)
+        if (bookGroup != null) {
+            bookRoles[bookGroup]?.remove(clean)
+            rebuildAliasIndex(bookGroup)
+        } else {
+            bookRoles.values.forEach { it.remove(clean) }
+            bookRoles.keys.forEach { rebuildAliasIndex(it) }
+        }
+        onBlacklistAdded?.invoke(clean)
+    }
+
+    /** 将一个识别词规范化为角色主名（匹配书库别名或导入角色的正则别名） */
+    @Synchronized
+    fun canonicalizeName(bookGroup: String, rawName: String): String {
+        val clean = rawName.trim()
+        if (clean.isEmpty()) return clean
+        val idx = aliasLookup[bookGroup]
+        if (idx != null && idx.containsKey(clean)) {
+            return idx[clean]!!
+        }
+        // 尝试从全局其他组查找别名兜底
+        for (gMap in aliasLookup.values) {
+            val hit = gMap[clean]
+            if (hit != null) return hit
+        }
+        return clean
+    }
+
+    /** 返回当前书组中的所有已登记角色 */
+    @Synchronized
+    fun getRolesForBook(bookGroup: String): List<RoleEntry> {
+        return bookRoles[bookGroup]?.values?.toList().orEmpty()
+    }
+
+    @Synchronized
+    fun getAllRoles(): List<RoleEntry> {
+        return bookRoles.values.flatMap { it.values }
+    }
+
+    @Synchronized
+    fun getKnownNamesForBook(bookGroup: String): Set<String> {
+        val out = LinkedHashSet<String>()
+        bookRoles[bookGroup]?.values?.forEach { out.addAll(it.allSortedNames()) }
+        return out
+    }
+
+    /** 解析角色对应的音色 ID 与显示名，若未分配则按性别/年龄从可用语音池自动稳定分配并触发持久化回调 */
+    @Synchronized
+    fun resolveOrAssignVoice(
+        bookGroup: String,
+        speakerKey: String,
+        settings: ProxySettings,
+        hintContext: String = "",
+        genderHint: Gender = Gender.UNKNOWN
+    ): ResolvedVoice {
+        when (speakerKey) {
+            SpecialRoles.NARRATOR_KEY -> {
+                val v = findVoice(settings.narratorSpeakerId) ?: pickFallbackVoice(Gender.MALE)
+                return ResolvedVoice(
+                    speakerKey = speakerKey,
+                    displayName = SpecialRoles.NARRATOR_NAME,
+                    voiceId = v?.id ?: settings.narratorSpeakerId,
+                    voiceCode = v?.effectiveVoiceKey() ?: settings.narratorSpeakerId,
+                    voiceDisplayName = v?.speakerName ?: settings.narratorSpeakerId,
+                    gender = v?.gender ?: Gender.MALE
+                )
+            }
+            SpecialRoles.PROTAGONIST_KEY -> {
+                val v = findVoice(settings.protagonistSpeakerId) ?: pickFallbackVoice(Gender.MALE)
+                return ResolvedVoice(
+                    speakerKey = speakerKey,
+                    displayName = SpecialRoles.PROTAGONIST_NAME,
+                    voiceId = v?.id ?: settings.protagonistSpeakerId,
+                    voiceCode = v?.effectiveVoiceKey() ?: settings.protagonistSpeakerId,
+                    voiceDisplayName = v?.speakerName ?: settings.protagonistSpeakerId,
+                    gender = v?.gender ?: Gender.MALE
+                )
+            }
+            SpecialRoles.SYSTEM_KEY -> {
+                val v = findVoice(settings.systemSpeakerId) ?: pickFallbackVoice(Gender.FEMALE)
+                return ResolvedVoice(
+                    speakerKey = speakerKey,
+                    displayName = SpecialRoles.SYSTEM_NAME,
+                    voiceId = v?.id ?: settings.systemSpeakerId,
+                    voiceCode = v?.effectiveVoiceKey() ?: settings.systemSpeakerId,
+                    voiceDisplayName = v?.speakerName ?: settings.systemSpeakerId,
+                    gender = v?.gender ?: Gender.FEMALE
+                )
+            }
+        }
+
+        val canonical = canonicalizeName(bookGroup, speakerKey)
+        val groupMap = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
+        val existing = groupMap[canonical] ?: findInOtherGroups(canonical)
+
+        if (existing != null && existing.speakerId.isNotBlank()) {
+            val v = findVoice(existing.speakerId)
+            val resolvedGender = if (existing.gender != Gender.UNKNOWN) existing.gender else (v?.gender ?: Gender.UNKNOWN)
+            val updated = existing.copy(
+                group = bookGroup,
+                gender = resolvedGender,
+                dialogueCount = existing.dialogueCount + 1
+            )
+            groupMap[canonical] = updated
+            return ResolvedVoice(
+                speakerKey = canonical,
+                displayName = canonical,
+                voiceId = v?.id ?: existing.speakerId,
+                voiceCode = v?.effectiveVoiceKey() ?: existing.speakerId,
+                voiceDisplayName = existing.speakerName.ifBlank { v?.speakerName ?: existing.speakerId },
+                gender = resolvedGender
+            )
+        }
+
+        // 未收录的新角色：推断性别/年龄并自动挑音色
+        val inferredGender = when {
+            existing != null && existing.gender != Gender.UNKNOWN -> existing.gender
+            genderHint != Gender.UNKNOWN -> genderHint
+            else -> inferGender(canonical, hintContext)
+        }
+        val inferredAge = existing?.ageGroup?.takeIf { it != AgeGroup.UNKNOWN } ?: inferAge(canonical, hintContext)
+
+        // 若外部 roles.zip 或书库已配置对应性别×年龄的通用路人桶（如 青年男/青年女），优先复用
+        val bucketSpeaker = findImportedPasserbyBucket(groupMap, inferredGender, inferredAge)
+        val chosenVoice = if (bucketSpeaker != null) {
+            findVoice(bucketSpeaker.speakerId)
+        } else {
+            pickVoiceForCharacter(bookGroup, canonical, inferredGender, inferredAge, settings)
+        }
+
+        val resolvedSpeakerId = chosenVoice?.effectiveVoiceKey()
+            ?: bucketSpeaker?.speakerId
+            ?: if (inferredGender == Gender.FEMALE) settings.defaultFemaleSpeakerId else settings.defaultMaleSpeakerId
+        val resolvedSpeakerName = chosenVoice?.speakerName
+            ?: bucketSpeaker?.speakerName?.takeIf { it.isNotBlank() }
+            ?: "自动分配"
+
+        val newEntry = RoleEntry(
+            name = canonical,
+            group = bookGroup,
+            aliases = existing?.aliases ?: emptyList(),
+            speakerId = resolvedSpeakerId,
+            speakerName = resolvedSpeakerName,
+            gender = inferredGender,
+            ageGroup = inferredAge,
+            activate = true,
+            isLocked = false,
+            isDynamic = true,
+            dialogueCount = (existing?.dialogueCount ?: 0) + 1
+        )
+        groupMap[canonical] = newEntry
+        rebuildAliasIndex(bookGroup)
+        onRolePersisted?.invoke(newEntry)
+
+        return ResolvedVoice(
+            speakerKey = canonical,
+            displayName = canonical,
+            voiceId = chosenVoice?.id ?: newEntry.speakerId,
+            voiceCode = resolvedSpeakerId,
+            voiceDisplayName = newEntry.speakerName,
+            gender = inferredGender
+        )
+    }
+
+    private fun findImportedPasserbyBucket(
+        groupMap: Map<String, RoleEntry>,
+        gender: Gender,
+        age: AgeGroup
+    ): RoleEntry? {
+        val candidates = when (gender to age) {
+            Gender.FEMALE to AgeGroup.CHILD -> listOf("女童", "青年女")
+            Gender.FEMALE to AgeGroup.OLD -> listOf("老年女", "中年女", "青年女")
+            Gender.FEMALE to AgeGroup.MIDDLE -> listOf("中年女", "青年女")
+            Gender.FEMALE to AgeGroup.YOUTH, Gender.FEMALE to AgeGroup.UNKNOWN -> listOf("青年女", "女童")
+            Gender.MALE to AgeGroup.CHILD -> listOf("男童", "青年男")
+            Gender.MALE to AgeGroup.OLD -> listOf("老年男", "中年男", "青年男")
+            Gender.MALE to AgeGroup.MIDDLE -> listOf("中年男", "青年男")
+            else -> listOf("青年男", "中年男")
+        }
+        for (title in candidates) {
+            val hit = groupMap[title]
+            if (hit != null && hit.speakerId.isNotBlank() && !hit.isDynamic) {
+                return hit
+            }
+        }
+        return null
+    }
+
+    /** 人工纠错：为角色锁死指定音色 */
+    @Synchronized
+    fun lockRoleVoice(bookGroup: String, roleName: String, voice: VoiceSpeaker) {
+        val canonical = canonicalizeName(bookGroup, roleName)
+        val map = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
+        val prev = map[canonical] ?: RoleEntry(name = canonical, group = bookGroup, isDynamic = true)
+        val updated = prev.copy(
+            speakerId = voice.effectiveVoiceKey(),
+            speakerName = voice.speakerName,
+            gender = voice.gender,
+            isLocked = true
+        )
+        map[canonical] = updated
+        rebuildAliasIndex(bookGroup)
+        onRolePersisted?.invoke(updated)
+    }
+
+    /** 人工纠错：将 wrongName 合并为 targetRoleName 的别名 */
+    @Synchronized
+    fun mergeAlias(bookGroup: String, wrongName: String, targetRoleName: String, settings: ProxySettings) {
+        val target = canonicalizeName(bookGroup, targetRoleName)
+        val map = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
+        val wrongEntry = map.remove(wrongName)
+        val base = map[target] ?: RoleEntry(
+            name = target,
+            group = bookGroup,
+            speakerId = wrongEntry?.speakerId ?: "",
+            speakerName = wrongEntry?.speakerName ?: "",
+            gender = inferGender(target, ""),
+            isDynamic = true
+        )
+        val mergedAliases = (base.aliases + wrongName + (wrongEntry?.aliases ?: emptyList()))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != target }
+            .distinct()
+        val updated = base.copy(aliases = mergedAliases)
+        map[target] = updated
+        rebuildAliasIndex(bookGroup)
+        if (updated.speakerId.isBlank()) {
+            resolveOrAssignVoice(bookGroup, target, settings)
+        } else {
+            onRolePersisted?.invoke(updated)
+        }
+    }
+
+    @Synchronized
+    fun inferGenderForName(bookGroup: String, name: String, context: String = ""): Gender {
+        val canonical = canonicalizeName(bookGroup, name)
+        val entry = bookRoles[bookGroup]?.get(canonical) ?: findInOtherGroups(canonical)
+        if (entry != null && entry.gender != Gender.UNKNOWN) return entry.gender
+        return inferGender(canonical, context)
+    }
+
+    /** 导出标准 MultiTTS `roles.zip` 字节 */
+    @Synchronized
+    fun exportRolesZipBytes(bookGroup: String): ByteArray {
+        val roles = getRolesForBook(bookGroup)
+        return RolesZipCodec.buildRolesZipBytes(bookGroup, roles, includeMasterCast = true)
+    }
+
+    private fun findInOtherGroups(name: String): RoleEntry? {
+        return bookRoles.values.firstNotNullOfOrNull { it[name] }
+    }
+
+    private fun rebuildAliasIndex(bookGroup: String) {
+        val map = bookRoles[bookGroup] ?: return
+        val idx = ConcurrentHashMap<String, String>()
+        for (entry in map.values) {
+            idx[entry.name] = entry.name
+            for (alias in entry.aliases) {
+                if (alias.isNotBlank()) idx[alias] = entry.name
+            }
+        }
+        aliasLookup[bookGroup] = idx
+    }
+
+    private fun pickVoiceForCharacter(
+        bookGroup: String,
+        name: String,
+        gender: Gender,
+        age: AgeGroup,
+        settings: ProxySettings
+    ): VoiceSpeaker? {
+        val usedIds = bookRoles[bookGroup]?.values?.map { it.speakerId }?.toHashSet().orEmpty()
+        val reservedIds = setOf(
+            findVoice(settings.narratorSpeakerId)?.effectiveVoiceKey() ?: settings.narratorSpeakerId,
+            findVoice(settings.protagonistSpeakerId)?.effectiveVoiceKey() ?: settings.protagonistSpeakerId,
+            findVoice(settings.systemSpeakerId)?.effectiveVoiceKey() ?: settings.systemSpeakerId
+        )
+
+        val targetPools = when (gender to age) {
+            Gender.FEMALE to AgeGroup.CHILD -> listOf(VoicePool.GIRL_FEMALE, VoicePool.YOUNG_FEMALE)
+            Gender.FEMALE to AgeGroup.OLD -> listOf(VoicePool.ELDER_FEMALE, VoicePool.MATURE_FEMALE, VoicePool.YOUNG_FEMALE)
+            Gender.FEMALE to AgeGroup.MIDDLE -> listOf(VoicePool.MATURE_FEMALE, VoicePool.YOUNG_FEMALE)
+            Gender.FEMALE to AgeGroup.YOUTH, Gender.FEMALE to AgeGroup.UNKNOWN -> listOf(VoicePool.YOUNG_FEMALE, VoicePool.GIRL_FEMALE, VoicePool.MATURE_FEMALE)
+            Gender.MALE to AgeGroup.CHILD -> listOf(VoicePool.BOY_MALE, VoicePool.YOUNG_MALE)
+            Gender.MALE to AgeGroup.OLD -> listOf(VoicePool.ELDER_MALE, VoicePool.MATURE_MALE, VoicePool.YOUNG_MALE)
+            Gender.MALE to AgeGroup.MIDDLE -> listOf(VoicePool.MATURE_MALE, VoicePool.YOUNG_MALE)
+            else -> listOf(VoicePool.YOUNG_MALE, VoicePool.MATURE_MALE, VoicePool.BOY_MALE)
+        }
+
+        val allowedIds = selectableVoiceIds
+        val all = if (allowedIds != null) {
+            voiceMap.values.filter { it.id in allowedIds }
+        } else {
+            voiceMap.values.filter { !it.isNarrator && !it.isDuplicateLowQuality }
+        }.ifEmpty {
+            voiceMap.values.filter { !it.isNarrator && !it.isDuplicateLowQuality }
+        }
+
+        for (pool in targetPools) {
+            val unusedInPool = all.filter {
+                it.pool == pool &&
+                    it.effectiveVoiceKey() !in usedIds &&
+                    it.effectiveVoiceKey() !in reservedIds &&
+                    it.id !in usedIds &&
+                    it.id !in reservedIds
+            }.sortedByDescending { it.naturalnessScore }
+            if (unusedInPool.isNotEmpty()) {
+                return unusedInPool.first()
+            }
+        }
+
+        // 若音色已用满，按姓名哈希在同性别池稳定分配
+        val sameGender = all.filter {
+            it.gender == (if (gender == Gender.UNKNOWN) Gender.MALE else gender) &&
+                it.effectiveVoiceKey() !in reservedIds
+        }.sortedByDescending { it.naturalnessScore }
+        if (sameGender.isNotEmpty()) {
+            val idx = (name.hashCode() and 0x7FFFFFFF) % minOf(sameGender.size, 8)
+            return sameGender[idx]
+        }
+        return pickFallbackVoice(gender)
+    }
+
+    private fun pickFallbackVoice(gender: Gender): VoiceSpeaker? {
+        val target = if (gender == Gender.FEMALE) Gender.FEMALE else Gender.MALE
+        return voiceMap.values
+            .filter { it.gender == target && !it.isDuplicateLowQuality }
+            .maxByOrNull { it.naturalnessScore }
+            ?: voiceMap.values.firstOrNull()
+    }
+
+    fun inferGender(name: String, context: String): Gender {
+        // 严格剔除引号内的对白内容，防止角色台词中提及第三方“他/她”污染说话人自身性别推断
+        val narrationOnly = stripQuotedDialogue(context)
+        if (narrationOnly.isNotBlank()) {
+            val femaleCues = listOf("她", "少女", "姑娘", "女人", "女子", "秀眉", "俏脸", "玉手", "小姐", "女孩", "阿姨", "奶奶", "老婆婆")
+            val maleCues = listOf("他", "少年", "男子", "男人", "大汉", "小伙", "胡子", "喉结", "大叔", "老爷子")
+            val nameIdx = narrationOnly.indexOf(name)
+            val localSlice = if (nameIdx >= 0) {
+                narrationOnly.substring(nameIdx, minOf(narrationOnly.length, nameIdx + name.length + 18))
+            } else {
+                narrationOnly
+            }
+            val fHits = femaleCues.count { localSlice.contains(it) }
+            val mHits = maleCues.count { localSlice.contains(it) }
+            if (fHits > mHits) return Gender.FEMALE
+            if (mHits > fHits) return Gender.MALE
+        }
+        val titleMeta = modelData.titles.entries.firstOrNull { name.endsWith(it.key) }?.value
+        if (titleMeta != null) {
+            if (titleMeta.gender == "FEMALE") return Gender.FEMALE
+            if (titleMeta.gender == "MALE") return Gender.MALE
+        }
+        var maleScore = 0
+        var femaleScore = 0
+        for (ch in name.drop(1)) {
+            if (ch in femaleNameChars || ch in femaleRegexChars) femaleScore++
+            if (ch in maleNameChars || ch in maleRegexChars) maleScore++
+        }
+        if (femaleScore > maleScore) return Gender.FEMALE
+        if (maleScore > femaleScore) return Gender.MALE
+        return Gender.MALE
+    }
+
+    private fun stripQuotedDialogue(text: String): String {
+        if (text.isEmpty()) return text
+        val sb = StringBuilder(text.length)
+        var inDouble = false
+        for (c in text) {
+            when (c) {
+                '“', '「' -> inDouble = true
+                '”', '」' -> inDouble = false
+                else -> if (!inDouble) sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun inferAge(name: String, context: String): AgeGroup {
+        val combined = "$name $context"
+        return when {
+            combined.contains("老头") || combined.contains("老者") || combined.contains("爷爷") ||
+                combined.contains("奶奶") || combined.contains("婆婆") || combined.contains("老太太") -> AgeGroup.OLD
+            combined.contains("小女孩") || combined.contains("小男孩") || combined.contains("男童") ||
+                combined.contains("女童") || combined.contains("婴儿") || combined.contains("孩童") -> AgeGroup.CHILD
+            combined.contains("中年") || combined.contains("大叔") || combined.contains("阿姨") ||
+                combined.contains("教授") || combined.contains("主任") -> AgeGroup.MIDDLE
+            else -> AgeGroup.YOUTH
+        }
+    }
+
+    data class ResolvedVoice(
+        val speakerKey: String,
+        val displayName: String,
+        val voiceId: String,
+        val voiceCode: String,
+        val voiceDisplayName: String,
+        val gender: Gender
+    )
+}

@@ -81,6 +81,8 @@ fun LegadoBridgeScreen(
     state: LegadoBridgeState,
     localProjects: List<BookProjectEntity>,
     settings: AppSettings,
+    activeBookId: Long? = null,
+    onSetActiveBook: (Long) -> Unit = {},
     onRefresh: () -> Unit,
     onUpdateConnection: (mode: LegadoConnectionMode, customPackage: String, httpBaseUrl: String) -> Unit,
     onStartExtract: (
@@ -303,9 +305,12 @@ fun LegadoBridgeScreen(
                 // 置顶高亮「正在阅读」主卡（搜索框留空时展示）
                 if (searchQuery.isBlank() && currentReadingBook != null) {
                     item(key = "hero_${currentReadingBook.bookUrl}") {
+                        val linked = projectByLegadoUrl[currentReadingBook.bookUrl]
                         CurrentReadingHeroCard(
                             book = currentReadingBook,
-                            linkedProject = projectByLegadoUrl[currentReadingBook.bookUrl],
+                            linkedProject = linked,
+                            isActiveListening = (linked != null && linked.id == activeBookId),
+                            onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
                             onExtractClick = { pendingExtractBook = currentReadingBook },
                             onOpenLinked = { projId -> onOpenLinkedProject(projId) }
                         )
@@ -330,9 +335,12 @@ fun LegadoBridgeScreen(
                     }
 
                     items(filteredShelfBooks, key = { it.bookUrl }) { item ->
+                        val linked = projectByLegadoUrl[item.bookUrl]
                         LegadoShelfBookCard(
                             book = item,
-                            linkedProject = projectByLegadoUrl[item.bookUrl],
+                            linkedProject = linked,
+                            isActiveListening = (linked != null && linked.id == activeBookId),
+                            onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
                             onExtractClick = { pendingExtractBook = item },
                             onOpenLinked = { projId -> onOpenLinkedProject(projId) }
                         )
@@ -480,6 +488,8 @@ private fun ErrorGuideCard(
 private fun CurrentReadingHeroCard(
     book: LegadoBookInfo,
     linkedProject: BookProjectEntity?,
+    isActiveListening: Boolean,
+    onSetActiveBook: () -> Unit,
     onExtractClick: () -> Unit,
     onOpenLinked: (Long) -> Unit
 ) {
@@ -641,6 +651,18 @@ private fun CurrentReadingHeroCard(
                         ) {
                             Text("查看角色", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
                         }
+                        OutlinedButton(
+                            onClick = onSetActiveBook,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, if (isActiveListening) palette.statusGreen else palette.border),
+                            modifier = Modifier.weight(0.9f)
+                        ) {
+                            Text(
+                                text = if (isActiveListening) "听书中" else "设为听书",
+                                color = if (isActiveListening) palette.statusGreen else palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                     Button(
                         onClick = onExtractClick,
@@ -649,7 +671,7 @@ private fun CurrentReadingHeroCard(
                             containerColor = palette.accent,
                             contentColor = Color.White
                         ),
-                        modifier = Modifier.weight(1.3f)
+                        modifier = Modifier.weight(1.2f)
                     ) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -668,6 +690,8 @@ private fun CurrentReadingHeroCard(
 private fun LegadoShelfBookCard(
     book: LegadoBookInfo,
     linkedProject: BookProjectEntity?,
+    isActiveListening: Boolean,
+    onSetActiveBook: () -> Unit,
     onExtractClick: () -> Unit,
     onOpenLinked: (Long) -> Unit
 ) {
@@ -735,6 +759,21 @@ private fun LegadoShelfBookCard(
             Spacer(modifier = Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (linkedProject != null) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onSetActiveBook),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isActiveListening) palette.statusGreenBg else palette.nestedTile
+                    ) {
+                        Text(
+                            text = if (isActiveListening) "听书中" else "设为听书",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isActiveListening) palette.statusGreen else palette.accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))

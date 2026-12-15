@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.multitts.assigner.data.db.AppDatabase
+import com.multitts.assigner.data.db.BlacklistWordEntity
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.CharacterRoleEntity
 import com.multitts.assigner.data.db.EngineStateEntity
@@ -33,6 +34,8 @@ import com.multitts.assigner.engine.TextExtractor
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.engine.VoicePackImporter
 import com.multitts.assigner.engine.VoiceTierResolver
+import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import com.multitts.assigner.proxy.inference.ModelLifecycleManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -50,13 +53,15 @@ import java.nio.charset.StandardCharsets
 class AppRepository(
     private val context: Context,
     private val db: AppDatabase,
-    val settingsStore: SettingsStore
+    val settingsStore: SettingsStore,
+    private val modelLifecycleManager: ModelLifecycleManager
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private var cachedNerModel: NerModelData? = null
-    @Volatile
-    private var cachedOnnxNer: OnnxBertNer? = null
-    private val onnxInitLock = Any()
+
+    /** 当书库内书籍角色变更或删书时通知智能听书代理实时刷新缓存 */
+    var onBookRolesChanged: ((Long) -> Unit)? = null
+    var onBookDeleted: ((String) -> Unit)? = null
 
     fun observeBooks(): Flow<List<BookProjectEntity>> = db.bookDao().observeAll()
 
@@ -68,6 +73,12 @@ class AppRepository(
     fun observeVoices(): Flow<List<VoiceProfileEntity>> = db.voiceDao().observeAll()
 
     fun observeEngines(): Flow<List<EngineStateEntity>> = db.voiceDao().observeEngines()
+
+    fun observeBlacklist(): Flow<List<String>> = db.blacklistDao().observeAll()
+
+    suspend fun removeBlacklistWord(word: String) = withContext(Dispatchers.IO) {
+        db.blacklistDao().delete(word.trim())
+    }
 
     suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
         if (db.voiceDao().count() > 0) return@withContext
@@ -97,61 +108,12 @@ class AppRepository(
     }
 
     /**
-     * 懒加载并复用 12 层中文 RoBERTa-base ONNX 模型（首次使用流式解压到 filesDir 以启用 mmap）。
+     * 经由全应用统一的 ModelLifecycleManager 获取单份 12 层中文 RoBERTa-base ONNX 模型，
+     * 避免扫描与听书代理各自缓存占用双倍原生内存。
      */
     private fun getOrInitOnnxNer(onProgress: (ScanProgress) -> Unit): OnnxBertNer {
-        cachedOnnxNer?.let { return it }
-        synchronized(onnxInitLock) {
-            cachedOnnxNer?.let { return it }
-            val modelDir = File(context.filesDir, "models").apply { mkdirs() }
-            val modelFile = File(modelDir, "model.int8.onnx")
-            val assetSize = runCatching {
-                context.assets.openFd("ner/model.int8.onnx").use { it.length }
-            }.getOrDefault(-1L)
-
-            if (!modelFile.exists() || (assetSize > 0 && modelFile.length() != assetSize)) {
-                onProgress(
-                    ScanProgress(
-                        stage = "初始化 12 层深度学习模型",
-                        progress = 0.03f,
-                        detail = "首次加载正在准备本地神经网络权重 (~98MB)..."
-                    )
-                )
-                val tmp = File(modelDir, "model.int8.onnx.tmp")
-                context.assets.open("ner/model.int8.onnx").use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        input.copyTo(output, bufferSize = 256 * 1024)
-                    }
-                }
-                if (modelFile.exists()) modelFile.delete()
-                tmp.renameTo(modelFile)
-            }
-
-            onProgress(
-                ScanProgress(
-                    stage = "加载 12 层中文 NER 引擎",
-                    progress = 0.05f,
-                    detail = "正在构建推理会话..."
-                )
-            )
-            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
-            val created = context.assets.open("ner/vocab.txt").use { vocab ->
-                context.assets.open("ner/config.json").use { cfg ->
-                    context.assets.open("ner/common_bigrams.txt").use { bigrams ->
-                        OnnxBertNer(
-                            modelFilePath = modelFile.absolutePath,
-                            vocabStream = vocab,
-                            configStream = cfg,
-                            auxModel = getNerModel(),
-                            numThreads = threads,
-                            commonBigramsStream = bigrams
-                        )
-                    }
-                }
-            }
-            cachedOnnxNer = created
-            return created
-        }
+        return modelLifecycleManager.acquireOnnxNerOrNull(onProgress)
+            ?: throw IllegalStateException("无法初始化 12 层中文 NER 模型，请确认内置 model.int8.onnx 完整")
     }
 
     /**
@@ -213,6 +175,9 @@ class AppRepository(
 
                 onProgress(ScanProgress("智能顺延分配音色", 0.94f, "正在按拟人度分池匹配音色", candidates.size))
 
+                val blacklist = db.blacklistDao().getAll().toSet()
+                val filteredCandidates = candidates.filter { it.name !in blacklist }
+
                 val existingBook = existingBookId?.let { db.bookDao().getById(it) }
                 val existingRoles = if (existingBook != null) {
                     db.roleDao().getByBook(existingBook.id).map { it.toDomain() }
@@ -224,7 +189,7 @@ class AppRepository(
                 existingRoles.forEach { r -> r.aliases.forEach { a -> existingByAlias[a] = r } }
 
                 val settings = settingsStore.settings.value
-                val rawRoles = candidates.map { cand ->
+                val rawRoles = filteredCandidates.map { cand ->
                     val prev = existingByName[cand.name] ?: existingByAlias[cand.name]
                     if (prev != null) {
                         val (mergedFirst, mergedLast) = mergeBounds(
@@ -300,6 +265,7 @@ class AppRepository(
 
                 val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
                 db.roleDao().replaceBookRoles(bookId, entities)
+                onBookRolesChanged?.invoke(bookId)
 
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色"))
                 bookId
@@ -467,6 +433,9 @@ class AppRepository(
 
                 onProgress(ScanProgress("智能顺延分配音色", 0.94f, "正在按拟人度分池匹配音色", candidates.size))
 
+                val blacklist = db.blacklistDao().getAll().toSet()
+                val filteredCandidates = candidates.filter { it.name !in blacklist }
+
                 val existingRoles = if (existingBook != null) {
                     db.roleDao().getByBook(existingBook.id).map { it.toDomain() }
                 } else {
@@ -486,7 +455,7 @@ class AppRepository(
                 existingRoles.forEach { r -> originalLockByKey[legacyRoleKey(r)] = r.isLocked }
                 val matchedExistingIds = HashSet<Long>()
 
-                val mergedFromScan = candidates.map { cand ->
+                val mergedFromScan = filteredCandidates.map { cand ->
                     val adjFirst = if (cand.firstPos >= 0L) cand.firstPos + offsetBase else -1L
                     val adjLast = if (cand.lastPos >= 0L) cand.lastPos + offsetBase else -1L
                     val prev = existingByName[cand.name] ?: existingByAlias[cand.name]
@@ -591,6 +560,7 @@ class AppRepository(
 
                 val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
                 db.roleDao().replaceBookRoles(bookId, entities)
+                onBookRolesChanged?.invoke(bookId)
 
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色（读取 $fetchedChapters 章）"))
                 bookId
@@ -613,6 +583,7 @@ class AppRepository(
             result.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
         )
         refreshBookCounters(bookId)
+        onBookRolesChanged?.invoke(bookId)
     }
 
     suspend fun updateBookConfig(
@@ -636,6 +607,8 @@ class AppRepository(
         db.bookDao().update(updated)
         if (autoReassign) {
             reassignBook(bookId)
+        } else {
+            onBookRolesChanged?.invoke(bookId)
         }
     }
 
@@ -645,6 +618,8 @@ class AppRepository(
             db.roleDao().update(entity.copy(gender = gender.name, ageGroup = ageGroup.name))
             if (!entity.isLocked) {
                 reassignBook(entity.bookId)
+            } else {
+                onBookRolesChanged?.invoke(entity.bookId)
             }
         }
 
@@ -659,11 +634,13 @@ class AppRepository(
                 )
             )
             refreshBookCounters(entity.bookId)
+            onBookRolesChanged?.invoke(entity.bookId)
         }
 
     suspend fun toggleRoleLock(roleId: Long) = withContext(Dispatchers.IO) {
         val entity = db.roleDao().getById(roleId) ?: return@withContext
         db.roleDao().update(entity.copy(isLocked = !entity.isLocked))
+        onBookRolesChanged?.invoke(entity.bookId)
     }
 
     suspend fun toggleRoleHidden(roleId: Long) = withContext(Dispatchers.IO) {
@@ -677,6 +654,7 @@ class AppRepository(
             )
         )
         refreshBookCounters(entity.bookId)
+        onBookRolesChanged?.invoke(entity.bookId)
     }
 
     suspend fun mergeRoleInto(sourceRoleId: Long, targetRoleId: Long) = withContext(Dispatchers.IO) {
@@ -702,10 +680,15 @@ class AppRepository(
         db.roleDao().update(CharacterRoleEntity.fromDomain(target.bookId, updatedTarget))
         db.roleDao().deleteById(sourceRoleId)
         refreshBookCounters(target.bookId)
+        onBookRolesChanged?.invoke(target.bookId)
     }
 
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
+        val oldTitle = db.bookDao().getById(bookId)?.title
         db.bookDao().deleteById(bookId)
+        if (!oldTitle.isNullOrBlank()) {
+            onBookDeleted?.invoke(oldTitle)
+        }
     }
 
     suspend fun refineBookWithLlm(
@@ -724,6 +707,7 @@ class AppRepository(
                 assignResult.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
             )
             refreshBookCounters(bookId)
+            onBookRolesChanged?.invoke(bookId)
             assignResult.assignedCount
         }
     }
@@ -913,6 +897,34 @@ class AppRepository(
     }
 
     /**
+     * 将本机 MultiTTS 转发器 `/voices` 返回的实时音色列表同步合并入统一 Room 音色库（保留既有偏好）。
+     */
+    suspend fun importForwarderVoices(voices: List<VoiceSpeaker>): Int = withContext(Dispatchers.IO) {
+        if (voices.isEmpty()) return@withContext 0
+        ensureSeeded()
+        val existingMap = db.voiceDao().getAll().associateBy { it.id }
+        val merged = voices.map { v ->
+            val profile = v.toVoiceProfile()
+            val old = existingMap[profile.id]
+            VoiceProfileEntity.fromProfile(profile, old?.toPreference())
+        }
+        db.voiceDao().insertAll(merged)
+
+        val allAfter = db.voiceDao().getAll()
+        val existingEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
+        val refreshedEngines = allAfter.groupBy { it.engineCode }.map { (code, list) ->
+            EngineStateEntity(
+                engineCode = code,
+                engineName = list.first().engineName,
+                isEnabled = existingEngines[code]?.isEnabled ?: true,
+                voiceCount = list.size
+            )
+        }
+        db.voiceDao().insertEngines(refreshedEngines)
+        merged.size
+    }
+
+    /**
      * 删除指定引擎下用户手动导入的自定义音色配置；若该引擎下已无剩余音色则一并移除引擎条目。
      */
     suspend fun deleteCustomVoicePack(engineCode: String): Int = withContext(Dispatchers.IO) {
@@ -987,7 +999,7 @@ class AppRepository(
 
     private fun legacyRoleKey(r: RoleItem): String = if (r.id > 0L) "id:${r.id}" else "name:${r.name}"
 
-    private suspend fun refreshBookCounters(bookId: Long) {
+    internal suspend fun refreshBookCounters(bookId: Long) {
         val book = db.bookDao().getById(bookId) ?: return
         val roles = db.roleDao().getByBook(bookId)
         db.bookDao().update(

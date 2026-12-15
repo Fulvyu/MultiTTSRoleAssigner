@@ -1,0 +1,757 @@
+package com.multitts.assigner.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Debug
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.multitts.assigner.MultiTtsApp
+import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.proxy.attribution.AttributionCoordinator
+import com.multitts.assigner.proxy.attribution.DialogueStateMachine
+import com.multitts.assigner.proxy.attribution.RoleRegistry
+import com.multitts.assigner.proxy.bridge.AuditionPlayer
+import com.multitts.assigner.proxy.bridge.DownstreamProbeResult
+import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
+import com.multitts.assigner.proxy.bridge.SmartProxyForegroundService
+import com.multitts.assigner.proxy.bridge.WavAudioUtils
+import com.multitts.assigner.proxy.compat.AttributionDecision
+import com.multitts.assigner.proxy.compat.AttributionLogItem
+import com.multitts.assigner.proxy.compat.InferenceMode
+import com.multitts.assigner.proxy.compat.ProxySettings
+import com.multitts.assigner.proxy.compat.RoleEntry
+import com.multitts.assigner.proxy.compat.RolesZipCodec
+import com.multitts.assigner.proxy.compat.SandboxComparisonRow
+import com.multitts.assigner.proxy.compat.MemoryStats
+import com.multitts.assigner.proxy.compat.SegmentType
+import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import com.multitts.assigner.proxy.compat.toVoiceSpeaker
+import com.multitts.assigner.proxy.inference.GgufHeaderInspector
+import com.multitts.assigner.proxy.inference.GgufInspection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+
+enum class SpecialVoiceSlot(val label: String) {
+    NARRATOR("默认旁白"),
+    PROTAGONIST("第一人称主角"),
+    SYSTEM("系统提示")
+}
+
+data class RecommendedGgufModel(
+    val title: String,
+    val spec: String,
+    val officialUrl: String,
+    val mirrorUrl: String
+)
+
+class ProxyViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as MultiTtsApp
+
+    val settings: StateFlow<ProxySettings> = app.proxySettingsStore.settingsFlow
+    val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
+
+    val books: StateFlow<List<BookProjectEntity>> = app.repository.observeBooks()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val voices: StateFlow<List<VoiceSpeaker>> = app.repository.observeVoices()
+        .map { entities -> entities.map { it.toProfile().toVoiceSpeaker() } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, app.roleRegistry.getAllVoices())
+
+    val blacklistWords: StateFlow<List<String>> = app.repository.observeBlacklist()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _serviceRunning = MutableStateFlow(app.httpServer.isRunning)
+    val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
+
+    private val _serviceStartedAtMs = MutableStateFlow<Long?>(if (app.httpServer.isRunning) System.currentTimeMillis() else null)
+    val serviceStartedAtMs: StateFlow<Long?> = _serviceStartedAtMs.asStateFlow()
+
+    private val _probeResult = MutableStateFlow<DownstreamProbeResult?>(null)
+    val probeResult: StateFlow<DownstreamProbeResult?> = _probeResult.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow("准备就绪，一键启动即可配合阅读 MD3 听书。")
+    val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
+
+    private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val toastEvent = _toastEvent.asSharedFlow()
+
+    private val _roles = MutableStateFlow(app.roleRegistry.getAllRoles())
+    val roles: StateFlow<List<RoleEntry>> = _roles.asStateFlow()
+
+    private val _ggufInfo = MutableStateFlow<GgufInspection?>(null)
+    val ggufInfo: StateFlow<GgufInspection?> = _ggufInfo.asStateFlow()
+
+    private val _sandboxResults = MutableStateFlow<List<SandboxComparisonRow>>(emptyList())
+    val sandboxResults: StateFlow<List<SandboxComparisonRow>> = _sandboxResults.asStateFlow()
+
+    private val _isTestingSandbox = MutableStateFlow(false)
+    val isTestingSandbox: StateFlow<Boolean> = _isTestingSandbox.asStateFlow()
+
+    private val _isAuditioning = MutableStateFlow(false)
+    val isAuditioning: StateFlow<Boolean> = _isAuditioning.asStateFlow()
+
+    private val _auditioningVoiceId = MutableStateFlow<String?>(null)
+    val auditioningVoiceId: StateFlow<String?> = _auditioningVoiceId.asStateFlow()
+
+    private val _memoryStats = MutableStateFlow(readMemorySnapshot())
+    val memoryStats: StateFlow<MemoryStats> = _memoryStats.asStateFlow()
+
+    init {
+        refreshRolesSnapshot()
+        probeDownstream(silent = true)
+        viewModelScope.launch {
+            books.collect {
+                delay(150L)
+                _roles.value = app.roleRegistry.getAllRoles()
+            }
+        }
+        viewModelScope.launch {
+            liveLogs.collect {
+                _roles.value = app.roleRegistry.getAllRoles()
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                _memoryStats.value = readMemorySnapshot()
+                val running = app.httpServer.isRunning
+                if (_serviceRunning.value != running) {
+                    _serviceRunning.value = running
+                    if (running && _serviceStartedAtMs.value == null) {
+                        _serviceStartedAtMs.value = System.currentTimeMillis()
+                    } else if (!running) {
+                        _serviceStartedAtMs.value = null
+                    }
+                }
+                delay(2000L)
+            }
+        }
+    }
+
+    private fun postNotice(msg: String, showToast: Boolean = false) {
+        _statusMessage.value = msg
+        if (showToast) {
+            _toastEvent.tryEmit(msg)
+        }
+    }
+
+    fun toggleService() {
+        if (app.httpServer.isRunning) {
+            SmartProxyForegroundService.stop(app)
+            app.httpServer.stop()
+            _serviceRunning.value = false
+            _serviceStartedAtMs.value = null
+            postNotice("智能配音服务已暂停", showToast = true)
+        } else {
+            SmartProxyForegroundService.start(app)
+            _serviceRunning.value = true
+            _serviceStartedAtMs.value = System.currentTimeMillis()
+            postNotice("智能配音服务已启动，请打开阅读 App 开始听书", showToast = true)
+        }
+        refreshMemoryStats()
+    }
+
+    fun ensureServiceStarted() {
+        if (!app.httpServer.isRunning) {
+            SmartProxyForegroundService.start(app)
+            _serviceRunning.value = true
+            _serviceStartedAtMs.value = System.currentTimeMillis()
+        }
+    }
+
+    fun setActiveListeningBook(bookId: Long) {
+        viewModelScope.launch {
+            val book = app.proxyBridgeSync.setActiveListeningBook(bookId)
+            refreshRolesSnapshot()
+            if (book != null) {
+                postNotice("已设为当前听书：《${book.title}》", showToast = true)
+            }
+        }
+    }
+
+    fun probeDownstream(silent: Boolean = false) {
+        viewModelScope.launch {
+            val st = settings.value
+            val res = app.downstreamClient.probeStatus(st)
+            _probeResult.value = res
+            if (res.forwarderOnline) {
+                val baseUrl = "http://${st.downstreamHost}:${st.downstreamPort}"
+                val synced = app.downstreamClient.fetchForwarderVoices(baseUrl)
+                if (!synced.isNullOrEmpty()) {
+                    app.repository.importForwarderVoices(synced)
+                    if (!silent) {
+                        postNotice("已同步 MultiTTS 转发器 ${synced.size} 个实时音色", showToast = true)
+                    }
+                } else if (!silent) {
+                    postNotice(res.message, showToast = true)
+                }
+            } else if (!silent) {
+                postNotice(res.message, showToast = true)
+            }
+            refreshMemoryStats()
+        }
+    }
+
+    fun syncVoicesFromForwarder() {
+        viewModelScope.launch {
+            val st = settings.value
+            val baseUrl = "http://${st.downstreamHost}:${st.downstreamPort}"
+            val synced = app.downstreamClient.fetchForwarderVoices(baseUrl)
+            if (!synced.isNullOrEmpty()) {
+                val count = app.repository.importForwarderVoices(synced)
+                postNotice("已同步并写入统一音色库 $count 个实时发音人", showToast = true)
+            } else {
+                postNotice("未检测到 MultiTTS 转发服务 ($baseUrl)，请先在 MultiTTS 开启【转发】", showToast = true)
+            }
+        }
+    }
+
+    fun switchInferenceMode(mode: InferenceMode) {
+        app.proxySettingsStore.setInferenceMode(mode)
+        app.modelLifecycleManager.onModeChanged(mode)
+        refreshMemoryStats()
+        postNotice(
+            if (mode == InferenceMode.LIGHT_ONNX) {
+                "已切换至轻量离线模式：省电流畅，内存占用低"
+            } else {
+                "已切换至增强精准模式：复杂多人对白启用深度语义推理"
+            }
+        )
+    }
+
+    fun updateSettings(transform: (ProxySettings) -> ProxySettings) {
+        app.proxySettingsStore.update(transform)
+    }
+
+    fun refreshMemoryStats() {
+        _memoryStats.value = readMemorySnapshot()
+    }
+
+    fun releaseLoadedModels() {
+        app.modelLifecycleManager.unloadAll()
+        refreshMemoryStats()
+        postNotice("已手动卸载端侧模型并释放原生内存", showToast = true)
+    }
+
+    private fun readMemorySnapshot(): MemoryStats {
+        val rt = Runtime.getRuntime()
+        val jvmUsedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).toInt().coerceAtLeast(12)
+        val nativeMb = (Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).toInt().coerceAtLeast(0)
+        val total = jvmUsedMb + nativeMb
+        val mode = settings.value.inferenceMode
+        val budget = if (mode == InferenceMode.LIGHT_ONNX) 320 else 960
+        return MemoryStats(
+            totalMb = total,
+            appJvmMb = jvmUsedMb,
+            nativeModelMb = nativeMb,
+            budgetMb = maxOf(budget, total + 32),
+            engineSummary = app.modelLifecycleManager.activeEngineSummary()
+        )
+    }
+
+    fun openOriginalMultiTts(context: Context): Boolean {
+        val launch = context.packageManager.getLaunchIntentForPackage("org.nobody.multitts")
+        return if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(launch) }.isSuccess
+        } else {
+            postNotice("本机未检测到原版 MultiTTS (org.nobody.multitts)，请先安装", showToast = true)
+            false
+        }
+    }
+
+    fun openSystemTtsSettings(context: Context) {
+        val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            postNotice("无法打开系统 TTS 设置页，请前往手机设置搜索“文字转语音”", showToast = true)
+        }
+    }
+
+    /** 一键唤起 HapeLee/legado-with-MD3 导入 HTTP TTS 配置 */
+    fun launchLegadoImport(context: Context): Boolean {
+        ensureServiceStarted()
+        val uriStr = LegadoHttpTtsServer.buildLegadoImportUri(settings.value.httpServerPort)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            app.proxySettingsStore.update { it.copy(legadoImportedOnce = true) }
+            postNotice("已向阅读(legado-with-MD3)发起一键导入，请在弹出窗口点击确定", showToast = true)
+            true
+        }.getOrElse {
+            copyLegadoJsonToClipboard(context)
+            false
+        }
+    }
+
+    fun copyLegadoJsonToClipboard(context: Context) {
+        val json = LegadoHttpTtsServer.buildLegadoHttpTtsJson(settings.value.httpServerPort)
+        copyTextToClipboard(
+            context = context,
+            label = "legado_http_tts",
+            text = json,
+            toast = "已复制阅读配置 JSON，可在阅读 App 朗读引擎右上角粘贴导入"
+        )
+        app.proxySettingsStore.update { it.copy(legadoImportedOnce = true) }
+    }
+
+    fun copyTextToClipboard(context: Context, label: String, text: String, toast: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        postNotice(toast, showToast = true)
+    }
+
+    fun dismissOnboarding() {
+        app.proxySettingsStore.update { it.copy(onboardingDismissed = true) }
+    }
+
+    fun resetOnboarding() {
+        app.proxySettingsStore.update { it.copy(onboardingDismissed = false) }
+        postNotice("已重新开启首页“3 步快速启用”引导", showToast = true)
+    }
+
+    /** 真声试听统一音色库单条 VoiceProfile */
+    fun auditionSingleVoice(profile: VoiceProfile) {
+        auditionSingleVoice(profile.toVoiceSpeaker())
+    }
+
+    /** 真声试听单个发音人 */
+    fun auditionSingleVoice(voice: VoiceSpeaker) {
+        viewModelScope.launch {
+            _isAuditioning.value = true
+            _auditioningVoiceId.value = voice.id
+            postNotice("正在通过原版 MultiTTS 合成「${voice.displayName}」试听...")
+            val wav = withContext(Dispatchers.IO) {
+                app.downstreamClient.synthesizeSegmentWav(
+                    text = "你好，我是${voice.displayName}，正在为你智能配音朗读小说。",
+                    voiceCode = voice.effectiveVoiceKey(),
+                    speed = 50,
+                    settings = settings.value
+                )
+            }
+            if (wav.size <= 120) {
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                postNotice("未收到音频响应，请先打开原版 MultiTTS 并启用【转发】后重试", showToast = true)
+                return@launch
+            }
+            AuditionPlayer.playWavBytes(app, wav) { ok, err ->
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                if (!ok && err != null) {
+                    postNotice("试听播放失败：$err", showToast = true)
+                } else {
+                    postNotice("「${voice.displayName}」试听完成")
+                }
+            }
+        }
+    }
+
+    /** 首页“3 步快速启用”一键试听：播报一段无“xx道/xx说”双人对话验通整条链路 */
+    fun auditionSampleDialogue() {
+        val sample = """
+            刘小雨调来了档案，秀眉微皱。
+            “周正体内的鬼婴正在成长，而且有使用鬼域的趋势？”
+            “是的，大致情况就是如此，你那边有什么办法吗？”杨间道。
+            “先核对触发条件和杀人规律。”
+        """.trimIndent()
+        auditionCustomNovel(sample, markVerifiedOnSuccess = true)
+    }
+
+    /** 真声试听任意小说文本（自动识别旁白与无提示词角色并分段合成拼接） */
+    fun auditionCustomNovel(novelText: String, markVerifiedOnSuccess: Boolean = false) {
+        if (novelText.isBlank()) return
+        viewModelScope.launch {
+            _isAuditioning.value = true
+            _auditioningVoiceId.value = "__CUSTOM__"
+            postNotice("正在识别角色并调用幕后 MultiTTS 合成语音...")
+            val mergedWav = withContext(Dispatchers.IO) {
+                val paragraphs = novelText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val st = settings.value
+                val tempReg = RoleRegistry(
+                    app.nerModelData,
+                    initialVoices = app.roleRegistry.getAllVoices(),
+                    initialRoles = app.roleRegistry.getAllRoles()
+                )
+                val tempSm = DialogueStateMachine(app.nerModelData, tempReg).apply {
+                    commonBigrams = app.stateMachine.commonBigrams
+                }
+                val tempCoord = AttributionCoordinator(
+                    tempReg, tempSm, app.modelLifecycleManager
+                )
+                val chunks = ArrayList<ByteArray>()
+                for (i in paragraphs.indices) {
+                    val decs = tempCoord.attributeParagraph(
+                        bookName = "__AUDITION_PREVIEW__",
+                        paragraph = paragraphs[i],
+                        settings = st,
+                        lookaheadParagraph = paragraphs.getOrNull(i + 1),
+                        recordToLiveLog = false
+                    )
+                    for (d in decs) {
+                        chunks.add(
+                            app.downstreamClient.synthesizeSegmentWav(
+                                text = d.segment.text,
+                                voiceCode = d.assignedVoiceId,
+                                speed = 50,
+                                settings = st
+                            )
+                        )
+                    }
+                }
+                WavAudioUtils.mergeWavs(chunks, st.pauseBetweenRolesMs)
+            }
+            refreshMemoryStats()
+            if (mergedWav.size <= 4096) {
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                postNotice("未能从幕后 MultiTTS 获取有效语音，请先确认 MultiTTS 已开启【转发】服务", showToast = true)
+                return@launch
+            }
+            if (markVerifiedOnSuccess) {
+                app.proxySettingsStore.update { it.copy(auditionVerifiedOnce = true) }
+            }
+            postNotice("正在播放多角色拼接试听...")
+            AuditionPlayer.playWavBytes(app, mergedWav) { ok, err ->
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                postNotice(
+                    if (ok) "多角色对话真声试听完成" else "播放失败：${err.orEmpty()}",
+                    showToast = !ok
+                )
+            }
+        }
+    }
+
+    fun stopAudition() {
+        AuditionPlayer.stop()
+        _isAuditioning.value = false
+        _auditioningVoiceId.value = null
+        postNotice("已停止试听")
+    }
+
+    /** 在音色库中直接将音色设为默认旁白 / 第一人称主角 / 系统提示 */
+    fun setDefaultSpecialVoice(slot: SpecialVoiceSlot, profile: VoiceProfile) {
+        app.proxySettingsStore.update {
+            when (slot) {
+                SpecialVoiceSlot.NARRATOR -> it.copy(narratorSpeakerId = profile.id)
+                SpecialVoiceSlot.PROTAGONIST -> it.copy(protagonistSpeakerId = profile.id)
+                SpecialVoiceSlot.SYSTEM -> it.copy(systemSpeakerId = profile.id)
+            }
+        }
+        postNotice("已将${slot.label}设为「${profile.displayName}」", showToast = true)
+    }
+
+    fun setNarratorVoice(voice: VoiceSpeaker) {
+        app.proxySettingsStore.update { it.copy(narratorSpeakerId = voice.id) }
+        postNotice("已将默认旁白设为「${voice.displayName}」", showToast = true)
+    }
+
+    /** 在角色表中直接为指定角色修改并锁定音色（自动双向回写 Room 书库） */
+    fun updateRoleVoice(role: RoleEntry, voice: VoiceSpeaker) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.roleRegistry.lockRoleVoice(role.group, role.name, voice)
+            refreshRolesSnapshot()
+            postNotice("已为「${role.name}」锁定音色：${voice.displayName}", showToast = true)
+        }
+    }
+
+    /** 导入原版 MultiTTS 语音包 (.zip / config.yaml) 到全应用统一音色库 */
+    fun importVoicePack(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.repository.importVoicePack(uri)
+                .onSuccess { count ->
+                    postNotice("语音包导入成功：新增/更新 $count 个发音人到统一音色库", showToast = true)
+                }
+                .onFailure { err ->
+                    postNotice("语音包导入失败：${errMsg(err)}", showToast = true)
+                }
+        }
+    }
+
+    /** 导入外部或分享过来的 roles.zip / roles.yaml：自动落库并设为当前听书 */
+    fun importRolesZip(uri: Uri) {
+        viewModelScope.launch {
+            app.proxyBridgeSync.importRolesZipToLibrary(uri)
+                .onSuccess { (book, count) ->
+                    refreshRolesSnapshot()
+                    postNotice("已导入《${book.title}》($count 个角色) 并设为当前听书", showToast = true)
+                }
+                .onFailure { err ->
+                    postNotice("角色包导入失败：${errMsg(err)}", showToast = true)
+                }
+        }
+    }
+
+    /** 回写导出标准原版 roles.zip */
+    fun exportRolesZip(uri: Uri, bookGroup: String = "默认小说") {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeBook = app.proxyBridgeSync.getActiveBookSnapshot()
+            val targetGroup = if (bookGroup == "默认小说" && activeBook != null) activeBook.title else bookGroup
+            val list = if (targetGroup == "全部") {
+                app.roleRegistry.getAllRoles()
+            } else {
+                app.roleRegistry.getRolesForBook(targetGroup).ifEmpty { app.roleRegistry.getAllRoles() }
+            }
+            val result = runCatching {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    RolesZipCodec.writeRolesZip(out, targetGroup, list, includeMasterCast = true)
+                } ?: error("无法打开输出文件")
+            }
+            postNotice(
+                result.fold(
+                    onSuccess = { "已导出标准 MultiTTS roles.zip（包含 ${list.size} 个角色）" },
+                    onFailure = { "导出 roles.zip 失败：${errMsg(it)}" }
+                ),
+                showToast = true
+            )
+        }
+    }
+
+    /** 导入并检视外置 GGUF 小模型文件 */
+    fun importGgufModel(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val fileName = queryFileName(uri) ?: "local_llm.gguf"
+            val dir = File(app.filesDir, "gguf")
+            if (!dir.exists()) dir.mkdirs()
+            val target = File(dir, fileName)
+            val copyRes = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(target).use { out -> input.copyTo(out, bufferSize = 65536) }
+                } ?: error("无法读取 GGUF 文件")
+                GgufHeaderInspector.inspect(target)
+            }
+            copyRes.onSuccess { info ->
+                _ggufInfo.value = info
+                if (info.isValid) {
+                    app.proxySettingsStore.update {
+                        it.copy(
+                            ggufModelPath = target.absolutePath,
+                            ggufModelName = info.fileName,
+                            ggufModelSizeMb = info.fileSizeMb
+                        )
+                    }
+                    postNotice("模型导入成功：${info.advice}", showToast = true)
+                } else {
+                    target.delete()
+                    postNotice("模型校验未通过：${info.advice}", showToast = true)
+                }
+            }.onFailure { err ->
+                postNotice("导入 GGUF 失败：${errMsg(err)}", showToast = true)
+            }
+        }
+    }
+
+    /** 导出无转发器老版 MultiTTS 兜底隐形锚点兼容包 (含 roles.yaml 与 replaces.yaml) */
+    fun exportAnchorCompatBundle(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeBook = app.proxyBridgeSync.getActiveBookSnapshot()
+            val targetRoles = if (activeBook != null) {
+                app.roleRegistry.getRolesForBook(activeBook.title).ifEmpty { app.roleRegistry.getAllRoles() }
+            } else {
+                app.roleRegistry.getAllRoles()
+            }
+            val pair = RolesZipCodec.buildAnchorCompatPair(activeBook?.title ?: "智能锚点兼容", targetRoles)
+            val res = runCatching {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    java.util.zip.ZipOutputStream(out).use { zos ->
+                        zos.putNextEntry(java.util.zip.ZipEntry("roles.yaml"))
+                        zos.write(pair.first.toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                        zos.putNextEntry(java.util.zip.ZipEntry("replaces.yaml"))
+                        zos.write(pair.second.toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                    }
+                } ?: error("无法写入目标文件")
+            }
+            postNotice(
+                res.fold(
+                    onSuccess = { "已导出隐形锚点兼容包（含 roles.yaml + replaces.yaml），共 ${targetRoles.size} 个角色" },
+                    onFailure = { "导出锚点兼容包失败：${errMsg(it)}" }
+                ),
+                showToast = true
+            )
+        }
+    }
+
+    /** 实时日志一键纠偏：指定正确说话人与音色，自动双向回写书库 */
+    fun correctLogSpeaker(logItem: AttributionLogItem, targetSpeakerName: String, voice: VoiceSpeaker?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val st = settings.value
+            val chosenVoice = voice ?: app.roleRegistry.resolveOrAssignVoice(
+                logItem.bookName, targetSpeakerName, st
+            ).let { r -> app.roleRegistry.findVoice(r.voiceId) }
+            if (chosenVoice != null) {
+                app.roleRegistry.lockRoleVoice(logItem.bookName, targetSpeakerName, chosenVoice)
+            }
+            app.stateMachine.overrideLastSpeaker(logItem.bookName, targetSpeakerName)
+            app.coordinator.refreshLogEntryCorrection(
+                logId = logItem.id,
+                newSpeakerName = targetSpeakerName,
+                newVoiceName = chosenVoice?.speakerName ?: targetSpeakerName,
+                newVoiceId = chosenVoice?.effectiveVoiceKey() ?: logItem.assignedVoiceId
+            )
+            refreshRolesSnapshot()
+            postNotice("已纠偏：将「${logItem.utteranceText.take(12)}…」更新为 $targetSpeakerName", showToast = true)
+        }
+    }
+
+    fun blacklistWord(word: String, bookGroup: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.roleRegistry.addBlacklistWord(word, bookGroup)
+            refreshRolesSnapshot()
+            postNotice("已将误判词「$word」加入全局黑名单，后续不再识别为人名", showToast = true)
+        }
+    }
+
+    fun removeBlacklistWord(word: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.repository.removeBlacklistWord(word)
+            postNotice("已从黑名单移除「$word」", showToast = true)
+        }
+    }
+
+    /** 试测台：同一文本对比运行 轻量档 vs 增强档 */
+    fun runSandboxComparison(novelText: String, alsoRunEnhanced: Boolean) {
+        if (novelText.isBlank()) return
+        viewModelScope.launch {
+            _isTestingSandbox.value = true
+            val paragraphs = novelText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val current = settings.value
+
+            val rows = withContext(Dispatchers.Default) {
+                val sandboxBook = "__SANDBOX_PREVIEW__"
+                val isolatedRegistry = RoleRegistry(
+                    app.nerModelData,
+                    initialVoices = app.roleRegistry.getAllVoices(),
+                    initialRoles = app.roleRegistry.getAllRoles()
+                )
+                val smLight = DialogueStateMachine(app.nerModelData, isolatedRegistry).apply {
+                    commonBigrams = app.stateMachine.commonBigrams
+                }
+                val coordLight = AttributionCoordinator(
+                    isolatedRegistry, smLight, app.modelLifecycleManager
+                )
+
+                val lightList = ArrayList<AttributionDecision>()
+                val lightSettings = current.copy(inferenceMode = InferenceMode.LIGHT_ONNX)
+                for (i in paragraphs.indices) {
+                    val next = paragraphs.getOrNull(i + 1)
+                    lightList.addAll(
+                        coordLight.attributeParagraph(
+                            bookName = sandboxBook,
+                            paragraph = paragraphs[i],
+                            settings = lightSettings,
+                            lookaheadParagraph = next,
+                            recordToLiveLog = false
+                        )
+                    )
+                }
+
+                val enhancedList = if (alsoRunEnhanced) {
+                    val regEnh = RoleRegistry(
+                        app.nerModelData,
+                        initialVoices = app.roleRegistry.getAllVoices(),
+                        initialRoles = app.roleRegistry.getAllRoles()
+                    )
+                    val smEnh = DialogueStateMachine(app.nerModelData, regEnh).apply {
+                        commonBigrams = app.stateMachine.commonBigrams
+                    }
+                    val coordEnh = AttributionCoordinator(
+                        regEnh, smEnh, app.modelLifecycleManager
+                    )
+                    val out = ArrayList<AttributionDecision>()
+                    val enhSettings = current.copy(inferenceMode = InferenceMode.ENHANCED_LOCAL_LLM)
+                    for (i in paragraphs.indices) {
+                        val next = paragraphs.getOrNull(i + 1)
+                        out.addAll(
+                            coordEnh.attributeParagraph(
+                                bookName = sandboxBook,
+                                paragraph = paragraphs[i],
+                                settings = enhSettings,
+                                lookaheadParagraph = next,
+                                recordToLiveLog = false
+                            )
+                        )
+                    }
+                    out
+                } else emptyList()
+
+                lightList.mapIndexed { idx, lDec ->
+                    val typeLabel = when (lDec.segment.type) {
+                        SegmentType.NARRATION -> "旁白"
+                        SegmentType.DIALOGUE -> "对白"
+                        SegmentType.SYSTEM -> "系统"
+                        SegmentType.THOUGHT -> "独白"
+                    }
+                    SandboxComparisonRow(
+                        text = lDec.segment.text,
+                        segmentTypeLabel = typeLabel,
+                        lightResult = lDec,
+                        enhancedResult = enhancedList.getOrNull(idx)
+                    )
+                }
+            }
+            _sandboxResults.value = rows
+            _isTestingSandbox.value = false
+            refreshMemoryStats()
+        }
+    }
+
+    fun refreshRolesSnapshot() {
+        _roles.value = app.roleRegistry.getAllRoles()
+    }
+
+    private fun errMsg(t: Throwable): String = t.message ?: "未知错误"
+
+    private fun queryFileName(uri: Uri): String? {
+        return runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    override fun onCleared() {
+        AuditionPlayer.stop()
+        super.onCleared()
+    }
+
+    companion object {
+        val RECOMMENDED_GGUF_MODELS = listOf(
+            RecommendedGgufModel(
+                title = "Qwen2.5-0.5B-Instruct Q4_K_M",
+                spec = "~398MB，8GB 内存首选",
+                officialUrl = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                mirrorUrl = "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+            ),
+            RecommendedGgufModel(
+                title = "Qwen2.5-1.5B-Instruct Q4_K_M",
+                spec = "~986MB，12GB+ 内存更精准",
+                officialUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                mirrorUrl = "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            )
+        )
+    }
+}

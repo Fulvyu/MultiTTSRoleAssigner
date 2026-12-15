@@ -1,0 +1,272 @@
+package com.multitts.assigner.proxy.compat
+
+import com.multitts.assigner.data.model.AgeGroup as AssignerAgeGroup
+import com.multitts.assigner.data.model.VoiceProfile
+import kotlinx.serialization.Serializable
+
+typealias Gender = com.multitts.assigner.data.model.Gender
+typealias VoicePool = com.multitts.assigner.data.model.VoicePool
+typealias VoiceTier = com.multitts.assigner.data.model.VoiceTier
+typealias VoiceCatalogFile = com.multitts.assigner.data.model.VoiceCatalogFile
+
+/**
+ * 智能代理内部年龄段画像枚举（兼容 SmartProxy 规则与基准测试），
+ * 通过扩展函数与配角书库 Room 持久化的 AssignerAgeGroup 双向无损映射。
+ */
+@Serializable
+enum class AgeGroup {
+    CHILD, YOUTH, MIDDLE, OLD, UNKNOWN;
+
+    fun toAssignerAgeGroup(): AssignerAgeGroup = when (this) {
+        CHILD -> AssignerAgeGroup.CHILD
+        MIDDLE -> AssignerAgeGroup.MATURE
+        OLD -> AssignerAgeGroup.ELDER
+        YOUTH, UNKNOWN -> AssignerAgeGroup.YOUNG
+    }
+}
+
+fun AssignerAgeGroup.toProxyAgeGroup(): AgeGroup = when (this) {
+    AssignerAgeGroup.CHILD -> AgeGroup.CHILD
+    AssignerAgeGroup.MATURE -> AgeGroup.MIDDLE
+    AssignerAgeGroup.ELDER -> AgeGroup.OLD
+    AssignerAgeGroup.YOUNG -> AgeGroup.YOUTH
+}
+
+/** 发音人配置（兼容内置 voice_catalog.json 与原版 MultiTTS 语音包 config.yaml） */
+@Serializable
+data class VoiceSpeaker(
+    val id: String,
+    val engineCode: String = "custom",
+    val engineName: String = "默认引擎",
+    val speakerCode: String = "",
+    val displayName: String = "",
+    val speakerName: String = "",
+    val desc: String = "",
+    val sampleRate: Int = 24000,
+    val gender: Gender = Gender.MALE,
+    val pool: VoicePool = VoicePool.YOUNG_MALE,
+    val isNarrator: Boolean = false,
+    val isDuplicateLowQuality: Boolean = false,
+    val tier: VoiceTier = VoiceTier.B,
+    val naturalnessScore: Double = 75.0,
+    val isCustomImported: Boolean = false
+) {
+    /** 提取原版 MultiTTS 常用转发标识或 speakerCode */
+    fun effectiveVoiceKey(): String = speakerCode.ifBlank { id }
+
+    fun toVoiceProfile(): VoiceProfile = VoiceProfile(
+        id = id,
+        engineCode = engineCode,
+        engineName = engineName,
+        speakerCode = speakerCode.ifBlank { id },
+        displayName = displayName.ifBlank { speakerName.ifBlank { id } },
+        speakerName = speakerName.ifBlank { displayName.ifBlank { id } },
+        desc = desc,
+        sampleRate = sampleRate,
+        gender = gender,
+        pool = pool,
+        isNarrator = isNarrator,
+        isDuplicateLowQuality = isDuplicateLowQuality,
+        tier = tier,
+        naturalnessScore = naturalnessScore,
+        isCustomImported = isCustomImported
+    )
+}
+
+fun VoiceProfile.toVoiceSpeaker(): VoiceSpeaker = VoiceSpeaker(
+    id = id,
+    engineCode = engineCode,
+    engineName = engineName,
+    speakerCode = speakerCode,
+    displayName = displayName,
+    speakerName = speakerName,
+    desc = desc,
+    sampleRate = sampleRate,
+    gender = gender,
+    pool = pool,
+    isNarrator = isNarrator,
+    isDuplicateLowQuality = isDuplicateLowQuality,
+    tier = tier,
+    naturalnessScore = naturalnessScore,
+    isCustomImported = isCustomImported
+)
+
+/** MultiTTS 角色条目（兼容原版 roles.yaml 与智能状态机扩展属性） */
+@Serializable
+data class RoleEntry(
+    val name: String,
+    val group: String = "默认小说",
+    val aliases: List<String> = emptyList(),
+    val rawRegex: String = "",
+    val speakerId: String = "",
+    val speakerName: String = "",
+    val gender: Gender = Gender.UNKNOWN,
+    val ageGroup: AgeGroup = AgeGroup.YOUTH,
+    val activate: Boolean = true,
+    val isAbstract: Boolean = false,
+    val matchBefore: Boolean = true,
+    val matchAfter: Boolean = true,
+    val mode: Int = 2,
+    val isLocked: Boolean = false,
+    val isDynamic: Boolean = false,
+    val dialogueCount: Int = 0,
+    val mentionCount: Int = 0
+) {
+    /** 返回按长度降序排列的全部名称与别名 */
+    fun allSortedNames(): List<String> {
+        return (listOf(name) + aliases)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sortedByDescending { it.length }
+    }
+
+    /** 生成原版 MultiTTS 兼容正则 */
+    fun buildCompatibleRegex(): String {
+        if (rawRegex.isNotBlank() && !isDynamic && aliases.isEmpty()) {
+            return rawRegex
+        }
+        return allSortedNames().joinToString("|") { RolesZipCodec.escapeRegexLiteral(it) }
+    }
+}
+
+/** 文本片段类型 */
+@Serializable
+enum class SegmentType {
+    /** 旁白 */
+    NARRATION,
+    /** 双引号对白 */
+    DIALOGUE,
+    /** 系统/公告/面板提示 */
+    SYSTEM,
+    /** 心理独白（单引号/括号） */
+    THOUGHT
+}
+
+/** 切分后的单条朗读片段 */
+data class UtteranceSegment(
+    val indexInParagraph: Int,
+    val type: SegmentType,
+    val text: String,
+    val rawText: String,
+    val startOffset: Int,
+    val endOffset: Int,
+    val adjacentGroupId: Int = -1
+)
+
+/** 归属判定使用的推理层级 */
+@Serializable
+enum class InferenceTier {
+    NARRATION_DEFAULT,
+    SYSTEM_RULE,
+    STATE_MACHINE,
+    ONNX_BERT,
+    LOCAL_LLM,
+    FALLBACK
+}
+
+/** 推理模式档位 */
+@Serializable
+enum class InferenceMode {
+    /** 轻量档：状态机 + INT8 ONNX BERT */
+    LIGHT_ONNX,
+    /** 增强档：门控状态机 + 端侧小 LLM (GGUF) */
+    ENHANCED_LOCAL_LLM
+}
+
+/** 对话归属判定结果 */
+data class AttributionDecision(
+    val segment: UtteranceSegment,
+    val speakerKey: String,
+    val speakerDisplayName: String,
+    val assignedVoiceId: String,
+    val assignedVoiceName: String,
+    val gender: Gender,
+    val confidence: Double,
+    val tierUsed: InferenceTier,
+    val reason: String,
+    val isAmbiguous: Boolean = false,
+    val latencyMs: Long = 0L,
+    val candidateScores: Map<String, Double> = emptyMap()
+)
+
+/** 实时归属日志条（保留最近 50 句供 App 内核查与一键纠错） */
+@Serializable
+data class AttributionLogItem(
+    val id: Long,
+    val timestampMs: Long,
+    val bookName: String,
+    val segmentType: SegmentType,
+    val utteranceText: String,
+    val contextSnippet: String,
+    val speakerName: String,
+    val speakerKey: String,
+    val assignedVoiceId: String,
+    val assignedVoiceName: String,
+    val confidence: Double,
+    val tierUsed: InferenceTier,
+    val reason: String,
+    val isAmbiguous: Boolean,
+    val latencyMs: Long,
+    val isDifficultCase: Boolean = false
+)
+
+/** 代理全局设置 */
+@Serializable
+data class ProxySettings(
+    val inferenceMode: InferenceMode = InferenceMode.LIGHT_ONNX,
+    val enableFirstPersonProtagonist: Boolean = true,
+    val enableSystemVoice: Boolean = true,
+    val enableThoughtAttribution: Boolean = true,
+    val enableNestedQuoteIsolation: Boolean = true,
+    val narratorSpeakerId: String = "microsoft_zh-CN-YunxiNeural",
+    val protagonistSpeakerId: String = "bytedance_BV123_24k",
+    val systemSpeakerId: String = "microsoft_zh-CN-XiaochenNeural",
+    val defaultMaleSpeakerId: String = "bytedance_BV119_24k",
+    val defaultFemaleSpeakerId: String = "microsoft_zh-CN-XiaoxiaoNeural",
+    val httpServerPort: Int = 18775,
+    val useDownstreamForwarder: Boolean = true,
+    val downstreamHost: String = "127.0.0.1",
+    val downstreamPort: Int = 8774,
+    val downstreamPathTemplate: String = "/forward?text={{text}}&speed={{speed}}&voice={{voice}}",
+    val localLlmEndpoint: String = "http://127.0.0.1:8080",
+    val localLlmTimeoutMs: Long = 1000L,
+    val ggufModelPath: String = "",
+    val ggufModelName: String = "",
+    val ggufModelSizeMb: Long = 0L,
+    val pauseBetweenRolesMs: Int = 90,
+    val idleUnloadMinutes: Int = 3,
+    val onboardingDismissed: Boolean = false,
+    val legadoImportedOnce: Boolean = false,
+    val auditionVerifiedOnce: Boolean = false,
+    val activeBookId: Long? = null,
+    val activeBookTitle: String = ""
+)
+
+/** 双档对比沙盒测试结果行 */
+data class SandboxComparisonRow(
+    val text: String,
+    val segmentTypeLabel: String,
+    val lightResult: AttributionDecision,
+    val enhancedResult: AttributionDecision?
+)
+
+/** 内存监控快照 */
+data class MemoryStats(
+    val totalMb: Int = 0,
+    val appJvmMb: Int = 0,
+    val nativeModelMb: Int = 0,
+    val budgetMb: Int = 512,
+    val engineSummary: String = "按需待命 (0MB 模型驻留)"
+)
+
+object SpecialRoles {
+    const val NARRATOR_KEY = "__NARRATOR__"
+    const val NARRATOR_NAME = "旁白"
+    const val PROTAGONIST_KEY = "__PROTAGONIST_I__"
+    const val PROTAGONIST_NAME = "我(主角)"
+    const val SYSTEM_KEY = "__SYSTEM__"
+    const val SYSTEM_NAME = "系统提示"
+    const val UNKNOWN_MALE_KEY = "__GENERIC_MALE__"
+    const val UNKNOWN_FEMALE_KEY = "__GENERIC_FEMALE__"
+}

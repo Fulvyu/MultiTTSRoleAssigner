@@ -1,0 +1,767 @@
+package com.multitts.assigner.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.proxy.compat.InferenceMode
+import com.multitts.assigner.ui.components.BentoCard
+import com.multitts.assigner.ui.components.BentoIconSegmentedBar
+import com.multitts.assigner.ui.components.BentoMemoryProgressBar
+import com.multitts.assigner.ui.components.BentoMiniTag
+import com.multitts.assigner.ui.components.BentoStatusBadge
+import com.multitts.assigner.ui.components.ScallopedPowerButton
+import com.multitts.assigner.ui.theme.LocalBentoPalette
+import kotlinx.coroutines.delay
+
+@Composable
+fun ProxyHomeScreen(
+    viewModel: ProxyViewModel,
+    onOpenDecisions: () -> Unit,
+    onOpenRolesTab: () -> Unit,
+    onOpenLlmSettings: () -> Unit,
+    onOpenAdvanced: () -> Unit,
+    onGoBooksTab: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    val books by viewModel.books.collectAsState()
+    val isRunning by viewModel.serviceRunning.collectAsState()
+    val startedAtMs by viewModel.serviceStartedAtMs.collectAsState()
+    val probe by viewModel.probeResult.collectAsState()
+    val statusMsg by viewModel.statusMessage.collectAsState()
+    val roles by viewModel.roles.collectAsState()
+    val logs by viewModel.liveLogs.collectAsState()
+    val mem by viewModel.memoryStats.collectAsState()
+    val isAuditioning by viewModel.isAuditioning.collectAsState()
+
+    var showBookPicker by remember { mutableStateOf(false) }
+
+    val importRolesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importRolesZip(uri)
+    }
+
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isRunning, startedAtMs) {
+        while (isRunning) {
+            nowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    val activeBook = remember(books, settings.activeBookId) {
+        books.firstOrNull { it.id == settings.activeBookId } ?: books.firstOrNull()
+    }
+    val activeBookTitle = activeBook?.title
+        ?: roles.firstOrNull { it.group.isNotBlank() }?.group
+        ?: "疑难对话智能裁判"
+    val activeBookRoles = remember(roles, activeBook) {
+        if (activeBook != null) {
+            roles.filter { it.group == activeBook.title }
+        } else {
+            roles
+        }
+    }
+
+    val difficultLogs = remember(logs) { logs.filter { it.isDifficultCase } }
+    val step1Ready = activeBook != null || roles.isNotEmpty()
+    val step2Ready = (probe?.forwarderOnline == true) && settings.legadoImportedOnce
+    val step3Ready = settings.auditionVerifiedOnce
+    val showGuide = !settings.onboardingDismissed && !(step1Ready && step2Ready && step3Ready)
+
+    val runtimeStr = if (isRunning && startedAtMs != null) {
+        formatDuration((nowMs - startedAtMs!!).coerceAtLeast(0L))
+    } else {
+        "00:00:00"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.canvas)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 顶部标题栏 + 真声试听 / 引导快捷圆钮
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "听书代理",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = statusMsg,
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (isAuditioning) palette.danger else palette.statusGreen,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (isAuditioning) viewModel.stopAudition() else viewModel.auditionSampleDialogue()
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isAuditioning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                            contentDescription = "真声试听",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = palette.card,
+                    shadowElevation = if (palette.isDark) 0.dp else 1.dp,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (showGuide) viewModel.dismissOnboarding() else viewModel.resetOnboarding()
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.HelpOutline,
+                            contentDescription = "新手引导",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 当前听书卡片（与书库直通 + 外部 roles.zip 导入）
+        BentoCard(contentPadding = PaddingValues(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("当前听书", fontSize = 12.sp, color = palette.textSecondary)
+                        if (activeBook != null) {
+                            BentoMiniTag("书库直通", palette.statusGreenBg, palette.statusGreen)
+                        } else {
+                            BentoMiniTag("智能兜底", palette.accentSoft, palette.accent)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = activeBook?.title ?: "未指定书籍（自动识别新角色）",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (activeBook != null) {
+                            "${activeBook.roleCount} 个角色 · 已配音 ${activeBook.assignedCount} · 阅读 MD3 优先同名匹配"
+                        } else {
+                            "在「书库」或「阅读」分析书籍后设为当前听书，或导入外部 roles.zip"
+                        },
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilledTonalButton(
+                        onClick = { if (books.isEmpty()) onGoBooksTab() else showBookPicker = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(if (books.isEmpty()) "去书库" else "切书", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { importRolesLauncher.launch(arrayOf("*/*")) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("导zip", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        // 可折叠“3 步快速启用”新手引导卡
+        AnimatedVisibility(visible = showGuide) {
+            BentoCard(contentPadding = PaddingValues(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "3 步快速启用",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    TextButton(
+                        onClick = { viewModel.dismissOnboarding() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text("收起", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                OnboardingStepRow(
+                    done = step1Ready,
+                    title = "1. 选定书库书籍或导入 roles.zip",
+                    actionText = if (books.isNotEmpty()) "切书(${books.size})" else "导入",
+                    onAction = {
+                        if (books.isNotEmpty()) showBookPicker = true
+                        else importRolesLauncher.launch(arrayOf("*/*"))
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        StepIndicatorDot(done = step2Ready)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "2. 打开 MultiTTS 转发 并导入阅读",
+                            fontSize = 13.sp,
+                            color = palette.textPrimary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MiniActionPill("开MultiTTS") { viewModel.openOriginalMultiTts(context) }
+                        MiniActionPill("导阅读") { viewModel.launchLegadoImport(context) }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                OnboardingStepRow(
+                    done = step3Ready,
+                    title = "3. 点试听验证无提示词对话出声",
+                    actionText = if (isAuditioning) "停止" else if (step3Ready) "再听" else "试听",
+                    onAction = {
+                        if (isAuditioning) viewModel.stopAudition() else viewModel.auditionSampleDialogue()
+                    }
+                )
+            }
+        }
+
+        // 顶部英雄状态大卡（12 瓣波浪电源大按钮）
+        BentoCard(contentPadding = PaddingValues(0.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                palette.card,
+                                palette.card,
+                                if (isRunning) palette.accentSoft else palette.nestedTile
+                            )
+                        )
+                    )
+                    .padding(18.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("状态", fontSize = 13.sp, color = palette.textSecondary)
+                            BentoStatusBadge(
+                                text = if (isRunning) "运行中" else "未启动",
+                                active = isRunning
+                            )
+                        }
+                        Text(
+                            text = activeBookTitle,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            BentoMiniTag("纯离线", palette.nestedTile, palette.textSecondary)
+                            BentoMiniTag(
+                                if (activeBookRoles.isNotEmpty()) "${activeBookRoles.size} 角色已加载" else "自动识别",
+                                palette.accentSoft,
+                                palette.accent
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Column {
+                                Text("运行时长", fontSize = 11.sp, color = palette.textMuted)
+                                Text(runtimeStr, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                            }
+                            Column {
+                                Text("已救回疑难句", fontSize = 11.sp, color = palette.textMuted)
+                                Text("${difficultLogs.size} 句", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+                    ScallopedPowerButton(
+                        isRunning = isRunning,
+                        onClick = { viewModel.toggleService() }
+                    )
+                }
+            }
+        }
+
+        // 推理档位分段条：轻量离线 vs 增强精准
+        BentoIconSegmentedBar(
+            options = listOf(
+                "轻量离线" to Icons.Default.Bolt,
+                "增强精准" to Icons.Default.AutoAwesome
+            ),
+            selectedIndex = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) 0 else 1,
+            onSelect = { idx ->
+                val targetMode = if (idx == 0) InferenceMode.LIGHT_ONNX else InferenceMode.ENHANCED_LOCAL_LLM
+                viewModel.switchInferenceMode(targetMode)
+                if (targetMode == InferenceMode.ENHANCED_LOCAL_LLM && settings.ggufModelName.isBlank()) {
+                    onOpenLlmSettings()
+                }
+            }
+        )
+
+        // 2×2 紧凑 Bento 卡片网格
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            BentoCard(
+                modifier = Modifier.weight(1f),
+                onClick = onOpenRolesTab,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                        Text("代理角色表", fontSize = 13.sp, color = palette.textSecondary)
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (activeBookRoles.isEmpty()) "未装载角色" else activeBookTitle,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (activeBookRoles.isEmpty()) "可从书库选取或导zip" else "当前 ${activeBookRoles.size} 角色 · 共 ${roles.size}",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = onOpenRolesTab,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("查看/纠偏", fontSize = 11.sp)
+                }
+            }
+
+            BentoCard(
+                modifier = Modifier.weight(1f),
+                onClick = onOpenLlmSettings,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.Memory, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                        Text("内存信息", fontSize = 13.sp, color = palette.textSecondary)
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "${mem.totalMb}",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Text("MB", fontSize = 12.sp, color = palette.textSecondary, modifier = Modifier.padding(bottom = 3.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+                BentoMemoryProgressBar(
+                    appMb = mem.appJvmMb,
+                    modelMb = mem.nativeModelMb,
+                    budgetMb = mem.budgetMb
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            BentoCard(
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.launchLegadoImport(context) },
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.MenuBook, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                        Text("阅读接入", fontSize = 13.sp, color = palette.textSecondary)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (settings.legadoImportedOnce) palette.statusGreen else palette.amber)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "legado-MD3",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (settings.legadoImportedOnce) "已导入 · 点此重新导入" else "点击一键导入阅读",
+                    fontSize = 12.sp,
+                    color = palette.accent
+                )
+            }
+
+            val forwarderOk = probe?.forwarderOnline == true
+            BentoCard(
+                modifier = Modifier.weight(1f),
+                onClick = onOpenAdvanced,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                        Text("语音驱动", fontSize = 13.sp, color = palette.textSecondary)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (forwarderOk) palette.statusGreen else palette.amber)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (forwarderOk) "MultiTTS 已连" else "待连接转发",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = if (forwarderOk) "转发服务在线 · 点此设置" else "需在 MultiTTS 开转发",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // 最近救回的疑难对话（最多 3 条）
+        BentoCard(contentPadding = PaddingValues(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "最近疑难对话判定",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenDecisions)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("全部", fontSize = 12.sp, color = palette.accent)
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+
+            val previewItems = (if (difficultLogs.isNotEmpty()) difficultLogs else logs).take(3)
+            if (previewItems.isEmpty()) {
+                Text(
+                    text = "开启电源并在阅读里听书，系统遇到无“xx道/xx说”的裸对话时会自动判定发音人并记录在这里。",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    previewItems.forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.nestedTile)
+                                .clickable(onClick = onOpenDecisions)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BentoMiniTag(item.speakerName, palette.accentSoft, palette.accent)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "「${item.utteranceText}」",
+                                    fontSize = 13.sp,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.reason,
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+    }
+
+    if (showBookPicker) {
+        AlertDialog(
+            onDismissRequest = { showBookPicker = false },
+            title = { Text("选择当前听书书籍") },
+            text = {
+                if (books.isEmpty()) {
+                    Text("书库暂无书籍，请先在「书库」或「阅读」导入书籍。", color = palette.textSecondary, fontSize = 13.sp)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.height(280.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(books, key = { it.id }) { b ->
+                            val isSelected = b.id == activeBook?.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isSelected) palette.accentSoft else palette.nestedTile)
+                                    .clickable {
+                                        viewModel.setActiveListeningBook(b.id)
+                                        showBookPicker = false
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(b.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${b.roleCount} 角色 · 已配 ${b.assignedCount} · ${b.format}", fontSize = 11.sp, color = palette.textSecondary)
+                                }
+                                if (isSelected) {
+                                    BentoMiniTag("听书中", palette.statusGreenBg, palette.statusGreen)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBookPicker = false }) { Text("关闭") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun OnboardingStepRow(
+    done: Boolean,
+    title: String,
+    actionText: String,
+    onAction: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            StepIndicatorDot(done = done)
+            Spacer(Modifier.width(8.dp))
+            Text(title, fontSize = 13.sp, color = palette.textPrimary)
+        }
+        MiniActionPill(actionText, onAction)
+    }
+}
+
+@Composable
+private fun StepIndicatorDot(done: Boolean) {
+    val palette = LocalBentoPalette.current
+    if (done) {
+        Icon(
+            imageVector = Icons.Default.CheckCircle,
+            contentDescription = "已完成",
+            tint = palette.statusGreen,
+            modifier = Modifier.size(16.dp)
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(palette.accentSoft)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .align(Alignment.Center)
+                    .clip(CircleShape)
+                    .background(palette.accent)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MiniActionPill(text: String, onClick: () -> Unit) {
+    val palette = LocalBentoPalette.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.accentSoft)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+    }
+}
+
+private fun formatDuration(ms: Long): String {
+    val totalSec = ms / 1000L
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return "%02d:%02d:%02d".format(h, m, s)
+}

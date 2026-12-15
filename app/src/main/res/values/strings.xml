@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MultiTTS配角助手</string>
+    <string name="app_name">MultiTTS 听书助手</string>
+    <string name="tts_service_label">MultiTTS 听书助手（智能代理）</string>
 </resources>

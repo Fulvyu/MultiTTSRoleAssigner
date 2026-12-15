@@ -1,7 +1,10 @@
 package com.multitts.assigner
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -24,8 +27,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -50,30 +54,62 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.ui.AdvancedSubScreen
 import com.multitts.assigner.ui.BooksScreen
+import com.multitts.assigner.ui.DecisionCenterScreen
 import com.multitts.assigner.ui.LegadoBridgeScreen
+import com.multitts.assigner.ui.LocalLlmSubScreen
 import com.multitts.assigner.ui.MainViewModel
+import com.multitts.assigner.ui.MoreHubScreen
+import com.multitts.assigner.ui.ProxyHomeScreen
+import com.multitts.assigner.ui.ProxyViewModel
 import com.multitts.assigner.ui.RolesScreen
+import com.multitts.assigner.ui.SandboxScreen
 import com.multitts.assigner.ui.ScanProgressDialog
 import com.multitts.assigner.ui.SettingsScreen
+import com.multitts.assigner.ui.TextRulesSubScreen
 import com.multitts.assigner.ui.VoicesScreen
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import com.multitts.assigner.ui.theme.MultiTtsAssignerTheme
+import kotlinx.coroutines.launch
+
+private enum class ProxySubPage {
+    NONE,
+    DECISIONS,
+    SANDBOX,
+    TEXT_RULES,
+    LOCAL_LLM,
+    ADVANCED,
+    ASSIGNER_SETTINGS
+}
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val proxyViewModel: ProxyViewModel by viewModels()
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        handleIncomingZipIntent(intent)
+
         setContent {
             val settings by viewModel.settings.collectAsState()
 
@@ -87,22 +123,38 @@ class MainActivity : ComponentActivity() {
                 val scanProgress by viewModel.scanProgress.collectAsState()
                 val llmProgress by viewModel.llmProgress.collectAsState()
                 val legadoState by viewModel.legadoState.collectAsState()
+                val proxySettings by proxyViewModel.settings.collectAsState()
+                val auditioningVoiceId by proxyViewModel.auditioningVoiceId.collectAsState()
+
+                val activeBookId = remember(books, proxySettings.activeBookId) {
+                    books.firstOrNull { it.id == proxySettings.activeBookId }?.id
+                        ?: books.firstOrNull()?.id
+                }
 
                 val snackbarHostState = remember { SnackbarHostState() }
                 var selectedTab by remember { mutableIntStateOf(0) }
+                var subPage by remember { mutableStateOf(ProxySubPage.NONE) }
+                var decisionsInitialSubTab by remember { mutableIntStateOf(0) }
                 var pendingIncrementalBookId by remember { mutableStateOf<Long?>(null) }
                 var pendingScanChoice by remember { mutableStateOf<Pair<Uri, Long?>?>(null) }
                 var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
 
                 LaunchedEffect(Unit) {
-                    viewModel.toastEvent.collect { msg ->
-                        snackbarHostState.showSnackbar(msg)
+                    launch {
+                        viewModel.toastEvent.collect { msg ->
+                            snackbarHostState.showSnackbar(msg)
+                        }
+                    }
+                    launch {
+                        proxyViewModel.toastEvent.collect { msg ->
+                            snackbarHostState.showSnackbar(msg)
+                        }
                     }
                 }
 
-                // 首次切到「阅读」Tab 时自动刷新书架，免去手动点一次刷新
+                // 首次切到「阅读」Tab 时自动刷新书架
                 LaunchedEffect(selectedTab) {
-                    if (selectedTab == 1 &&
+                    if (selectedTab == 2 &&
                         legadoState.books.isEmpty() &&
                         !legadoState.isLoading &&
                         legadoState.errorMessage == null
@@ -172,163 +224,248 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val activeBook = currentBook
-                if (activeBook != null) {
-                    BackHandler {
-                        viewModel.selectBook(null)
-                    }
-                    val enabledEngineSet = remember(engines) {
-                        engines.filter { it.isEnabled }.map { it.engineCode }.toSet()
-                    }
-                    Scaffold(
-                        containerColor = palette.canvas,
-                        snackbarHost = { SnackbarHost(snackbarHostState) }
-                    ) { _ ->
-                        RolesScreen(
-                            book = activeBook,
-                            roles = currentRoles,
-                            voices = voices,
-                            llmProgress = llmProgress,
-                            hasLlmApiKey = settings.llmApiKey.isNotBlank(),
-                            enableIntervalRecycle = settings.enableIntervalRecycle,
-                            recycleSafeGapChars = settings.recycleSafeGapChars,
-                            tierCutoffs = settings.tierCutoffs,
-                            enabledEngines = enabledEngineSet,
-                            excludeAllNarrators = settings.excludeAllNarrators,
-                            onBack = { viewModel.selectBook(null) },
-                            onExportZip = { launchExportZip(activeBook.id) },
-                            onShareZip = { launchShareZip(activeBook.id) },
-                            onReassign = { viewModel.reassignCurrentBook() },
-                            onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
-                            onIncrementalUpdate = {
-                                pendingIncrementalBookId = activeBook.id
-                                openBookLauncher.launch(
-                                    arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
-                                )
-                            },
-                            onUpdateBookOptions = { title, sort, minT, gen ->
-                                viewModel.updateBookOptions(
-                                    bookId = activeBook.id,
-                                    title = title,
-                                    sortMetric = sort,
-                                    minThreshold = minT,
-                                    includeGeneric = gen
-                                )
-                            },
-                            onUpdateRecycleConfig = { enabled, safeGap, reassign ->
-                                viewModel.updateRecycleSettings(enabled, safeGap, reassign)
-                            },
-                            onUpdateRoleGenderAndAge = { rid, g, a ->
-                                viewModel.updateRoleGenderAndAge(rid, g, a)
-                            },
-                            onUpdateRoleVoice = { rid, vp ->
-                                viewModel.updateRoleVoice(rid, vp)
-                            },
-                            onToggleRoleLock = { rid ->
-                                viewModel.toggleRoleLock(rid)
-                            },
-                            onToggleRoleHidden = { rid ->
-                                viewModel.toggleRoleHidden(rid)
-                            },
-                            onMergeRoleInto = { src, tgt ->
-                                viewModel.mergeRoleInto(src, tgt)
-                            }
-                        )
-                    }
-                } else {
-                    Scaffold(
-                        containerColor = palette.canvas,
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
-                        bottomBar = {
-                            BentoBottomBar(
-                                selectedTab = selectedTab,
-                                onSelectTab = { selectedTab = it }
+                when {
+                    activeBook != null -> {
+                        BackHandler {
+                            viewModel.selectBook(null)
+                        }
+                        val enabledEngineSet = remember(engines) {
+                            engines.filter { it.isEnabled }.map { it.engineCode }.toSet()
+                        }
+                        Scaffold(
+                            containerColor = palette.canvas,
+                            snackbarHost = { SnackbarHost(snackbarHostState) }
+                        ) { _ ->
+                            RolesScreen(
+                                book = activeBook,
+                                roles = currentRoles,
+                                voices = voices,
+                                llmProgress = llmProgress,
+                                hasLlmApiKey = settings.llmApiKey.isNotBlank(),
+                                enableIntervalRecycle = settings.enableIntervalRecycle,
+                                recycleSafeGapChars = settings.recycleSafeGapChars,
+                                tierCutoffs = settings.tierCutoffs,
+                                enabledEngines = enabledEngineSet,
+                                excludeAllNarrators = settings.excludeAllNarrators,
+                                isActiveListening = (activeBook.id == activeBookId),
+                                onSetActiveBook = { proxyViewModel.setActiveListeningBook(activeBook.id) },
+                                onBack = { viewModel.selectBook(null) },
+                                onExportZip = { launchExportZip(activeBook.id) },
+                                onShareZip = { launchShareZip(activeBook.id) },
+                                onReassign = { viewModel.reassignCurrentBook() },
+                                onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
+                                onIncrementalUpdate = {
+                                    pendingIncrementalBookId = activeBook.id
+                                    openBookLauncher.launch(
+                                        arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
+                                    )
+                                },
+                                onUpdateBookOptions = { title, sort, minT, gen ->
+                                    viewModel.updateBookOptions(
+                                        bookId = activeBook.id,
+                                        title = title,
+                                        sortMetric = sort,
+                                        minThreshold = minT,
+                                        includeGeneric = gen
+                                    )
+                                },
+                                onUpdateRecycleConfig = { enabled, safeGap, reassign ->
+                                    viewModel.updateRecycleSettings(enabled, safeGap, reassign)
+                                },
+                                onUpdateRoleGenderAndAge = { rid, g, a ->
+                                    viewModel.updateRoleGenderAndAge(rid, g, a)
+                                },
+                                onUpdateRoleVoice = { rid, vp ->
+                                    viewModel.updateRoleVoice(rid, vp)
+                                },
+                                onToggleRoleLock = { rid ->
+                                    viewModel.toggleRoleLock(rid)
+                                },
+                                onToggleRoleHidden = { rid ->
+                                    viewModel.toggleRoleHidden(rid)
+                                },
+                                onMergeRoleInto = { src, tgt ->
+                                    viewModel.mergeRoleInto(src, tgt)
+                                }
                             )
                         }
-                    ) { innerPadding ->
-                        Box(modifier = Modifier.padding(innerPadding)) {
-                            when (selectedTab) {
-                                0 -> BooksScreen(
-                                    books = books,
-                                    voices = voices,
-                                    engines = engines,
-                                    onImportBook = {
-                                        pendingIncrementalBookId = null
-                                        openBookLauncher.launch(
-                                            arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
-                                        )
-                                    },
-                                    onOpenBook = { id -> viewModel.selectBook(id) },
-                                    onExportBookZip = { id -> launchExportZip(id) },
-                                    onShareBookZip = { id -> launchShareZip(id) },
-                                    onDeleteBook = { id -> viewModel.deleteBook(id) }
-                                )
+                    }
 
-                                1 -> LegadoBridgeScreen(
-                                    state = legadoState,
-                                    localProjects = books,
-                                    settings = settings,
-                                    onRefresh = { viewModel.refreshLegadoBookshelf() },
-                                    onUpdateConnection = { mode, customPkg, httpUrl ->
-                                        viewModel.updateLegadoConnection(mode, customPkg, httpUrl)
-                                    },
-                                    onStartExtract = { lBook, rMode, start1, end1, sMode ->
-                                        viewModel.importFromLegado(lBook, rMode, start1, end1, sMode)
-                                    },
-                                    onOpenLinkedProject = { bookId ->
-                                        viewModel.selectBook(bookId)
-                                    }
+                    subPage != ProxySubPage.NONE -> {
+                        BackHandler {
+                            subPage = ProxySubPage.NONE
+                        }
+                        Box(modifier = Modifier) {
+                            when (subPage) {
+                                ProxySubPage.DECISIONS -> DecisionCenterScreen(
+                                    viewModel = proxyViewModel,
+                                    initialSubTab = decisionsInitialSubTab,
+                                    onBack = { subPage = ProxySubPage.NONE },
+                                    onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM }
                                 )
-
-                                2 -> VoicesScreen(
-                                    voices = voices,
-                                    engines = engines,
-                                    excludeAllNarrators = settings.excludeAllNarrators,
-                                    tierCutoffs = settings.tierCutoffs,
-                                    onUpdateTierCutoffs = { next ->
-                                        viewModel.settingsStore.update { it.copy(tierCutoffs = next) }
-                                    },
-                                    onToggleExcludeNarrators = { ex ->
-                                        viewModel.settingsStore.update { it.copy(excludeAllNarrators = ex) }
-                                    },
-                                    onToggleEngine = { code, en ->
-                                        viewModel.setEngineEnabled(code, en)
-                                    },
-                                    onTogglePin = { id, pin ->
-                                        viewModel.setVoicePinned(id, pin)
-                                    },
-                                    onToggleBlacklist = { id, bl ->
-                                        viewModel.setVoiceBlacklisted(id, bl)
-                                    },
-                                    onToggleNarratorExcluded = { id, ex ->
-                                        viewModel.setVoiceNarratorExcluded(id, ex)
-                                    },
-                                    onSavePoolOrder = { orderedIds ->
-                                        viewModel.savePoolOrder(orderedIds)
-                                    },
-                                    onMoveVoiceToRank = { poolVoices, vid, rank ->
-                                        viewModel.moveVoiceToRank(poolVoices, vid, rank)
-                                    },
-                                    onMoveVoiceToTier = { poolName, vid, tier ->
-                                        viewModel.moveVoiceToTier(poolName, vid, tier)
-                                    },
-                                    onResetPoolOrder = { poolName ->
-                                        viewModel.resetPoolOrder(poolName)
-                                    },
-                                    onImportVoicePack = {
-                                        openVoicePackLauncher.launch(
-                                            arrayOf("application/zip", "text/yaml", "application/x-yaml", "*/*")
-                                        )
-                                    },
-                                    onDeleteCustomVoicePack = { code, name ->
-                                        viewModel.deleteCustomVoicePack(code, name)
-                                    }
+                                ProxySubPage.SANDBOX -> SandboxScreen(
+                                    viewModel = proxyViewModel,
+                                    onBack = { subPage = ProxySubPage.NONE }
                                 )
-
-                                3 -> SettingsScreen(
+                                ProxySubPage.TEXT_RULES -> TextRulesSubScreen(
+                                    viewModel = proxyViewModel,
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
+                                ProxySubPage.LOCAL_LLM -> LocalLlmSubScreen(
+                                    viewModel = proxyViewModel,
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
+                                ProxySubPage.ADVANCED -> AdvancedSubScreen(
+                                    viewModel = proxyViewModel,
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
+                                ProxySubPage.ASSIGNER_SETTINGS -> SettingsScreen(
                                     settings = settings,
                                     settingsStore = viewModel.settingsStore,
-                                    onTestLlm = { viewModel.testLlmConnection() }
+                                    onTestLlm = { viewModel.testLlmConnection() },
+                                    onBack = { subPage = ProxySubPage.NONE }
                                 )
+                                ProxySubPage.NONE -> Unit
+                            }
+                            SnackbarHost(
+                                hostState = snackbarHostState,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(12.dp)
+                            )
+                        }
+                    }
+
+                    else -> {
+                        Scaffold(
+                            containerColor = palette.canvas,
+                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            bottomBar = {
+                                BentoBottomBar(
+                                    selectedTab = selectedTab,
+                                    onSelectTab = { selectedTab = it }
+                                )
+                            }
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding)) {
+                                when (selectedTab) {
+                                    0 -> ProxyHomeScreen(
+                                        viewModel = proxyViewModel,
+                                        onOpenDecisions = {
+                                            decisionsInitialSubTab = 0
+                                            subPage = ProxySubPage.DECISIONS
+                                        },
+                                        onOpenRolesTab = {
+                                            decisionsInitialSubTab = 1
+                                            subPage = ProxySubPage.DECISIONS
+                                        },
+                                        onOpenLlmSettings = { subPage = ProxySubPage.LOCAL_LLM },
+                                        onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
+                                        onGoBooksTab = { selectedTab = 1 }
+                                    )
+
+                                    1 -> BooksScreen(
+                                        books = books,
+                                        voices = voices,
+                                        engines = engines,
+                                        activeBookId = activeBookId,
+                                        onSetActiveBook = { id -> proxyViewModel.setActiveListeningBook(id) },
+                                        onImportBook = {
+                                            pendingIncrementalBookId = null
+                                            openBookLauncher.launch(
+                                                arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
+                                            )
+                                        },
+                                        onOpenBook = { id -> viewModel.selectBook(id) },
+                                        onExportBookZip = { id -> launchExportZip(id) },
+                                        onShareBookZip = { id -> launchShareZip(id) },
+                                        onDeleteBook = { id -> viewModel.deleteBook(id) }
+                                    )
+
+                                    2 -> LegadoBridgeScreen(
+                                        state = legadoState,
+                                        localProjects = books,
+                                        settings = settings,
+                                        activeBookId = activeBookId,
+                                        onSetActiveBook = { id -> proxyViewModel.setActiveListeningBook(id) },
+                                        onRefresh = { viewModel.refreshLegadoBookshelf() },
+                                        onUpdateConnection = { mode, customPkg, httpUrl ->
+                                            viewModel.updateLegadoConnection(mode, customPkg, httpUrl)
+                                        },
+                                        onStartExtract = { lBook, rMode, start1, end1, sMode ->
+                                            viewModel.importFromLegado(lBook, rMode, start1, end1, sMode)
+                                        },
+                                        onOpenLinkedProject = { bookId ->
+                                            viewModel.selectBook(bookId)
+                                        }
+                                    )
+
+                                    3 -> VoicesScreen(
+                                        voices = voices,
+                                        engines = engines,
+                                        excludeAllNarrators = settings.excludeAllNarrators,
+                                        tierCutoffs = settings.tierCutoffs,
+                                        auditioningVoiceId = auditioningVoiceId,
+                                        proxySettings = proxySettings,
+                                        onAuditionVoice = { vp -> proxyViewModel.auditionSingleVoice(vp) },
+                                        onStopAudition = { proxyViewModel.stopAudition() },
+                                        onSyncForwarderVoices = { proxyViewModel.syncVoicesFromForwarder() },
+                                        onSetSpecialVoice = { slot, vp -> proxyViewModel.setDefaultSpecialVoice(slot, vp) },
+                                        onUpdateTierCutoffs = { next ->
+                                            viewModel.settingsStore.update { it.copy(tierCutoffs = next) }
+                                        },
+                                        onToggleExcludeNarrators = { ex ->
+                                            viewModel.settingsStore.update { it.copy(excludeAllNarrators = ex) }
+                                        },
+                                        onToggleEngine = { code, en ->
+                                            viewModel.setEngineEnabled(code, en)
+                                        },
+                                        onTogglePin = { id, pin ->
+                                            viewModel.setVoicePinned(id, pin)
+                                        },
+                                        onToggleBlacklist = { id, bl ->
+                                            viewModel.setVoiceBlacklisted(id, bl)
+                                        },
+                                        onToggleNarratorExcluded = { id, ex ->
+                                            viewModel.setVoiceNarratorExcluded(id, ex)
+                                        },
+                                        onSavePoolOrder = { orderedIds ->
+                                            viewModel.savePoolOrder(orderedIds)
+                                        },
+                                        onMoveVoiceToRank = { poolVoices, vid, rank ->
+                                            viewModel.moveVoiceToRank(poolVoices, vid, rank)
+                                        },
+                                        onMoveVoiceToTier = { poolName, vid, tier ->
+                                            viewModel.moveVoiceToTier(poolName, vid, tier)
+                                        },
+                                        onResetPoolOrder = { poolName ->
+                                            viewModel.resetPoolOrder(poolName)
+                                        },
+                                        onImportVoicePack = {
+                                            openVoicePackLauncher.launch(
+                                                arrayOf("application/zip", "text/yaml", "application/x-yaml", "*/*")
+                                            )
+                                        },
+                                        onDeleteCustomVoicePack = { code, name ->
+                                            viewModel.deleteCustomVoicePack(code, name)
+                                        }
+                                    )
+
+                                    4 -> MoreHubScreen(
+                                        viewModel = proxyViewModel,
+                                        appSettings = settings,
+                                        onOpenDecisions = {
+                                            decisionsInitialSubTab = 0
+                                            subPage = ProxySubPage.DECISIONS
+                                        },
+                                        onOpenSandbox = { subPage = ProxySubPage.SANDBOX },
+                                        onOpenTextRules = { subPage = ProxySubPage.TEXT_RULES },
+                                        onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM },
+                                        onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
+                                        onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS }
+                                    )
+                                }
                             }
                         }
                     }
@@ -342,7 +479,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // 扫描模式选择弹窗（Bento 大圆角风格）
+                // 扫描模式选择弹窗
                 pendingScanChoice?.let { (uri, targetBookId) ->
                     var chosenMode by remember { mutableStateOf(ScanMode.DIALOGUE_WINDOW) }
                     AlertDialog(
@@ -416,6 +553,29 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingZipIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingZipIntent(intent: Intent?) {
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            Intent.ACTION_VIEW -> intent.data
+            else -> null
+        }
+        if (uri != null) {
+            proxyViewModel.importRolesZip(uri)
+        }
+    }
 }
 
 @Composable
@@ -425,10 +585,11 @@ private fun BentoBottomBar(
 ) {
     val palette = LocalBentoPalette.current
     val tabs = listOf(
-        Triple(0, "仪表盘", Icons.AutoMirrored.Filled.MenuBook),
-        Triple(1, "阅读", Icons.Default.Sync),
-        Triple(2, "音色库", Icons.Default.RecordVoiceOver),
-        Triple(3, "设置", Icons.Default.Settings)
+        Triple(0, "听书", Icons.Default.Headphones),
+        Triple(1, "书库", Icons.AutoMirrored.Filled.MenuBook),
+        Triple(2, "阅读", Icons.Default.Sync),
+        Triple(3, "音色库", Icons.Default.RecordVoiceOver),
+        Triple(4, "更多", Icons.Default.Apps)
     )
     Surface(color = palette.card) {
         Column {
@@ -437,8 +598,8 @@ private fun BentoBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 tabs.forEach { (idx, title, icon) ->
                     val active = selectedTab == idx
@@ -467,9 +628,9 @@ private fun BentoNavPill(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(if (active) palette.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
+            .background(if (active) palette.accentSoft else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+            .padding(vertical = 6.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {

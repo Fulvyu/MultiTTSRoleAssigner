@@ -1,0 +1,270 @@
+package com.multitts.assigner.proxy.inference
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+
+/**
+ * 增强档端侧小参数 LLM 封闭单选后端接口。
+ */
+interface LocalLlmBackend {
+    /**
+     * 基于近期上下文与编号候选池，从候选角色中选择最可能说出 targetUtterance 的人物。
+     * @return Pair(选中的角色名, 依据简述)；不可用或超时返回 null 交由状态机安全降级。
+     */
+    suspend fun chooseSpeaker(
+        recentAnnotatedLines: List<String>,
+        targetUtterance: String,
+        candidates: List<Pair<String, String>>
+    ): Pair<String, String>?
+
+    suspend fun probeReady(): Boolean
+    fun release()
+}
+
+/** 外置 GGUF 模型文件头检视信息 */
+@Serializable
+data class GgufInspection(
+    val isValid: Boolean,
+    val fileName: String,
+    val fileSizeMb: Long,
+    val formatVersion: Int = 0,
+    val tensorCount: Long = 0,
+    val estimatedRamMb: Long = 0,
+    val advice: String
+)
+
+/**
+ * 零依赖 GGUF 二进制头检查器：验证用户导入的外部 .gguf 合法性并评估手机内存兼容性。
+ */
+object GgufHeaderInspector {
+    private const val GGUF_MAGIC_LE = 0x46554747 // 'G','G','U','F'
+
+    fun inspect(file: File): GgufInspection {
+        if (!file.exists() || !file.isFile || file.length() < 24) {
+            return GgufInspection(
+                isValid = false,
+                fileName = file.name,
+                fileSizeMb = 0,
+                advice = "文件不存在或不是有效的 GGUF 模型文件"
+            )
+        }
+        val sizeMb = file.length() / (1024L * 1024L)
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val buf = ByteArray(24)
+                raf.readFully(buf)
+                val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = bb.int
+                val version = bb.int
+                val tensorCount = bb.long
+                if (magic != GGUF_MAGIC_LE) {
+                    return@runCatching GgufInspection(
+                        isValid = false,
+                        fileName = file.name,
+                        fileSizeMb = sizeMb,
+                        advice = "魔数校验失败，文件不是标准 GGUF 格式"
+                    )
+                }
+                // 经验估算：Q4 量化权重 + 1024 上下文 KV Cache 约占文件大小的 1.35x + 160MB 运行开销
+                val estRam = (sizeMb * 1.35 + 160).toLong()
+                val advice = when {
+                    estRam <= 750 -> "轻量级 GGUF（预计占内存 ~${estRam}MB），8GB 内存手机可稳妥运行"
+                    estRam <= 1550 -> "中等体积 GGUF（预计占内存 ~${estRam}MB），推荐 12GB+ 内存手机或开启门控节省唤醒"
+                    else -> "大体积模型（预计占内存 ~${estRam}MB），后台与阅读+MultiTTS同驻较易被杀，建议换用 0.5B~1.5B Q4"
+                }
+                GgufInspection(
+                    isValid = true,
+                    fileName = file.name,
+                    fileSizeMb = sizeMb,
+                    formatVersion = version,
+                    tensorCount = tensorCount,
+                    estimatedRamMb = estRam,
+                    advice = advice
+                )
+            }
+        }.getOrElse {
+            GgufInspection(
+                isValid = false,
+                fileName = file.name,
+                fileSizeMb = sizeMb,
+                advice = "读取 GGUF 文件头失败: ${it.message}"
+            )
+        }
+    }
+}
+
+/**
+ * 可选本地 JNI llama.cpp 反射挂点：若外部包入了 libllama_jni.so 则自动优先进程内调用，
+ * 否则无缝走本机 127.0.0.1 llama-server 离线回环端点（带 GBNF 语法约束）。
+ */
+object LlamaNativeBridge {
+    private var loaded = false
+
+    fun tryLoadLibrary(): Boolean {
+        if (loaded) return true
+        loaded = runCatching {
+            System.loadLibrary("llama_jni")
+            true
+        }.getOrDefault(false)
+        return loaded
+    }
+
+    external fun nativeInitModel(modelPath: String, nCtx: Int, threads: Int): Long
+    external fun nativeCompleteConstrained(ctxPtr: Long, prompt: String, grammar: String, maxTokens: Int): String
+    external fun nativeFreeModel(ctxPtr: Long)
+}
+
+/**
+ * 纯离线端侧小 LLM 后端：
+ *   1. 支持连接本机 127.0.0.1:8080 (如 Termux / 本地 llama-server)；
+ *   2. 强制使用 GBNF 语法 `root ::= [0-9]` 限制只输出 1 位候选编号，杜绝小模型发散废话并将单次耗时压到极限；
+ *   3. 配合外层硬超时（默认 1000ms）保证任何情况下听书绝不卡音。
+ */
+class LocalLlamaServerBackend(
+    private val endpointBaseUrl: String,
+    private val ggufModelPath: String = "",
+    timeoutMs: Long = 1000L
+) : LocalLlmBackend {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(350, TimeUnit.MILLISECONDS)
+        .readTimeout(timeoutMs.coerceIn(300L, 5000L), TimeUnit.MILLISECONDS)
+        .writeTimeout(500, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private var nativeHandle: Long = 0L
+
+    override suspend fun probeReady(): Boolean = withContext(Dispatchers.IO) {
+        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary()) {
+            return@withContext ensureNativeInit()
+        }
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return@withContext false
+        val req = Request.Builder().url("$base/health").get().build()
+        runCatching {
+            client.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    override suspend fun chooseSpeaker(
+        recentAnnotatedLines: List<String>,
+        targetUtterance: String,
+        candidates: List<Pair<String, String>>
+    ): Pair<String, String>? = withContext(Dispatchers.IO) {
+        if (candidates.isEmpty()) return@withContext null
+
+        val prompt = buildClosedChoicePrompt(recentAnnotatedLines, targetUtterance, candidates)
+        val maxIdx = minOf(candidates.size, 9)
+        val grammar = "root ::= [0-$maxIdx]"
+
+        // 1. 优先尝试进程内 JNI (若打包了 libllama_jni.so)
+        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
+            val out = runCatching {
+                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, grammar, 3)
+            }.getOrNull()
+            val parsed = parseChoiceIndex(out, candidates)
+            if (parsed != null) return@withContext parsed to "JNI端侧单选"
+        }
+
+        // 2. 回落本机离线 llama-server 回环端口（/completion 支持 GBNF grammar）
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return@withContext null
+
+        val bodyObj = buildJsonObject {
+            put("prompt", prompt)
+            put("n_predict", 4)
+            put("temperature", 0.0)
+            put("grammar", grammar)
+            put("cache_prompt", true)
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder()
+            .url("$base/completion")
+            .post(bodyObj.toString().toRequestBody(mediaType))
+            .build()
+
+        val rawText = runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val respStr = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(respStr).jsonObject
+                obj["content"]?.jsonPrimitive?.content
+                    ?: obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            }
+        }.getOrNull() ?: return@withContext null
+
+        val chosen = parseChoiceIndex(rawText, candidates) ?: return@withContext null
+        chosen to "本地LLM单选"
+    }
+
+    override fun release() {
+        if (nativeHandle != 0L) {
+            runCatching { LlamaNativeBridge.nativeFreeModel(nativeHandle) }
+            nativeHandle = 0L
+        }
+    }
+
+    private fun ensureNativeInit(): Boolean {
+        if (nativeHandle != 0L) return true
+        val file = File(ggufModelPath)
+        if (!file.exists()) return false
+        nativeHandle = runCatching {
+            LlamaNativeBridge.nativeInitModel(file.absolutePath, 1024, 4)
+        }.getOrDefault(0L)
+        return nativeHandle != 0L
+    }
+
+    companion object {
+        internal fun buildClosedChoicePrompt(
+            recentAnnotatedLines: List<String>,
+            targetUtterance: String,
+            candidates: List<Pair<String, String>>
+        ): String {
+            val sb = StringBuilder(512)
+            sb.append("你是中文小说对白角色裁判。请根据上下文语气与人物关系，判断最后一句对白是谁说的。\n")
+            sb.append("候选人：0=未知")
+            candidates.take(9).forEachIndexed { idx, (name, genderLabel) ->
+                sb.append("，").append(idx + 1).append('=').append(name).append('(').append(genderLabel).append(')')
+            }
+            sb.append("\n前文：\n")
+            for (line in recentAnnotatedLines.takeLast(8)) {
+                sb.append(line.take(120)).append('\n')
+            }
+            sb.append("待判定对白：「").append(targetUtterance.take(140)).append("」\n")
+            sb.append("只输出一位数字编号：")
+            return sb.toString()
+        }
+
+        internal fun parseChoiceIndex(raw: String?, candidates: List<Pair<String, String>>): String? {
+            if (raw.isNullOrBlank()) return null
+            val digit = raw.trim().firstOrNull { it in '0'..'9' } ?: return null
+            val idx = digit - '0'
+            if (idx <= 0 || idx > candidates.size) return null
+            return candidates[idx - 1].first
+        }
+
+        private fun isLoopbackUrl(url: String): Boolean {
+            return url.startsWith("http://127.0.0.1") ||
+                url.startsWith("http://localhost") ||
+                url.startsWith("https://127.0.0.1") ||
+                url.startsWith("https://localhost")
+        }
+    }
+}

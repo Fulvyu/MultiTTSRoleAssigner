@@ -1,31 +1,27 @@
-# MultiTTS 配角助手（MultiTTS Role Assigner）
+# MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向有声小说阅读器 **MultiTTS** 的原生 Android 辅助配角配音工具（当前版本 `v5.0.0`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。支持本地导入 `.txt`（UTF-8 / UTF-16 / GB18030）与 `.epub` 小说，也支持直接联动 **Legado（阅读 MD3 / 原版）** 书架、正在阅读进度与净化正文；内置 12 层中文 NER 深度学习模型自动识别人物姓名、推测性别与年龄段、统计对话频次与活跃区间，并按自然度与区间回收策略分池顺延分配 MultiTTS 音色，一键导出标准 `roles.yaml` `.zip` 配置包。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v6.0.0`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
 ## 核心特性
 
-1. **离线 12 层深度学习 NER + 二字人名防吞字**
-   - 内置 `uer/roberta-base-finetuned-cluener2020-chinese` INT8 量化 ONNX 模型，结合 4.3 万常见双字词前瞻切分与多分支吞字全局清理，避免将「杨间冷 / 杨间正 / 杨间扫」等动作词吞进二字角色名；
-   - 支持「智能对话窗口 / 全书逐段深度扫描 / 快速抽样」三种模式与随时中断保留结果；
-   - 结合姓名用字性别正则与称谓特征推测人物性别与年龄段（青年 / 中年 / 老年 / 少年儿童）。
+1. **离线 12 层深度学习 NER + 单份内存共享**
+   - 内置 `uer/roberta-base-finetuned-cluener2020-chinese` INT8 量化 ONNX 模型，结合 4.3 万常见双字词前瞻切分与防吞字清理；
+   - 配角全文扫描与实时听书代理共享同一套 `ModelLifecycleManager`，严控原生内存占并支持空闲自动释放。
 
-2. **8 大音色分池、动态 S/A/B/C/D 等级与拖拽排序**
-   - 内置微软、字节、搜狗、百度多引擎聚合等 302 组音色档案与自然度评分，自动过滤旁白专用音色；
-   - 音色库支持「按住右侧 `=` 手柄即拖 + 长按卡片起拖」、1:1 视口跟手、被跨过条目弹簧让位动画及边缘热区自动翻页，也支持点击 `#名次` 或 `S/A/B/C/D` 徽章直改梯队与滑块调切线比例。
+2. **配角工程管理 + Legado（阅读 MD3）双通道联动**
+   - 支持本地导入 `.txt` / `.epub`，也支持直接通过 Android `ReaderProvider` 免配置直连或 HTTP `WebService` 读取 `io.legato.kazusa`（阅读 MD3）书架、当前阅读进度与净化正文，支持 4 档章节范围提取与增量追更；
+   - 8 大音色分池、动态 `S/A/B/C/D` 梯队、区间安全回收、`roles.zip` 一键导出/分享。
 
-3. **角色出场区间追踪 + 跨篇幅高阶音色安全回收**
-   - 扫描全文时记录角色首次/末次出场字符区间 `[firstPos, lastPos]`；
-   - 核心前 N 名主角音色永久独占；非主角角色在退场超出滑块设定的安全间隔（`1万 ~ 50万字` 可调）后，优先回收复用闲置的 `S/A` 高拟真度音色，同一篇章活跃角色严格防撞声。
+3. **六级疑难对话智能裁判代理 + 上下游双兼容**
+   - **书库 ↔ 代理双向直通**：在书库/阅读中将任意书籍「设为当前听书」，代理在朗读时根据阅读 MD3 传来的书名智能匹配同名书籍（匹配不到或走系统 TTS 时自动兜底当前听书）；听书时动态发现的新角色、纠偏改音色与拉黑的非人名实时写回书库；
+   - **6 级对话状态机**：隔离对话内嵌转述、分离第一人称“我”主角音色与 `【叮！…】` 系统提示、支持心理独白归属、无“xx道/xx说”纯动作/神态继承与双向 Lookahead；
+   - **上下游双兼容**：内置本地 HTTP TTS 服务（一键 `legado://import/httpTTS` 导入阅读 MD3）及 Android 系统 `TextToSpeechService`，直连原版 MultiTTS 本地转发服务（`:8774` + 跨采样率 WAV 无缝拼接）并支持隐形锚点兼容包兜底。
 
-4. **轻量化语音包直读与标准导出**
-   - 导入语音包 `.zip` / `config.yaml` 时基于 `FileChannel` 从 ZIP 中央目录直接定位配置段，**只读取发音人名称与 ID，跳过音频/模型大文件且不复制落盘**；支持删除已导入的自定义语音包；
-   - 导出单书 `roles.yaml` 打包 `.zip`（`!!org.nobody.multitts.tts.role.RoleConfig`），并可选择附加常见路人甲兜底规则或连接用户自填的 OpenAI 兼容接口进行二次精修合并。
-
-5. **Legado 阅读软件双通道联动（v5.0 新增）**
-   - 新增独立底部 Tab「阅读」，默认免配置通过 Android `ReaderProvider` 自动探测 `io.legato.kazusa`（阅读 MD3）及原版 Legado 变体，亦可在右上角「连接」切至 HTTP `WebService`（默认 `http://127.0.0.1:1122`）；
-   - 自动置顶高亮「正在阅读」书籍，提供 4 档章节范围选择（围绕当前进度前 20 ~ 后 50 章 / 已读全部 / 自定义起止章 / 全书）与自动记忆已扫章节一键增量追更，提取途中随时可点「停止并保留」立即完成当前部分配音。
+4. **全应用统一音色库 & 端侧 GGUF 增强模型支持**
+   - 统一音色池直接支持单条音色**真声试听**、一键设为「默认旁白 / 第一人称主角 / 系统提示」、从 MultiTTS `/voices` 同步实时音色以及轻量化语音包直读导入；
+   - 「增强档端侧大模型 (GGUF)」与「疑难判定中心」页面附带可长按选择与点击一键复制的推荐 GGUF 模型下载链接。
 
 ---
 
@@ -33,8 +29,7 @@
 
 ### 1. 环境准备（JDK 17 + Android SDK API 34）
 
-- 可直接用 **Android Studio** 打开本项目根目录进行开发与运行；
-- 本项目在 `.gitignore` 中排除了约 `97.7 MB` 的中文 BERT ONNX 量化权重。若你是新克隆仓库（非完整本地迁移包）且 `app/src/main/assets/ner/model.int8.onnx` 不存在，请先执行：
+- 若你是新克隆仓库且 `app/src/main/assets/ner/model.int8.onnx` 不存在，请先运行：
 
 ```bash
 python tools/download_bert_ner.py
@@ -42,27 +37,11 @@ python tools/download_bert_ner.py
 
 ### 2. 命令行编译与测试
 
-- **方式 A：使用自带的一键构建脚本（推荐）**
-
 ```powershell
-.\build-apk.ps1              # 本地离线运行全量单测并打包 Debug APK
-.\build-apk.ps1 -SkipTests   # 跳过单元测试直接打包
-.\build-apk.ps1 -Online      # 允许 Gradle 联网同步依赖
+.\build-apk.ps1                    # 本地离线运行全量单测并打包同签名 Release APK（默认）
+.\build-apk.ps1 -BuildType Debug   # 运行单测并打包 Debug APK
+.\build-apk.ps1 -SkipTests         # 跳过单元测试直接打包
+.\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-- **方式 B：使用标准 Gradle Wrapper**
-
-```powershell
-.\gradlew.bat testDebugUnitTest assembleDebug --offline
-```
-
-输出 Debug APK 位于 `app\build\outputs\apk\debug\app-debug.apk`（脚本会自动复制一份至 `release\MultiTTS配角助手-latest.apk`，仅含 `arm64-v8a` 架构）。
-
----
-
-## 目录结构
-
-- `app/`：Android 主工程源码（`data/` 模型与 Room 数据库、`engine/` NER 扫描、Legado 联动、音色分配与导出引擎、`ui/` Bento 风格 Compose 界面与单测）
-- `gradle/` & `gradlew*`：Gradle Wrapper 配置与启动脚本
-- `tools/`：离线预处理与模型构建脚本（音色库整理、双字词库生成、性别正则提取及 ONNX 模型下载脚本）
-- `build-apk.ps1`：Windows 本地一键测试与打包脚本
+输出 Release APK 位于 `release\MultiTTS听书助手-v6.0.0.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版 `v5.0` 配角助手）。

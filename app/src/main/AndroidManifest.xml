@@ -1,21 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 仅在用户主动填写 AI 精修接口或连接阅读 HTTP Web 服务时使用网络 -->
+    <!-- 仅在连接阅读 Web 服务、本机 MultiTTS 转发器、端侧回环或在线 AI 精修时使用网络 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Android 11+ 包可见性声明：允许直连阅读软件导出的 ReaderProvider -->
+    <!-- Android 11+ 包可见性声明：允许直连阅读软件导出的 ReaderProvider 及原版 MultiTTS / TTS 服务 -->
     <queries>
         <package android:name="io.legato.kazusa" />
         <package android:name="io.legato.kazusa.debug" />
         <package android:name="io.legado.app.release" />
         <package android:name="io.legado.app" />
         <package android:name="io.legado.app.beta" />
+        <package android:name="io.legado.play" />
+        <package android:name="org.nobody.multitts" />
         <provider android:authorities="io.legato.kazusa.readerProvider" />
         <provider android:authorities="io.legato.kazusa.debug.readerProvider" />
         <provider android:authorities="io.legado.app.release.readerProvider" />
         <provider android:authorities="io.legado.app.readerProvider" />
         <provider android:authorities="io.legado.app.beta.readerProvider" />
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="legado" />
+        </intent>
     </queries>
 
     <application
@@ -31,12 +44,56 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 支持外部应用或旧配角工具分享/打开 roles.zip 直接导入书库并设为当前听书 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/zip" />
+            </intent-filter>
         </activity>
+
+        <!-- Android 系统 TTS 引擎接口 -->
+        <service
+            android:name=".proxy.bridge.ProxyTtsService"
+            android:exported="true"
+            android:label="@string/tts_service_label">
+            <intent-filter>
+                <action android:name="android.intent.action.TTS_SERVICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech.tts"
+                android:resource="@xml/tts_engine" />
+        </service>
+
+        <!-- 系统 TTS 自检占位 Activity（部分 ROM 切换引擎时会唤起） -->
+        <activity
+            android:name=".proxy.bridge.TtsCheckVoiceDataActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.speech.tts.engine.CHECK_TTS_DATA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 本地 HTTP TTS 代理与后台保活前台服务 -->
+        <service
+            android:name=".proxy.bridge.SmartProxyForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

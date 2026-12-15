@@ -38,8 +38,12 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -76,8 +80,10 @@ import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.TierCutoffs
 import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.VoiceTierResolver
+import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSearchField
@@ -94,6 +100,12 @@ fun VoicesScreen(
     engines: List<EngineStateEntity>,
     excludeAllNarrators: Boolean,
     tierCutoffs: TierCutoffs,
+    auditioningVoiceId: String? = null,
+    proxySettings: ProxySettings = ProxySettings(),
+    onAuditionVoice: (VoiceProfile) -> Unit = {},
+    onStopAudition: () -> Unit = {},
+    onSyncForwarderVoices: () -> Unit = {},
+    onSetSpecialVoice: (SpecialVoiceSlot, VoiceProfile) -> Unit = { _, _ -> },
     onUpdateTierCutoffs: (TierCutoffs) -> Unit,
     onToggleExcludeNarrators: (Boolean) -> Unit,
     onToggleEngine: (String, Boolean) -> Unit,
@@ -115,6 +127,7 @@ fun VoicesScreen(
     var searchQuery by remember { mutableStateOf("") }
     var rankDialogTarget by remember { mutableStateOf<Pair<VoiceProfileEntity, Int>?>(null) }
     var tierDialogTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
+    var specialSlotTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
     var showCutoffsDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
 
@@ -518,6 +531,11 @@ fun VoicesScreen(
                 val dragActive = draggingId != null
                 val dynamicTier = dynamicTierMap[voice.id] ?: VoiceTier.D
                 val isEligible = VoiceTierResolver.isEntityEligible(voice, enabledEngineSet, excludeAllNarrators)
+                val specialTags = buildList {
+                    if (proxySettings.narratorSpeakerId == voice.id || proxySettings.narratorSpeakerId == voice.speakerCode) add("旁白")
+                    if (proxySettings.protagonistSpeakerId == voice.id || proxySettings.protagonistSpeakerId == voice.speakerCode) add("主角我")
+                    if (proxySettings.systemSpeakerId == voice.id || proxySettings.systemSpeakerId == voice.speakerCode) add("系统")
+                }
                 VoiceRowCard(
                     modifier = Modifier.animateItem(
                         fadeInSpec = null,
@@ -535,9 +553,17 @@ fun VoicesScreen(
                     canReorder = canReorder,
                     dragActive = dragActive,
                     isDragging = isDragging,
+                    isAuditioningThis = (auditioningVoiceId == voice.id),
+                    specialTags = specialTags,
                     listState = listState,
                     pointerYProvider = { pointerY },
                     grabOffsetYProvider = { grabOffsetY },
+                    onClickBody = { if (draggingId == null) specialSlotTarget = voice },
+                    onToggleAudition = {
+                        if (draggingId == null) {
+                            if (auditioningVoiceId == voice.id) onStopAudition() else onAuditionVoice(voice.toProfile())
+                        }
+                    },
                     onClickRank = {
                         if (canReorder && draggingId == null) rankDialogTarget = voice to (idx + 1)
                     },
@@ -838,6 +864,18 @@ fun VoicesScreen(
                             }
                         }
                     }
+                    FilledTonalButton(
+                        onClick = {
+                            showImportDialog = false
+                            onSyncForwarderVoices()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("从 MultiTTS 转发器同步实时音色")
+                    }
                 }
             },
             confirmButton = {
@@ -855,6 +893,76 @@ fun VoicesScreen(
             }
         )
     }
+
+    // 快捷设为听书默认角色音色弹窗
+    specialSlotTarget?.let { target ->
+        val profile = target.toProfile()
+        AlertDialog(
+            onDismissRequest = { specialSlotTarget = null },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    text = target.speakerName,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "将该发音人设为听书代理的特殊固定角色，或先真声试听：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    SpecialVoiceSlot.entries.forEach { slot ->
+                        BentoNestedTile(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 12.dp,
+                            onClick = {
+                                onSetSpecialVoice(slot, profile)
+                                specialSlotTarget = null
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "设为${slot.label}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "应用",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.accent
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (auditioningVoiceId == target.id) onStopAudition() else onAuditionVoice(profile)
+                }) {
+                    Text(
+                        if (auditioningVoiceId == target.id) "停止试听" else "真声试听",
+                        color = palette.statusGreen,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { specialSlotTarget = null }) { Text("关闭") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -868,9 +976,13 @@ private fun VoiceRowCard(
     canReorder: Boolean,
     dragActive: Boolean,
     isDragging: Boolean,
+    isAuditioningThis: Boolean,
+    specialTags: List<String>,
     listState: LazyListState,
     pointerYProvider: () -> Float,
     grabOffsetYProvider: () -> Float,
+    onClickBody: () -> Unit,
+    onToggleAudition: () -> Unit,
     onClickRank: () -> Unit,
     onClickTier: () -> Unit,
     onTogglePin: () -> Unit,
@@ -953,7 +1065,11 @@ private fun VoiceRowCard(
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(enabled = !dragActive, onClick = onClickBody)
+                ) {
                     Text(
                         text = voice.speakerName,
                         style = MaterialTheme.typography.bodyMedium,
@@ -963,6 +1079,7 @@ private fun VoiceRowCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     val tags = buildList {
+                        addAll(specialTags)
                         pool?.let { if (!canReorder) add(it.label) }
                         add("${voice.sampleRate / 1000}k")
                         if (voice.desc.isNotBlank()) add(voice.desc)
@@ -972,35 +1089,43 @@ private fun VoiceRowCard(
                     Text(
                         text = tags,
                         style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
+                        color = if (specialTags.isNotEmpty()) palette.accent else palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                IconButton(onClick = onTogglePin, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleAudition, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        imageVector = if (isAuditioningThis) Icons.Default.Stop else Icons.Default.VolumeUp,
+                        contentDescription = if (isAuditioningThis) "停止试听" else "真声试听",
+                        modifier = Modifier.size(17.dp),
+                        tint = if (isAuditioningThis) palette.danger else palette.accent
+                    )
+                }
+                IconButton(onClick = onTogglePin, modifier = Modifier.size(30.dp)) {
                     Icon(
                         imageVector = Icons.Default.PushPin,
                         contentDescription = "置顶优先",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = if (voice.isPinned) palette.accent
                         else palette.textSecondary.copy(alpha = 0.45f)
                     )
                 }
-                IconButton(onClick = onToggleNarratorExcluded, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleNarratorExcluded, modifier = Modifier.size(30.dp)) {
                     Icon(
                         imageVector = Icons.Default.RecordVoiceOver,
                         contentDescription = "标为旁白排除",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = if (voice.isNarratorExcluded) palette.statusGreen
                         else palette.textSecondary.copy(alpha = 0.45f)
                     )
                 }
-                IconButton(onClick = onToggleBlacklist, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleBlacklist, modifier = Modifier.size(30.dp)) {
                     Icon(
                         imageVector = Icons.Default.Block,
                         contentDescription = "拉黑",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = if (voice.isBlacklisted) palette.danger
                         else palette.textSecondary.copy(alpha = 0.45f)
                     )

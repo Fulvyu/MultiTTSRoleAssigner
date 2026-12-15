@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
@@ -108,6 +109,8 @@ fun RolesScreen(
     tierCutoffs: TierCutoffs,
     enabledEngines: Set<String>,
     excludeAllNarrators: Boolean,
+    isActiveListening: Boolean = false,
+    onSetActiveBook: () -> Unit = {},
     onBack: () -> Unit,
     onExportZip: () -> Unit,
     onShareZip: () -> Unit,
@@ -260,6 +263,13 @@ fun RolesScreen(
         ) {
             // 快捷动作胶囊行
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    ActionPill(
+                        icon = Icons.Default.Headphones,
+                        label = if (isActiveListening) "当前听书中" else "设为当前听书",
+                        onClick = onSetActiveBook
+                    )
+                }
                 item {
                     ActionPill(icon = Icons.Default.Refresh, label = "重分未锁定", onClick = onReassign)
                 }
@@ -747,12 +757,24 @@ private fun BentoRoleCard(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = role.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = role.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    if (role.isDynamic) {
+                        StatusTagChip(
+                            text = "动态发现",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                    }
+                }
                 if (role.aliases.isNotEmpty()) {
                     Text(
                         text = "正则: ${role.buildRegex()}",
