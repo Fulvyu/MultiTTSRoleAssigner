@@ -6,6 +6,7 @@ import com.multitts.assigner.data.model.LegadoConnectionMode
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.ThemeMode
 import com.multitts.assigner.data.model.TierCutoffs
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.engine.LlmConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,7 +27,8 @@ data class AppSettings(
     val llmModel: String = "deepseek-chat",
     val legadoMode: LegadoConnectionMode = LegadoConnectionMode.PROVIDER,
     val legadoCustomPackage: String = "",
-    val legadoHttpBaseUrl: String = "http://127.0.0.1:1122"
+    val legadoHttpBaseUrl: String = "http://127.0.0.1:1122",
+    val defaultVoiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL
 )
 
 /**
@@ -49,6 +51,10 @@ class SettingsStore(context: Context) {
             ?: LegadoConnectionMode.PROVIDER.name
         val legadoMode = runCatching { LegadoConnectionMode.valueOf(legadoModeStr) }
             .getOrDefault(LegadoConnectionMode.PROVIDER)
+        val scopeStr = prefs.getString("defaultVoiceSourceScope", VoiceSourceScope.ALL.name)
+            ?: VoiceSourceScope.ALL.name
+        val sourceScope = runCatching { VoiceSourceScope.valueOf(scopeStr) }
+            .getOrDefault(VoiceSourceScope.ALL)
         val cutoffs = TierCutoffs(
             sPercent = prefs.getInt("tierSPercent", 10),
             aPercent = prefs.getInt("tierAPercent", 30),
@@ -70,7 +76,8 @@ class SettingsStore(context: Context) {
             llmModel = prefs.getString("llmModel", "deepseek-chat") ?: "deepseek-chat",
             legadoMode = legadoMode,
             legadoCustomPackage = prefs.getString("legadoCustomPackage", "") ?: "",
-            legadoHttpBaseUrl = prefs.getString("legadoHttpBaseUrl", "http://127.0.0.1:1122") ?: "http://127.0.0.1:1122"
+            legadoHttpBaseUrl = prefs.getString("legadoHttpBaseUrl", "http://127.0.0.1:1122") ?: "http://127.0.0.1:1122",
+            defaultVoiceSourceScope = sourceScope
         )
     }
 
@@ -106,6 +113,7 @@ class SettingsStore(context: Context) {
             .putString("legadoMode", next.legadoMode.name)
             .putString("legadoCustomPackage", next.legadoCustomPackage)
             .putString("legadoHttpBaseUrl", next.legadoHttpBaseUrl)
+            .putString("defaultVoiceSourceScope", next.defaultVoiceSourceScope.name)
             .apply()
         _settings.value = next
     }

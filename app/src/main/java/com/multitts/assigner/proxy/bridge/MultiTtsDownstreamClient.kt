@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.multitts.assigner.data.repo.OnlineEngineConfigStore
 import com.multitts.assigner.proxy.attribution.RoleRegistry
 import com.multitts.assigner.proxy.compat.AttributionDecision
 import com.multitts.assigner.proxy.compat.DownstreamMode
@@ -86,7 +87,9 @@ data class SelfDiagnosticReport(
 class MultiTtsDownstreamClient(
     private val context: Context?,
     private val soundAndRuleRepository: SoundAndRuleRepository? = null,
-    private val audioEffectDecoder: AudioEffectDecoder? = null
+    private val audioEffectDecoder: AudioEffectDecoder? = null,
+    private val onlineEngineConfigStore: OnlineEngineConfigStore? = null,
+    private val onlineTtsClient: OnlineTtsClient? = null
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
@@ -129,13 +132,18 @@ class MultiTtsDownstreamClient(
         }
 
         val effectiveMode = resolveEffectiveMode(settings)
+        val onlineVoiceCount = onlineEngineConfigStore?.current()?.onlineVoiceIds?.size ?: 0
         val channel = when {
+            effectiveMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH && hasPkg ->
+                if (onlineVoiceCount > 0) "MultiTTS <<标注>>直通 + 在线直连路由" else "MultiTTS <<角色名>> 标注直通"
             effectiveMode == DownstreamMode.HTTP_FORWARDER && forwarderSynthOk ->
                 "HTTP 转发服务 (${settings.downstreamHost}:${settings.downstreamPort})"
             effectiveMode == DownstreamMode.ANCHOR_COMPAT && hasPkg ->
                 "隐形锚点兼容模式 (org.nobody.multitts)"
             hasPkg ->
                 "直控原版 MultiTTS (逐句 setVoice 切音)"
+            onlineVoiceCount > 0 ->
+                "仅在线原生直连 ($onlineVoiceCount 个在线发音人)"
             forwarderSynthOk ->
                 "HTTP 转发服务 (${settings.downstreamHost}:${settings.downstreamPort})"
             else ->
@@ -143,6 +151,9 @@ class MultiTtsDownstreamClient(
         }
 
         val msg = when {
+            effectiveMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH && hasPkg ->
+                "原生 <<角色名>> 标注整段直通已就绪（保留引号与原版音效，需在 MultiTTS 开启「合成对话」并导入 roles.zip）" +
+                    if (onlineVoiceCount > 0) "；并支持 $onlineVoiceCount 个在线音色原生混播" else ""
             effectiveMode == DownstreamMode.DIRECT_ANDROID_TTS && hasPkg -> {
                 if (androidReady) {
                     val countDesc = if (androidVoiceCount > 0) "枚举到 $androidVoiceCount 个真实音色" else "音色表较大将直构 voiceId 切音"
@@ -155,10 +166,12 @@ class MultiTtsDownstreamClient(
                 "已连接 HTTP 转发服务 ($baseUrl)，读取到 ${voices?.size ?: 0} 个发音人"
             effectiveMode == DownstreamMode.ANCHOR_COMPAT && hasPkg ->
                 "隐形锚点兼容模式已就绪（需在 MultiTTS 导入锚点兼容包）"
+            onlineVoiceCount > 0 ->
+                "已加载 $onlineVoiceCount 个在线发音人（可原生直连发声；离线角色需安装原版 MultiTTS）"
             hasPkg ->
-                "未探测到有效的 $baseUrl HTTP 转发接口；已可切换为「直控原版 MultiTTS」"
+                "未探测到有效的 $baseUrl HTTP 转发接口；已可切换为「MultiTTS <<标注>>直通」"
             else ->
-                "本机未安装原版 MultiTTS (org.nobody.multitts) 且未开启转发器"
+                "本机未安装原版 MultiTTS (org.nobody.multitts) 且未导入在线引擎"
         }
 
         DownstreamProbeResult(
@@ -235,12 +248,18 @@ class MultiTtsDownstreamClient(
         val samples = catalog.take(6).map { it.name }
         val results = ArrayList<String>()
 
-        // 测试旁白默认句柄
+        // 1. 测试原生 <<角色名>> 标注直通通道（narratorTts）
         val narInst = ensureNarratorTts(ctx)
         val narBytes = if (narInst != null) {
             synthesizeOnInstance(narInst, "旁白测试。", 50)?.size ?: 0
         } else 0
-        results.add("默认旁白句柄：${if (narBytes > 44) "成功 (${narBytes}B)" else "未出声"}")
+        results.add("原版 MultiTTS 主通道：${if (narBytes > 44) "成功 (${narBytes}B)" else "未出声"}")
+
+        if (narInst != null && settings.downstreamMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH) {
+            val markupSample = "“<<青年男>>你好，我是青年男。”“<<青年女>>收到，切音已就绪。”"
+            val markupBytes = synthesizeOnInstance(narInst, markupSample, 50)?.size ?: 0
+            results.add("<<角色名>>标注直通：$markupSample -> ${if (markupBytes > 44) "成功产出 ${markupBytes}B" else "未出声"}")
+        }
 
         for ((voiceId, voiceCode) in testVoices.take(2)) {
             if (voiceId.isBlank() && voiceCode.isBlank()) continue
@@ -248,7 +267,7 @@ class MultiTtsDownstreamClient(
             val wavSize = if (status == VoiceSwitchStatus.CATALOG_MATCH || status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK) {
                 synthesizeOnInstance(roleInst, "角色切音测试。", 50)?.size ?: 0
             } else 0
-            results.add("$voiceId -> $detail${if (wavSize > 44) " · 产出 ${wavSize}B" else ""}")
+            results.add("直控setVoice($voiceId) -> $detail${if (wavSize > 44) " · 产出 ${wavSize}B" else ""}")
         }
 
         val catalogNote = if (catalog.isNotEmpty()) {
@@ -327,15 +346,55 @@ class MultiTtsDownstreamClient(
         )
     }
 
-    /** 统一编排一段话内的音效与多人声切片，合成并无缝拼接成完整 WAV */
+    /**
+     * 统一编排一段话内的音效、在线/离线混合人声路由，以及全离线 `<<角色名>>` 整段直通：
+     *   - 全离线且未启用/包含本地音效、且处于 MULTITTS_MARKUP_PASSTHROUGH：整段原地注入 `<<角色名>>` 一次直通原版 MultiTTS；
+     *   - 含在线音色或包含本地解码 MP3 音效：按发音人逐片路由（在线走原生直连，离线走 `<<角色名>>` 或兼容模式），再无缝混拼 WAV。
+     */
     suspend fun synthesizeDecisionsWav(
         decisions: List<AttributionDecision>,
         bookKey: String,
         speed: Int,
         settings: ProxySettings,
         roleRegistry: RoleRegistry? = null,
-        diagnostics: ProxyDiagnosticsTracker? = null
+        diagnostics: ProxyDiagnosticsTracker? = null,
+        originalParagraph: String = ""
     ): SynthesizedBatchResult {
+        val routePlan = inspectBatchRoutingPlan(decisions, settings, roleRegistry, originalParagraph)
+
+        // 路径 A：全离线 <<角色名>> 整段直通（保留原文引号、不拆碎旁白，且 100% 触发原版 MultiTTS 角色与自带规则）
+        if (routePlan == BatchRoutingPlan.WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH && originalParagraph.isNotBlank()) {
+            val injected = MultiTtsMarkupInjector.injectRoleMarkup(
+                originalParagraph = originalParagraph,
+                decisions = decisions,
+                roleRegistry = roleRegistry,
+                bookGroup = bookKey,
+                settings = settings
+            )
+            val speechPayload = if (settings.enableReadingRules && soundAndRuleRepository?.hasAnyReadingRulesReady() == true) {
+                soundAndRuleRepository.engine.applyReadingRulesToSpeechText(
+                    text = injected.annotatedText,
+                    settings = settings,
+                    collectTraces = false,
+                    preserveRoleMarkup = true
+                ).first.ifBlank { injected.annotatedText }
+            } else {
+                injected.annotatedText
+            }
+            val outcome = synthesizeMarkupPassthroughOnNarrator(speechPayload, injected.injectedTags, speed)
+            diagnostics?.recordSynthesisOutcome(outcome)
+            val dlgTotal = decisions.count { it.segment.type != SegmentType.NARRATION && it.segment.type != SegmentType.SOUND_EFFECT }
+            val dlgHits = if (outcome.status == VoiceSwitchStatus.MARKUP_PASSTHROUGH) dlgTotal else 0
+            return SynthesizedBatchResult(
+                wavBytes = outcome.wavBytes,
+                dialogueTotal = dlgTotal,
+                dialogueHits = dlgHits,
+                soundEffectsTriggered = 0,
+                lastFallbackDetail = if (outcome.status == VoiceSwitchStatus.SILENT_FALLBACK) outcome.detail else null
+            )
+        }
+
+        // 路径 B：混合（在线+离线）、带本地 MP3 音效，或传统逐句控制模式
         val chunksWithPause = ArrayList<Pair<ByteArray, Int>>(decisions.size)
         val triggeredEffectNames = ArrayList<String>()
         var dialogueTotal = 0
@@ -362,21 +421,61 @@ class MultiTtsDownstreamClient(
             }
 
             val isNar = dec.segment.type == SegmentType.NARRATION
-            val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
-                roleRegistry?.findAnchorTagForSpeaker(bookKey, dec.speakerKey)
-            } else {
-                null
+            val onlineVoice = isDecisionOnline(dec, roleRegistry)
+            var outcome: SynthesisOutcome? = null
+
+            if (onlineVoice && onlineTtsClient != null) {
+                val engineCode = resolveEngineCode(dec, roleRegistry)
+                val speakerCode = resolveSpeakerCode(dec, roleRegistry)
+                outcome = onlineTtsClient.synthesizeOnlineWav(
+                    text = dec.segment.text,
+                    voiceId = dec.assignedVoiceId,
+                    engineCode = engineCode,
+                    speakerCode = speakerCode,
+                    voiceDisplayName = dec.assignedVoiceName,
+                    speed = speed
+                )
             }
-            val outcome = synthesizeSegmentWithDiagnostics(
-                text = dec.segment.text,
-                voiceId = dec.assignedVoiceId,
-                voiceCode = dec.assignedVoiceCode,
-                voiceDisplayName = dec.assignedVoiceName,
-                isNarration = isNar,
-                speed = speed,
-                settings = settings,
-                fallbackAnchorTag = anchorTag
-            )
+
+            if (outcome == null) {
+                if (settings.downstreamMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH) {
+                    val needsMarkup = when (dec.segment.type) {
+                        SegmentType.DIALOGUE, SegmentType.THOUGHT -> true
+                        SegmentType.SYSTEM -> settings.injectSystemMarkup
+                        else -> false
+                    }
+                    if (needsMarkup) {
+                        val tag = MultiTtsMarkupInjector.resolveRoleTag(
+                            dec = dec,
+                            roleRegistry = roleRegistry,
+                            bookGroup = bookKey,
+                            settings = settings,
+                            context = originalParagraph
+                        )
+                        val wrapped = MultiTtsMarkupInjector.wrapSingleUtterance(tag, dec.segment.text)
+                        outcome = synthesizeMarkupPassthroughOnNarrator(wrapped, listOf(tag), speed)
+                    } else {
+                        outcome = synthesizePlainNarratorSegment(dec.segment.text, speed)
+                    }
+                } else {
+                    val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                        roleRegistry?.findAnchorTagForSpeaker(bookKey, dec.speakerKey)
+                    } else {
+                        null
+                    }
+                    outcome = synthesizeSegmentWithDiagnostics(
+                        text = dec.segment.text,
+                        voiceId = dec.assignedVoiceId,
+                        voiceCode = dec.assignedVoiceCode,
+                        voiceDisplayName = dec.assignedVoiceName,
+                        isNarration = isNar,
+                        speed = speed,
+                        settings = settings,
+                        fallbackAnchorTag = anchorTag
+                    )
+                }
+            }
+
             diagnostics?.recordSynthesisOutcome(outcome)
             if (outcome.wavBytes.size > 44) {
                 chunksWithPause.add(outcome.wavBytes to settings.pauseBetweenRolesMs)
@@ -386,7 +485,10 @@ class MultiTtsDownstreamClient(
                 if (outcome.status == VoiceSwitchStatus.CATALOG_MATCH ||
                     outcome.status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK ||
                     outcome.status == VoiceSwitchStatus.FORWARDER_HTTP ||
-                    outcome.status == VoiceSwitchStatus.ANCHOR_INJECTED
+                    outcome.status == VoiceSwitchStatus.ANCHOR_INJECTED ||
+                    outcome.status == VoiceSwitchStatus.MARKUP_PASSTHROUGH ||
+                    outcome.status == VoiceSwitchStatus.ONLINE_EDGE_TTS ||
+                    outcome.status == VoiceSwitchStatus.ONLINE_HTTP_TTS
                 ) {
                     dialogueHits++
                 } else if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
@@ -406,6 +508,108 @@ class MultiTtsDownstreamClient(
             dialogueHits = dialogueHits,
             soundEffectsTriggered = sfxCount,
             lastFallbackDetail = lastFallbackDetail
+        )
+    }
+
+    enum class BatchRoutingPlan {
+        WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH,
+        SEGMENTED_HYBRID_ROUTING
+    }
+
+    /** 判定当前段落批处理路由计划（纯函数逻辑，便于单元测试直接校验） */
+    fun inspectBatchRoutingPlan(
+        decisions: List<AttributionDecision>,
+        settings: ProxySettings,
+        roleRegistry: RoleRegistry? = null,
+        originalParagraph: String = ""
+    ): BatchRoutingPlan {
+        if (settings.downstreamMode != DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH || originalParagraph.isBlank()) {
+            return BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING
+        }
+        val hasLocalSfx = decisions.any { it.segment.type == SegmentType.SOUND_EFFECT }
+        if (hasLocalSfx) {
+            return BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING
+        }
+        val hasOnlineVoice = decisions.any {
+            it.segment.type != SegmentType.SOUND_EFFECT && isDecisionOnline(it, roleRegistry)
+        }
+        return if (hasOnlineVoice) {
+            BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING
+        } else {
+            BatchRoutingPlan.WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH
+        }
+    }
+
+    internal fun isDecisionOnline(dec: AttributionDecision, roleRegistry: RoleRegistry?): Boolean {
+        if (dec.segment.type == SegmentType.SOUND_EFFECT) return false
+        val voice = roleRegistry?.findVoice(dec.assignedVoiceId)
+            ?: dec.assignedVoiceCode.takeIf { it.isNotBlank() }?.let { roleRegistry?.findVoice(it) }
+        if (voice?.isOnline == true) return true
+        val engineCode = voice?.engineCode ?: dec.assignedVoiceId.substringBefore('_', "")
+        val speakerCode = voice?.speakerCode ?: dec.assignedVoiceCode
+        return onlineEngineConfigStore?.isVoiceOnline(dec.assignedVoiceId, engineCode, speakerCode) == true
+    }
+
+    private fun resolveEngineCode(dec: AttributionDecision, roleRegistry: RoleRegistry?): String {
+        val voice = roleRegistry?.findVoice(dec.assignedVoiceId)
+        return voice?.engineCode ?: dec.assignedVoiceId.substringBefore('_', "")
+    }
+
+    private fun resolveSpeakerCode(dec: AttributionDecision, roleRegistry: RoleRegistry?): String {
+        val voice = roleRegistry?.findVoice(dec.assignedVoiceId)
+        return voice?.speakerCode ?: dec.assignedVoiceCode.ifBlank { dec.assignedVoiceId.substringAfter('_', dec.assignedVoiceId) }
+    }
+
+    private suspend fun synthesizeMarkupPassthroughOnNarrator(
+        annotatedText: String,
+        injectedTags: List<String>,
+        speed: Int
+    ): SynthesisOutcome = synthMutex.withLock {
+        val ctx = context
+        if (ctx != null) {
+            val narInst = ensureNarratorTts(ctx)
+            if (narInst != null) {
+                val wav = synthesizeOnInstance(narInst, annotatedText, speed)
+                if (wav != null && wav.size > 44) {
+                    val tagSummary = injectedTags.distinct().take(3).joinToString("、")
+                    val detail = if (tagSummary.isNotBlank()) "标注直通($tagSummary)" else "旁白→MultiTTS主音色"
+                    return@withLock SynthesisOutcome(
+                        wavBytes = wav,
+                        status = if (injectedTags.isNotEmpty()) VoiceSwitchStatus.MARKUP_PASSTHROUGH else VoiceSwitchStatus.NARRATOR_DEFAULT,
+                        detail = detail
+                    )
+                }
+            }
+        }
+        SynthesisOutcome(
+            wavBytes = WavAudioUtils.buildSilentWav(24000, 120),
+            status = VoiceSwitchStatus.SILENT_FALLBACK,
+            detail = "下游 MultiTTS 无响应，已输出静音占位"
+        )
+    }
+
+    private suspend fun synthesizePlainNarratorSegment(
+        text: String,
+        speed: Int
+    ): SynthesisOutcome = synthMutex.withLock {
+        val ctx = context
+        if (ctx != null) {
+            val narInst = ensureNarratorTts(ctx)
+            if (narInst != null) {
+                val wav = synthesizeOnInstance(narInst, text, speed)
+                if (wav != null && wav.size > 44) {
+                    return@withLock SynthesisOutcome(
+                        wavBytes = wav,
+                        status = VoiceSwitchStatus.NARRATOR_DEFAULT,
+                        detail = "旁白→MultiTTS主音色"
+                    )
+                }
+            }
+        }
+        SynthesisOutcome(
+            wavBytes = WavAudioUtils.buildSilentWav(24000, 120),
+            status = VoiceSwitchStatus.SILENT_FALLBACK,
+            detail = "下游 MultiTTS 无响应，已输出静音占位"
         )
     }
 
@@ -452,6 +656,24 @@ class MultiTtsDownstreamClient(
         }
 
         val mode = resolveEffectiveMode(settings)
+
+        // 0. 若本片段本身明确属于在线音色（单点试听或直控调用场景），优先走在线引擎直连
+        val resolvedEngine = voiceId.substringBefore('_', "")
+        val resolvedSpeaker = voiceCode.ifBlank { voiceId.substringAfter('_', voiceId) }
+        val isOnline = onlineEngineConfigStore?.isVoiceOnline(voiceId, resolvedEngine, resolvedSpeaker) == true
+        if (isOnline && onlineTtsClient != null) {
+            val onlineOutcome = onlineTtsClient.synthesizeOnlineWav(
+                text = text,
+                voiceId = voiceId,
+                engineCode = resolvedEngine,
+                speakerCode = resolvedSpeaker,
+                voiceDisplayName = voiceDisplayName,
+                speed = speed
+            )
+            if (onlineOutcome != null) {
+                return@withLock onlineOutcome
+            }
+        }
 
         // 1. HTTP 转发模式（仅当用户明确选用且接口返回合法 WAV 时采纳）
         if (mode == DownstreamMode.HTTP_FORWARDER) {

@@ -130,8 +130,14 @@ interface VoiceDao {
     @Query("DELETE FROM voices WHERE engineCode = :engineCode AND isCustomImported = 1")
     suspend fun deleteCustomVoicesByEngine(engineCode: String): Int
 
+    @Query("DELETE FROM voices")
+    suspend fun deleteAllVoices(): Int
+
     @Query("DELETE FROM engines WHERE engineCode = :engineCode")
     suspend fun deleteEngine(engineCode: String)
+
+    @Query("DELETE FROM engines")
+    suspend fun deleteAllEngines()
 }
 
 @Dao

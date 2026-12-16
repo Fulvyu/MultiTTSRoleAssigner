@@ -97,7 +97,7 @@ class DownstreamAndServerCompatTest {
         // 旧版配置（不含 downstreamMode 与 narratorFollowsMultiTtsDefault，且旧字段 useDownstreamForwarder=true）无损迁移
         val oldJson = """{"httpServerPort":18775,"useDownstreamForwarder":true,"activeBookTitle":"神秘复苏"}"""
         val migrated = Json { ignoreUnknownKeys = true }.decodeFromString<ProxySettings>(oldJson)
-        assertEquals(DownstreamMode.DIRECT_ANDROID_TTS, migrated.downstreamMode)
+        assertEquals(DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH, migrated.downstreamMode)
         assertTrue(migrated.narratorFollowsMultiTtsDefault)
         assertEquals("神秘复苏", migrated.activeBookTitle)
     }

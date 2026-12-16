@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
@@ -76,10 +77,12 @@ import kotlinx.coroutines.delay
 @Composable
 fun ProxyHomeScreen(
     viewModel: ProxyViewModel,
+    onlineVoiceCount: Int = 0,
     onOpenDecisions: () -> Unit,
     onOpenRolesTab: () -> Unit,
     onOpenLlmSettings: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenConfigCenter: () -> Unit = {},
     onGoBooksTab: () -> Unit
 ) {
     val context = LocalContext.current
@@ -127,8 +130,10 @@ fun ProxyHomeScreen(
     val difficultLogs = remember(logs) { logs.filter { it.isDifficultCase } }
     val driverReady = when (settings.downstreamMode) {
         DownstreamMode.HTTP_FORWARDER -> probe?.forwarderOnline == true
-        DownstreamMode.DIRECT_ANDROID_TTS, DownstreamMode.ANCHOR_COMPAT ->
-            probe?.systemMultiTtsInstalled == true || probe?.forwarderOnline == true
+        DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
+        DownstreamMode.DIRECT_ANDROID_TTS,
+        DownstreamMode.ANCHOR_COMPAT ->
+            probe?.systemMultiTtsInstalled == true || probe?.forwarderOnline == true || onlineVoiceCount > 0
     }
     val step1Ready = activeBook != null || roles.isNotEmpty()
     val step2Ready = driverReady && settings.legadoImportedOnce
@@ -171,6 +176,33 @@ fun ProxyHomeScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(19.dp),
+                    color = palette.accentSoft,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(19.dp))
+                        .clickable { onOpenConfigCenter() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FileOpen,
+                            contentDescription = "配置导入中心",
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "导入配置",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                    }
+                }
                 Surface(
                     shape = CircleShape,
                     color = if (isAuditioning) palette.danger else palette.statusGreen,
@@ -555,6 +587,18 @@ fun ProxyHomeScreen(
             }
 
             val (driverTitle, driverSubtitle) = when (settings.downstreamMode) {
+                DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH -> {
+                    when {
+                        probe?.systemMultiTtsInstalled == true && onlineVoiceCount > 0 ->
+                            "<<标注>> + 在线混播" to "离线整段直通 + ${onlineVoiceCount}在线直连"
+                        probe?.systemMultiTtsInstalled == true ->
+                            "MultiTTS <<标注>>" to "整段直通切音 · 点此自检"
+                        onlineVoiceCount > 0 ->
+                            "仅在线引擎直连" to "已加载 $onlineVoiceCount 个在线发音人"
+                        else ->
+                            "未装 MultiTTS" to "请装原版或导在线包"
+                    }
+                }
                 DownstreamMode.DIRECT_ANDROID_TTS -> {
                     if (probe?.systemMultiTtsInstalled == true) {
                         val sub = if ((probe?.androidTtsVoiceCount ?: 0) > 0) {

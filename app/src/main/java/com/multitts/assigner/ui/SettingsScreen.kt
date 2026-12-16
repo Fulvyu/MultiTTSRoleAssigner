@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.ThemeMode
 import com.multitts.assigner.data.model.TierCutoffs
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.data.repo.SettingsStore
 import com.multitts.assigner.ui.components.BentoCard
@@ -119,6 +120,16 @@ fun SettingsScreen(
                 selected = settings.defaultSortMetric,
                 labelProvider = { it.label },
                 onSelect = { metric -> settingsStore.update { it.copy(defaultSortMetric = metric) } }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text("配音音色来源范围", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+            Spacer(modifier = Modifier.height(6.dp))
+            BentoSegmentedBar(
+                items = VoiceSourceScope.entries,
+                selected = settings.defaultVoiceSourceScope,
+                labelProvider = { it.label },
+                onSelect = { scope -> settingsStore.update { it.copy(defaultVoiceSourceScope = scope) } }
             )
 
             Spacer(modifier = Modifier.height(12.dp))

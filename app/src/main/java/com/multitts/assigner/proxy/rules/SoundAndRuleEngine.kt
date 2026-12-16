@@ -264,7 +264,8 @@ class SoundAndRuleEngine(
     fun applyReadingRulesToSpeechText(
         text: String,
         settings: ProxySettings,
-        collectTraces: Boolean = false
+        collectTraces: Boolean = false,
+        preserveRoleMarkup: Boolean = false
     ): Pair<String, List<RuleHitTrace>> {
         if (text.isBlank()) return "" to emptyList()
         val traces = if (collectTraces) ArrayList<RuleHitTrace>() else null
@@ -272,6 +273,20 @@ class SoundAndRuleEngine(
         var cur = text
         if (settings.enableProsodyProtection) {
             cur = cleanInvisibleAndControlChars(cur, traces)
+        }
+
+        // 若处于 <<角色名>> 标注直通模式，先用私有区占位符锁死尖括号角色标签，防止被标签清理及多音词规则误改
+        val preservedTags = ArrayList<String>()
+        if (preserveRoleMarkup && cur.contains("<<")) {
+            val tagMatcher = ROLE_MARKUP_PLACEHOLDER_TARGET.matcher(cur)
+            val sb = StringBuffer()
+            while (tagMatcher.find()) {
+                val idx = preservedTags.size
+                preservedTags.add(tagMatcher.group())
+                tagMatcher.appendReplacement(sb, "\uE001$idx\uE002")
+            }
+            tagMatcher.appendTail(sb)
+            cur = sb.toString()
         }
 
         // 兜底清除任何未能识别或嵌套残余的音效咒语与特殊标注，严防 TTS 念出括号文字
@@ -300,7 +315,7 @@ class SoundAndRuleEngine(
                     var next = applyCompiledRule(cur, rule)
                     if (settings.enableProsodyProtection && rule.isLatinPinyinOutput && next != cur) {
                         // 即使开启了拼音模式，也防止单字拼音后面带入多余空格把汉字拆断
-                        next = TRAILING_PINYIN_SPACE.matcher(next).replaceAll("$1")
+                        next = TRAILING_PINYIN_SPACE.matcher(next).replaceAll("\$1")
                     }
                     if (next != cur) {
                         traces?.add(RuleHitTrace("多音词修正", rule.name, cur.take(100), next.take(100)))
@@ -321,6 +336,12 @@ class SoundAndRuleEngine(
         // 清理拟声词替换后可能残余的孤立空引号壳（如 ‘、’ 或 “”）
         cur = EMPTY_QUOTE_SHELL.matcher(cur).replaceAll("")
         cur = cur.replace(Regex("""[ \t]{2,}"""), " ").trim()
+
+        if (preservedTags.isNotEmpty()) {
+            for (i in preservedTags.indices) {
+                cur = cur.replace("\uE001$i\uE002", preservedTags[i])
+            }
+        }
         return cur to (traces ?: emptyList())
     }
 
@@ -925,6 +946,7 @@ class SoundAndRuleEngine(
 
     companion object {
         private val SIMPLE_CUE_REGEX = Regex("""^\([^()]{1,28}\)$""")
+        private val ROLE_MARKUP_PLACEHOLDER_TARGET = Pattern.compile("""<<[^<>\r\n]{1,32}>>""")
         private val INVISIBLE_CHARS = Pattern.compile(
             """[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u200B\u200C\u200D\u200E\u200F\uFEFF\u2060-\u2064\u00A0\u1680\u2000-\u200A\u202F\u205F]"""
         )

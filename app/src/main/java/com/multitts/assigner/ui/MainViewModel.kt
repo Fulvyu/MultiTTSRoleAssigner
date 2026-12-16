@@ -19,6 +19,7 @@ import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.engine.LlmRefiner
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -51,6 +53,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val engines: StateFlow<List<EngineStateEntity>> = repo.observeEngines()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val onlineVoiceIds: StateFlow<Set<String>> = app.onlineEngineConfigStore.state
+        .map { it.onlineVoiceIds }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
 
@@ -100,15 +106,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uri: Uri,
         existingBookId: Long? = null,
         scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        voiceSourceScope: VoiceSourceScope? = null,
         openAfter: Boolean = true
     ) {
         viewModelScope.launch {
+            if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
+                settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
+            }
             cancelScanFlag.set(false)
             _scanProgress.value = ScanProgress("准备中", 0.02f, "正在打开文件...")
             val result = repo.importAndAnalyzeBook(
                 uri = uri,
                 existingBookId = existingBookId,
                 scanMode = scanMode,
+                voiceSourceScope = voiceSourceScope,
                 isCancelled = { cancelScanFlag.get() }
             ) { progress ->
                 _scanProgress.value = progress
@@ -139,11 +150,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun reassignCurrentBook() {
+    fun reassignCurrentBook(voiceSourceScope: VoiceSourceScope? = null) {
         val bookId = _selectedBookId.value ?: return
         viewModelScope.launch {
-            repo.reassignBook(bookId)
+            if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
+                settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
+            }
+            repo.reassignBook(bookId, voiceSourceScope)
             _toastEvent.tryEmit("已按最新策略顺延重分音色")
+        }
+    }
+
+    fun updateVoiceSourceScope(scope: VoiceSourceScope, reassignActive: Boolean = false) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(defaultVoiceSourceScope = scope) }
+            if (reassignActive) {
+                val bookId = _selectedBookId.value
+                if (bookId != null) {
+                    repo.reassignBook(bookId, scope)
+                    _toastEvent.tryEmit("已按「${scope.label}」重分当前书籍未锁定角色")
+                    return@launch
+                }
+            }
+            _toastEvent.tryEmit("默认配音音色来源已设为：${scope.label}")
         }
     }
 
@@ -332,6 +361,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearAllVoices() {
+        viewModelScope.launch {
+            val count = repo.clearAllVoicesAndEngines()
+            _toastEvent.tryEmit("已清空全部已导入声音（共移除 $count 个音色，书库工程已保留）")
+        }
+    }
+
     fun refreshLegadoBookshelf() {
         viewModelScope.launch {
             _legadoState.value = _legadoState.value.copy(isLoading = true, errorMessage = null)
@@ -374,9 +410,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rangeMode: LegadoRangeMode,
         customStartOneBased: Int,
         customEndOneBased: Int,
-        scanMode: ScanMode
+        scanMode: ScanMode,
+        voiceSourceScope: VoiceSourceScope? = null
     ) {
         viewModelScope.launch {
+            if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
+                settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
+            }
             cancelScanFlag.set(false)
             _scanProgress.value = ScanProgress("准备联动阅读", 0.02f, "正在连接阅读书架...")
             val result = repo.importAndAnalyzeLegadoBook(
@@ -386,6 +426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 customStartOneBased = customStartOneBased,
                 customEndOneBased = customEndOneBased,
                 scanMode = scanMode,
+                voiceSourceScope = voiceSourceScope,
                 isCancelled = { cancelScanFlag.get() },
                 onResetCancelForAnalysis = { cancelScanFlag.set(false) }
             ) { progress ->

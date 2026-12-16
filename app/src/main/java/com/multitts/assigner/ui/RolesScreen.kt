@@ -75,6 +75,7 @@ import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.TierCutoffs
 import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.VoiceTierResolver
 import com.multitts.assigner.ui.components.BentoCard
@@ -109,12 +110,14 @@ fun RolesScreen(
     tierCutoffs: TierCutoffs,
     enabledEngines: Set<String>,
     excludeAllNarrators: Boolean,
+    voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL,
     isActiveListening: Boolean = false,
     onSetActiveBook: () -> Unit = {},
     onBack: () -> Unit,
     onExportZip: () -> Unit,
     onShareZip: () -> Unit,
     onReassign: () -> Unit,
+    onUpdateVoiceSourceScope: (VoiceSourceScope) -> Unit = {},
     onRunLlmRefine: () -> Unit,
     onIncrementalUpdate: () -> Unit,
     onUpdateBookOptions: (
@@ -298,6 +301,15 @@ fun RolesScreen(
                     selected = currentSort,
                     labelProvider = { it.label },
                     onSelect = { m -> onUpdateBookOptions(null, m, null, null) }
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                BentoSegmentedBar(
+                    items = VoiceSourceScope.entries,
+                    selected = voiceSourceScope,
+                    labelProvider = { it.label },
+                    onSelect = onUpdateVoiceSourceScope
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))

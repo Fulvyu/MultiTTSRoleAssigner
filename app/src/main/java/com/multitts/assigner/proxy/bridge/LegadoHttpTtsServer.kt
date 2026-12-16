@@ -145,7 +145,8 @@ class LegadoHttpTtsServer(
                                     speed = speed,
                                     settings = settings,
                                     roleRegistry = coordinator.roleRegistry,
-                                    diagnostics = diagnostics
+                                    diagnostics = diagnostics,
+                                    originalParagraph = text
                                 )
                                 wavChunks.wavBytes
                             }

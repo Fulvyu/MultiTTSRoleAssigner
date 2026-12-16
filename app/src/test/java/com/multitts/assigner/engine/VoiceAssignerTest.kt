@@ -22,11 +22,11 @@ class VoiceAssignerTest {
 
     private fun loadCatalog(): List<VoiceProfile> {
         val candidates = listOf(
-            File("src/main/assets/voice_catalog.json"),
-            File("app/src/main/assets/voice_catalog.json")
+            File("src/test/resources/fixtures/voice_catalog.json"),
+            File("app/src/test/resources/fixtures/voice_catalog.json")
         )
         val file = candidates.firstOrNull { it.exists() }
-            ?: error("未找到 voice_catalog.json")
+            ?: error("未找到测试夹具 voice_catalog.json")
         val json = Json { ignoreUnknownKeys = true }
         val catalog = json.decodeFromString<VoiceCatalogFile>(file.readText(Charsets.UTF_8))
         assertEquals(302, catalog.voices.size)

@@ -19,10 +19,18 @@ class RealNovelBenchmarkTest {
 
     private fun loadAssetsData(): Pair<NerModelData, List<com.multitts.assigner.proxy.compat.VoiceSpeaker>> {
         val modelFile = resolveAssetFile("ner_model.json")
-        val catalogFile = resolveAssetFile("voice_catalog.json")
+        val catalogFile = resolveFixtureFile("voice_catalog.json")
         val nerModel = modelFile.inputStream().use { NerModelData.load(it) }
         val voices = catalogFile.inputStream().use { VoicePackCodec.loadCatalogJson(it) }
         return nerModel to voices
+    }
+
+    private fun resolveFixtureFile(rel: String): File {
+        val candidates = listOf(
+            File("src/test/resources/fixtures/$rel"),
+            File("app/src/test/resources/fixtures/$rel")
+        )
+        return candidates.first { it.exists() }
     }
 
     private fun loadCommonBigrams(): Set<String> {

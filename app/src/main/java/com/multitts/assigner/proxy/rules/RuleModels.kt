@@ -88,22 +88,23 @@ data class TextPipelinePreview(
     val extractedEffects: List<ResolvedSoundEffect>,
     val readingSegments: List<Pair<SegmentType, String>>,
     val traces: List<RuleHitTrace>,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val markupAnnotatedText: String = ""
 )
 
 /** 当前 5 套内置/导入配置包的加载与拦截统计（供 UI 展示） */
 data class SoundAndRuleStats(
     val initialized: Boolean = false,
     val audioAssetsCount: Int = 0,
-    val enginePackSource: String = "未加载",
+    val enginePackSource: String = "未导入",
     val soundRolesCount: Int = 0,
-    val soundRolesSource: String = "未加载",
+    val soundRolesSource: String = "未导入",
     val soundReplaceActiveCount: Int = 0,
-    val soundReplacesSource: String = "未加载",
+    val soundReplacesSource: String = "未导入",
     val datetimeActiveCount: Int = 0,
-    val datetimeSource: String = "未加载",
+    val datetimeSource: String = "未导入",
     val polyphoneSafeCount: Int = 0,
     val polyphoneBlockedSpaceCount: Int = 0,
     val polyphonePinyinCount: Int = 0,
-    val polyphoneSource: String = "未加载"
+    val polyphoneSource: String = "未导入"
 )

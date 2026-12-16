@@ -81,12 +81,14 @@ import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.TierCutoffs
 import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.VoiceTierResolver
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSearchField
+import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.BentoToggleCard
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.components.TierCutoffsEditorContent
@@ -98,6 +100,7 @@ import com.multitts.assigner.ui.theme.tierTextColor
 fun VoicesScreen(
     voices: List<VoiceProfileEntity>,
     engines: List<EngineStateEntity>,
+    onlineVoiceIds: Set<String> = emptySet(),
     excludeAllNarrators: Boolean,
     tierCutoffs: TierCutoffs,
     auditioningVoiceId: String? = null,
@@ -124,6 +127,7 @@ fun VoicesScreen(
     val density = LocalDensity.current
 
     var selectedPool by remember { mutableStateOf<VoicePool?>(VoicePool.YOUNG_MALE) }
+    var selectedSourceScope by remember { mutableStateOf(VoiceSourceScope.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var rankDialogTarget by remember { mutableStateOf<Pair<VoiceProfileEntity, Int>?>(null) }
     var tierDialogTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
@@ -144,9 +148,16 @@ fun VoicesScreen(
         )
     }
 
-    val filteredVoices = remember(voices, selectedPool, searchQuery, enabledEngineSet, excludeAllNarrators) {
+    val filteredVoices = remember(voices, selectedPool, selectedSourceScope, onlineVoiceIds, searchQuery, enabledEngineSet, excludeAllNarrators) {
         voices.filter { v ->
-            (selectedPool == null || v.pool == selectedPool!!.name) &&
+            val isOnline = v.id in onlineVoiceIds
+            val matchScope = when (selectedSourceScope) {
+                VoiceSourceScope.ALL -> true
+                VoiceSourceScope.OFFLINE_ONLY -> !isOnline
+                VoiceSourceScope.ONLINE_ONLY -> isOnline
+            }
+            matchScope &&
+                (selectedPool == null || v.pool == selectedPool!!.name) &&
                 (searchQuery.isBlank() ||
                     v.speakerName.contains(searchQuery, ignoreCase = true) ||
                     v.desc.contains(searchQuery, ignoreCase = true) ||
@@ -158,7 +169,7 @@ fun VoicesScreen(
         )
     }
 
-    val canReorder = selectedPool != null && searchQuery.isBlank()
+    val canReorder = selectedPool != null && selectedSourceScope == VoiceSourceScope.ALL && searchQuery.isBlank()
     val hasCustomOrder = remember(filteredVoices) { filteredVoices.any { it.customOrder >= 0 } }
 
     val listState = rememberLazyListState()
@@ -390,6 +401,22 @@ fun VoicesScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        // 离线 / 在线 筛选胶囊
+        BentoSegmentedBar(
+            items = VoiceSourceScope.entries,
+            selected = selectedSourceScope,
+            labelProvider = { scope ->
+                when (scope) {
+                    VoiceSourceScope.ALL -> "全部(${voices.size})"
+                    VoiceSourceScope.OFFLINE_ONLY -> "仅离线(${voices.count { it.id !in onlineVoiceIds }})"
+                    VoiceSourceScope.ONLINE_ONLY -> "仅在线(${voices.count { it.id in onlineVoiceIds }})"
+                }
+            },
+            onSelect = { selectedSourceScope = it }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         // 8 大音色池天蓝胶囊切换条
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             item {
@@ -472,6 +499,36 @@ fun VoicesScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        if (voices.isEmpty()) {
+            BentoCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "当前音色库为空（0 个声音）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "新版本已移除全部内置语音引擎。请点击下方导入你的 MultiTTS 离线/在线语音包（.zip / config.yaml / voice_pool.yaml），导入后即可离线与在线同池混播。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    FilledTonalButton(
+                        onClick = onImportVoicePack,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导入 MultiTTS 语音包 / 声音池")
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -547,6 +604,7 @@ fun VoicesScreen(
                     ),
                     rank = idx + 1,
                     voice = voice,
+                    isOnlineVoice = (voice.id in onlineVoiceIds),
                     dynamicTier = dynamicTier,
                     isEligible = isEligible,
                     engineEnabled = voice.engineCode in enabledEngineSet,
@@ -970,6 +1028,7 @@ private fun VoiceRowCard(
     modifier: Modifier = Modifier,
     rank: Int,
     voice: VoiceProfileEntity,
+    isOnlineVoice: Boolean = false,
     dynamicTier: VoiceTier,
     isEligible: Boolean,
     engineEnabled: Boolean,
@@ -1079,6 +1138,7 @@ private fun VoiceRowCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     val tags = buildList {
+                        if (isOnlineVoice) add("在线")
                         addAll(specialTags)
                         pool?.let { if (!canReorder) add(it.label) }
                         add("${voice.sampleRate / 1000}k")

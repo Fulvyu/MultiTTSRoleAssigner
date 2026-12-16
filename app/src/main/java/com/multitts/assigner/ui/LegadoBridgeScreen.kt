@@ -64,6 +64,7 @@ import com.multitts.assigner.data.model.LegadoBridgeState
 import com.multitts.assigner.data.model.LegadoConnectionMode
 import com.multitts.assigner.data.model.LegadoRangeMode
 import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.engine.LegadoClient
 import com.multitts.assigner.ui.components.BentoCard
@@ -90,7 +91,8 @@ fun LegadoBridgeScreen(
         rangeMode: LegadoRangeMode,
         customStartOneBased: Int,
         customEndOneBased: Int,
-        scanMode: ScanMode
+        scanMode: ScanMode,
+        voiceSourceScope: VoiceSourceScope
     ) -> Unit,
     onOpenLinkedProject: (Long) -> Unit
 ) {
@@ -354,10 +356,11 @@ fun LegadoBridgeScreen(
         LegadoExtractRangeDialog(
             book = targetBook,
             linkedProject = projectByLegadoUrl[targetBook.bookUrl],
+            defaultVoiceSourceScope = settings.defaultVoiceSourceScope,
             onDismiss = { pendingExtractBook = null },
-            onConfirm = { rangeMode, customStart, customEnd, scanMode ->
+            onConfirm = { rangeMode, customStart, customEnd, scanMode, sourceScope ->
                 pendingExtractBook = null
-                onStartExtract(targetBook, rangeMode, customStart, customEnd, scanMode)
+                onStartExtract(targetBook, rangeMode, customStart, customEnd, scanMode, sourceScope)
             }
         )
     }
@@ -814,12 +817,14 @@ private fun LegadoShelfBookCard(
 private fun LegadoExtractRangeDialog(
     book: LegadoBookInfo,
     linkedProject: BookProjectEntity?,
+    defaultVoiceSourceScope: VoiceSourceScope,
     onDismiss: () -> Unit,
     onConfirm: (
         rangeMode: LegadoRangeMode,
         customStartOneBased: Int,
         customEndOneBased: Int,
-        scanMode: ScanMode
+        scanMode: ScanMode,
+        voiceSourceScope: VoiceSourceScope
     ) -> Unit
 ) {
     val palette = LocalBentoPalette.current
@@ -854,6 +859,7 @@ private fun LegadoExtractRangeDialog(
     var customStartStr by remember { mutableStateOf(curChapOneBased.toString()) }
     var customEndStr by remember { mutableStateOf(minOf(totalSafe, curChapOneBased + 49).toString()) }
     var selectedScanMode by remember { mutableStateOf(ScanMode.DIALOGUE_WINDOW) }
+    var selectedVoiceScope by remember { mutableStateOf(defaultVoiceSourceScope) }
 
     val customStartNum = (customStartStr.toIntOrNull() ?: 1).coerceIn(1, totalSafe)
     val customEndNum = (customEndStr.toIntOrNull() ?: totalSafe).coerceIn(1, totalSafe)
@@ -995,13 +1001,26 @@ private fun LegadoExtractRangeDialog(
                     labelProvider = { if (it == ScanMode.DIALOGUE_WINDOW) "智能对话（推荐）" else "全章深度扫" },
                     onSelect = { selectedScanMode = it }
                 )
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "配音音色来源",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.textSecondary
+                )
+                BentoSegmentedBar(
+                    items = VoiceSourceScope.entries,
+                    selected = selectedVoiceScope,
+                    labelProvider = { it.label },
+                    onSelect = { selectedVoiceScope = it }
+                )
             }
         },
         confirmButton = {
             TextButton(
                 enabled = !previewRange.isEmpty(),
                 onClick = {
-                    onConfirm(selectedRangeMode, customStartNum, customEndNum, selectedScanMode)
+                    onConfirm(selectedRangeMode, customStartNum, customEndNum, selectedScanMode, selectedVoiceScope)
                 }
             ) {
                 Text(

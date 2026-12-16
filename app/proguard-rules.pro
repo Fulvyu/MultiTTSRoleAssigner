@@ -8,6 +8,9 @@
 -keep,includedescriptorclasses class com.multitts.assigner.data.model.**$$serializer { *; }
 -keepclassmembers class com.multitts.assigner.data.model.** { *** Companion; }
 -keepclasseswithmembers class com.multitts.assigner.data.model.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class com.multitts.assigner.data.repo.**$$serializer { *; }
+-keepclassmembers class com.multitts.assigner.data.repo.** { *** Companion; }
+-keepclasseswithmembers class com.multitts.assigner.data.repo.** { kotlinx.serialization.KSerializer serializer(...); }
 
 # 共享 NER 引擎模型数据序列化
 -keep,includedescriptorclasses class com.multitts.assigner.engine.**$$serializer { *; }

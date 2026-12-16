@@ -35,9 +35,17 @@ class SpecialScenariosAndGatingTest {
         return candidates.first { it.exists() }
     }
 
+    private fun resolveFixtureFile(rel: String): File {
+        val candidates = listOf(
+            File("src/test/resources/fixtures/$rel"),
+            File("app/src/test/resources/fixtures/$rel")
+        )
+        return candidates.first { it.exists() }
+    }
+
     private fun newEnv(): Triple<RoleRegistry, DialogueStateMachine, ModelLifecycleManager> {
         val nerModel = resolveAssetFile("ner_model.json").inputStream().use { NerModelData.load(it) }
-        val voices = resolveAssetFile("voice_catalog.json").inputStream().use { VoicePackCodec.loadCatalogJson(it) }
+        val voices = resolveFixtureFile("voice_catalog.json").inputStream().use { VoicePackCodec.loadCatalogJson(it) }
         val bigrams = HashSet<String>(48000).apply {
             resolveAssetFile("ner/common_bigrams.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
                 lines.forEach { w ->

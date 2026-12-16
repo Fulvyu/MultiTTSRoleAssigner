@@ -1,6 +1,7 @@
 package com.multitts.assigner.proxy.data
 
 import android.content.Context
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
 import com.multitts.assigner.proxy.compat.ProxySettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,8 +32,23 @@ class ProxySettingsStore(context: Context) {
     }
 
     private fun loadInitial(): ProxySettings {
-        val raw = prefs.getString(KEY_JSON, null) ?: return ProxySettings()
-        return runCatching { json.decodeFromString<ProxySettings>(raw) }.getOrDefault(ProxySettings())
+        val raw = prefs.getString(KEY_JSON, null) ?: return ProxySettings(markupModeMigratedV62 = true)
+        val parsed = runCatching { json.decodeFromString<ProxySettings>(raw) }
+            .getOrDefault(ProxySettings(markupModeMigratedV62 = true))
+        if (!parsed.markupModeMigratedV62) {
+            val migratedMode = if (parsed.downstreamMode == DownstreamMode.DIRECT_ANDROID_TTS) {
+                DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH
+            } else {
+                parsed.downstreamMode
+            }
+            val updated = parsed.copy(
+                downstreamMode = migratedMode,
+                markupModeMigratedV62 = true
+            )
+            prefs.edit().putString(KEY_JSON, json.encodeToString(updated)).apply()
+            return updated
+        }
+        return parsed
     }
 
     companion object {

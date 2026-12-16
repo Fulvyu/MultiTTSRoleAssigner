@@ -49,7 +49,9 @@ data class VoiceSpeaker(
     val isDuplicateLowQuality: Boolean = false,
     val tier: VoiceTier = VoiceTier.B,
     val naturalnessScore: Double = 75.0,
-    val isCustomImported: Boolean = false
+    val isCustomImported: Boolean = false,
+    val isOnline: Boolean = false,
+    val engineParam: String = ""
 ) {
     /** 提取原版 MultiTTS 常用转发标识或 speakerCode */
     fun effectiveVoiceKey(): String = speakerCode.ifBlank { id }
@@ -69,7 +71,9 @@ data class VoiceSpeaker(
         isDuplicateLowQuality = isDuplicateLowQuality,
         tier = tier,
         naturalnessScore = naturalnessScore,
-        isCustomImported = isCustomImported
+        isCustomImported = isCustomImported,
+        isOnline = isOnline,
+        engineParam = engineParam
     )
 }
 
@@ -88,7 +92,9 @@ fun VoiceProfile.toVoiceSpeaker(): VoiceSpeaker = VoiceSpeaker(
     isDuplicateLowQuality = isDuplicateLowQuality,
     tier = tier,
     naturalnessScore = naturalnessScore,
-    isCustomImported = isCustomImported
+    isCustomImported = isCustomImported,
+    isOnline = isOnline,
+    engineParam = engineParam
 )
 
 /** MultiTTS 角色条目（兼容原版 roles.yaml 与智能状态机扩展属性） */
@@ -179,7 +185,9 @@ enum class InferenceMode {
 /** 下游 MultiTTS 发声控制模式 */
 @Serializable
 enum class DownstreamMode {
-    /** 直控原版 MultiTTS 系统引擎：逐句通过 TextToSpeech.setVoice 精准切音（推荐） */
+    /** MultiTTS 原生 <<角色名>> 标注整段直通（推荐：触发原版多角色切音并保留原版音效） */
+    MULTITTS_MARKUP_PASSTHROUGH,
+    /** 直控原版 MultiTTS 系统引擎：逐句通过 TextToSpeech.setVoice 切音 */
     DIRECT_ANDROID_TTS,
     /** 兼容旧版 / 第三方 HTTP 转发服务 (/forward?voice=...) */
     HTTP_FORWARDER,
@@ -200,6 +208,9 @@ enum class SoundEffectPosition {
 @Serializable
 enum class VoiceSwitchStatus {
     NARRATOR_DEFAULT,
+    MARKUP_PASSTHROUGH,
+    ONLINE_EDGE_TTS,
+    ONLINE_HTTP_TTS,
     CATALOG_MATCH,
     SYNTHETIC_VOICE_OK,
     VOICE_REJECTED_FALLBACK,
@@ -280,7 +291,10 @@ data class ProxySettings(
     val defaultMaleSpeakerId: String = "bytedance_BV119_24k",
     val defaultFemaleSpeakerId: String = "microsoft_zh-CN-XiaoxiaoNeural",
     val httpServerPort: Int = 18775,
-    val downstreamMode: DownstreamMode = DownstreamMode.DIRECT_ANDROID_TTS,
+    val downstreamMode: DownstreamMode = DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
+    val fallbackDynamicRoleToGenericBucket: Boolean = true,
+    val injectSystemMarkup: Boolean = false,
+    val markupModeMigratedV62: Boolean = false,
     val narratorFollowsMultiTtsDefault: Boolean = true,
     val useDownstreamForwarder: Boolean = false,
     val downstreamHost: String = "127.0.0.1",
@@ -298,13 +312,13 @@ data class ProxySettings(
     val auditionVerifiedOnce: Boolean = false,
     val activeBookId: Long? = null,
     val activeBookTitle: String = "",
-    val enableSoundEffects: Boolean = true,
+    val enableSoundEffects: Boolean = false,
     val soundEffectVolume: Float = 0.85f,
     val soundEffectPosition: SoundEffectPosition = SoundEffectPosition.SENTENCE_START,
     val maxSoundEffectsPerParagraph: Int = 0,
     val enableChapterTransitionEffects: Boolean = true,
     val enableSystemPromptEffects: Boolean = true,
-    val enableReadingRules: Boolean = true,
+    val enableReadingRules: Boolean = false,
     val enableDatetimeRules: Boolean = true,
     val enablePolyphoneRules: Boolean = true,
     val allowLatinPinyinRules: Boolean = false,

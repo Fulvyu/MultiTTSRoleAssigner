@@ -9,6 +9,7 @@ import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.CharacterRoleEntity
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.repo.AppRepository
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.proxy.attribution.RoleRegistry
@@ -113,27 +114,40 @@ class ProxyBridgeSync(
             }
         }
 
-        // 1. 监听统一音色库、引擎开关与全局设置，实时更新 RoleRegistry 音色池
+        // 1. 监听统一音色库、引擎开关、在线元信息与全局设置，实时更新 RoleRegistry 音色池
         appScope.launch(Dispatchers.IO) {
             combine(
                 db.voiceDao().observeAll(),
                 db.voiceDao().observeEngines(),
-                repository.settingsStore.settings
-            ) { voices, engines, appSettings ->
-                Triple(voices, engines, appSettings)
-            }.collect { (voiceEntities, engineEntities, appSettings) ->
+                repository.settingsStore.settings,
+                repository.onlineEngineConfigStore.state
+            ) { voices, engines, appSettings, onlineSnap ->
+                Triple(voices, engines, Pair(appSettings, onlineSnap))
+            }.collect { (voiceEntities, engineEntities, pair) ->
+                val (appSettings, _) = pair
                 val enabledEngineCodes = engineEntities
                     .filter { it.isEnabled }
                     .map { it.engineCode }
                     .toHashSet()
-                val allSpeakers = voiceEntities.map { it.toProfile().toVoiceSpeaker() }
+                val rawSpeakers = voiceEntities.map { it.toProfile() }
+                val flaggedProfiles = repository.onlineEngineConfigStore.applyOnlineFlags(rawSpeakers)
+                val allSpeakers = flaggedProfiles.map { it.toVoiceSpeaker() }
+                val profileById = flaggedProfiles.associateBy { it.id }
                 val selectableIds = voiceEntities.filter { v ->
-                    v.engineCode in enabledEngineCodes &&
+                    val isOnline = profileById[v.id]?.isOnline == true
+                    val scopeAllowed = when (appSettings.defaultVoiceSourceScope) {
+                        VoiceSourceScope.ALL -> true
+                        VoiceSourceScope.OFFLINE_ONLY -> !isOnline
+                        VoiceSourceScope.ONLINE_ONLY -> isOnline
+                    }
+                    scopeAllowed &&
+                        v.engineCode in enabledEngineCodes &&
                         v.isEnabled &&
                         !v.isBlacklisted &&
                         !v.isNarratorExcluded &&
                         !(appSettings.excludeAllNarrators && v.isNarrator)
                 }.map { it.id }.toHashSet()
+                roleRegistry.defaultVoiceSourceScope = appSettings.defaultVoiceSourceScope
                 roleRegistry.setVoices(allSpeakers, selectableIds)
             }
         }
@@ -181,7 +195,7 @@ class ProxyBridgeSync(
         val appSettings = repository.settingsStore.settings.value
         val genericEntries = if (book.includeGenericRoles) {
             val allVoices = db.voiceDao().getAll()
-            val profiles = allVoices.map { it.toProfile() }
+            val profiles = repository.onlineEngineConfigStore.applyOnlineFlags(allVoices.map { it.toProfile() })
             val prefs = allVoices.associate { it.id to it.toPreference() }
             val enabledEngines = db.voiceDao().getEngines()
                 .filter { it.isEnabled }
@@ -199,7 +213,8 @@ class ProxyBridgeSync(
                 enableIntervalRecycle = appSettings.enableIntervalRecycle,
                 recycleSafeGapChars = appSettings.recycleSafeGapChars,
                 bookTotalChars = book.totalChars,
-                tierCutoffs = appSettings.tierCutoffs
+                tierCutoffs = appSettings.tierCutoffs,
+                voiceSourceScope = appSettings.defaultVoiceSourceScope
             )
             val assignedSorted = visibleRoles
                 .filter { !it.speakerId.isNullOrBlank() }

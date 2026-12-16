@@ -1,5 +1,6 @@
 package com.multitts.assigner.proxy.attribution
 
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.proxy.compat.AgeGroup
 import com.multitts.assigner.proxy.compat.Gender
@@ -32,6 +33,9 @@ class RoleRegistry(
     private val femaleRegexChars = modelData.femaleRegexChars.mapNotNull { it.firstOrNull() }.toHashSet()
     private val maleNameChars = modelData.maleNameChars.mapNotNull { it.firstOrNull() }.toHashSet()
     private val femaleNameChars = modelData.femaleNameChars.mapNotNull { it.firstOrNull() }.toHashSet()
+
+    @Volatile
+    var defaultVoiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL
 
     var onRolePersisted: ((RoleEntry) -> Unit)? = null
     var onBlacklistAdded: ((String) -> Unit)? = null
@@ -363,6 +367,23 @@ class RoleRegistry(
         return inferGender(canonical, context)
     }
 
+    /** 查询书库是否显式存在某角色且非动态龙套（供 <<角色名>> 标注选择用真名或通用路人桶） */
+    @Synchronized
+    fun findExplicitBookRole(bookGroup: String, speakerKey: String): RoleEntry? {
+        val canonical = canonicalizeName(bookGroup, speakerKey)
+        val entry = bookRoles[bookGroup]?.get(canonical) ?: return null
+        return if (!entry.isDynamic) entry else null
+    }
+
+    /** 推断角色年龄段（供动态角色回落通用路人桶时选用） */
+    @Synchronized
+    fun inferAgeGroupForName(bookGroup: String, name: String, context: String = ""): AgeGroup {
+        val canonical = canonicalizeName(bookGroup, name)
+        val entry = bookRoles[bookGroup]?.get(canonical) ?: findInOtherGroups(canonical)
+        if (entry != null && entry.ageGroup != AgeGroup.UNKNOWN) return entry.ageGroup
+        return inferAge(canonical, context)
+    }
+
     /** 导出标准 MultiTTS `roles.zip` 字节 */
     @Synchronized
     fun exportRolesZipBytes(bookGroup: String): ByteArray {
@@ -415,12 +436,19 @@ class RoleRegistry(
         }
 
         val allowedIds = selectableVoiceIds
-        val all = if (allowedIds != null) {
+        val baseList = if (allowedIds != null) {
             voiceMap.values.filter { it.id in allowedIds }
         } else {
             voiceMap.values.filter { !it.isNarrator && !it.isDuplicateLowQuality }
+        }
+        val all = baseList.filter { v ->
+            when (defaultVoiceSourceScope) {
+                VoiceSourceScope.ALL -> true
+                VoiceSourceScope.OFFLINE_ONLY -> !v.isOnline
+                VoiceSourceScope.ONLINE_ONLY -> v.isOnline
+            }
         }.ifEmpty {
-            voiceMap.values.filter { !it.isNarrator && !it.isDuplicateLowQuality }
+            baseList.ifEmpty { voiceMap.values.filter { !it.isNarrator && !it.isDuplicateLowQuality } }
         }
 
         for (pool in targetPools) {

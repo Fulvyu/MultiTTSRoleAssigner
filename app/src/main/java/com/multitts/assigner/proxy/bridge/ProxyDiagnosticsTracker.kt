@@ -32,6 +32,9 @@ class ProxyDiagnosticsTracker {
 
     fun recordSynthesisOutcome(outcome: SynthesisOutcome) {
         val hitInc = when (outcome.status) {
+            VoiceSwitchStatus.MARKUP_PASSTHROUGH,
+            VoiceSwitchStatus.ONLINE_EDGE_TTS,
+            VoiceSwitchStatus.ONLINE_HTTP_TTS,
             VoiceSwitchStatus.CATALOG_MATCH,
             VoiceSwitchStatus.SYNTHETIC_VOICE_OK,
             VoiceSwitchStatus.FORWARDER_HTTP,

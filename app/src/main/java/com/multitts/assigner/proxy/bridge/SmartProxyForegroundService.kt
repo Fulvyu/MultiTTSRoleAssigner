@@ -51,6 +51,7 @@ class SmartProxyForegroundService : Service() {
             app.modelLifecycleManager.startIdleWatchdog(settings.idleUnloadMinutes)
             val modeName = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) "轻量档" else "增强档"
             val driveName = when (settings.downstreamMode) {
+                DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH -> "MultiTTS <<标注>>直通"
                 DownstreamMode.DIRECT_ANDROID_TTS -> "直控 MultiTTS 切音"
                 DownstreamMode.HTTP_FORWARDER -> "HTTP 转发器"
                 DownstreamMode.ANCHOR_COMPAT -> "隐形锚点兼容"

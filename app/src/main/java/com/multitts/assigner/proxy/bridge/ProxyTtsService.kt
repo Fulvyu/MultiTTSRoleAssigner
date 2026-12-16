@@ -71,7 +71,8 @@ class ProxyTtsService : TextToSpeechService() {
                 speed = normalizedSpeed,
                 settings = settings,
                 roleRegistry = app.coordinator.roleRegistry,
-                diagnostics = app.diagnostics
+                diagnostics = app.diagnostics,
+                originalParagraph = text
             ).wavBytes
         }
 

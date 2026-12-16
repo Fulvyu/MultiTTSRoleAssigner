@@ -80,6 +80,16 @@ enum class SortMetric(val label: String) {
 }
 
 /**
+ * 角色自动配音时的音色来源范围（离线+在线 / 仅离线 / 仅在线）。
+ */
+@Serializable
+enum class VoiceSourceScope(val label: String) {
+    ALL("离线+在线"),
+    OFFLINE_ONLY("仅离线"),
+    ONLINE_ONLY("仅在线")
+}
+
+/**
  * 从 voice_catalog.json 反序列化的单个发音人定义。
  */
 @Serializable
@@ -98,7 +108,9 @@ data class VoiceProfile(
     val isDuplicateLowQuality: Boolean = false,
     val tier: VoiceTier = VoiceTier.B,
     val naturalnessScore: Double = 70.0,
-    val isCustomImported: Boolean = false
+    val isCustomImported: Boolean = false,
+    val isOnline: Boolean = false,
+    val engineParam: String = ""
 )
 
 /**
@@ -257,7 +269,8 @@ data class AssignOptions(
     val enableIntervalRecycle: Boolean = true,
     val recycleSafeGapChars: Int = 100_000,
     val bookTotalChars: Long = 0L,
-    val tierCutoffs: TierCutoffs = TierCutoffs()
+    val tierCutoffs: TierCutoffs = TierCutoffs(),
+    val voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL
 )
 
 /**

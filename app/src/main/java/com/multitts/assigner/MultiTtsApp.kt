@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.room.Room
 import com.multitts.assigner.data.db.AppDatabase
 import com.multitts.assigner.data.repo.AppRepository
+import com.multitts.assigner.data.repo.OnlineEngineConfigStore
 import com.multitts.assigner.data.repo.SettingsStore
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.proxy.ProxyBridgeSync
@@ -12,8 +13,8 @@ import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
 import com.multitts.assigner.proxy.bridge.MultiTtsDownstreamClient
+import com.multitts.assigner.proxy.bridge.OnlineTtsClient
 import com.multitts.assigner.proxy.bridge.ProxyDiagnosticsTracker
-import com.multitts.assigner.proxy.compat.VoicePackCodec
 import com.multitts.assigner.proxy.data.ProxySettingsStore
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
 import com.multitts.assigner.proxy.rules.AudioEffectDecoder
@@ -58,15 +59,16 @@ class MultiTtsApp : Application() {
         ModelLifecycleManager(applicationContext, nerModelData)
     }
 
+    val onlineEngineConfigStore: OnlineEngineConfigStore by lazy {
+        OnlineEngineConfigStore(applicationContext)
+    }
+
     val repository: AppRepository by lazy {
-        AppRepository(applicationContext, database, settingsStore, modelLifecycleManager)
+        AppRepository(applicationContext, database, settingsStore, modelLifecycleManager, onlineEngineConfigStore)
     }
 
     val roleRegistry: RoleRegistry by lazy {
-        val defaultVoices = runCatching {
-            applicationContext.assets.open("voice_catalog.json").use { VoicePackCodec.loadCatalogJson(it) }
-        }.getOrDefault(emptyList())
-        RoleRegistry(nerModelData, initialVoices = defaultVoices)
+        RoleRegistry(nerModelData, initialVoices = emptyList())
     }
 
     val soundAndRuleRepository: SoundAndRuleRepository by lazy {
@@ -75,6 +77,10 @@ class MultiTtsApp : Application() {
 
     val audioEffectDecoder: AudioEffectDecoder by lazy {
         AudioEffectDecoder()
+    }
+
+    val onlineTtsClient: OnlineTtsClient by lazy {
+        OnlineTtsClient(onlineEngineConfigStore, audioEffectDecoder)
     }
 
     val stateMachine: DialogueStateMachine by lazy {
@@ -99,7 +105,13 @@ class MultiTtsApp : Application() {
     }
 
     val downstreamClient: MultiTtsDownstreamClient by lazy {
-        MultiTtsDownstreamClient(applicationContext, soundAndRuleRepository, audioEffectDecoder)
+        MultiTtsDownstreamClient(
+            context = applicationContext,
+            soundAndRuleRepository = soundAndRuleRepository,
+            audioEffectDecoder = audioEffectDecoder,
+            onlineEngineConfigStore = onlineEngineConfigStore,
+            onlineTtsClient = onlineTtsClient
+        )
     }
 
     val httpServer: LegadoHttpTtsServer by lazy {
@@ -119,10 +131,9 @@ class MultiTtsApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // 确保启动时建立统一音色库、书库与听书代理的双向同步，并在后台加载内置音效与朗读规则
+        // 建立统一音色库、书库与听书代理的双向同步，并在后台加载用户已导入的音效与朗读规则
         appScope.launch {
             soundAndRuleRepository.initializeAsync()
-            repository.ensureSeeded()
             proxyBridgeSync.initialSyncAndObserve()
         }
     }

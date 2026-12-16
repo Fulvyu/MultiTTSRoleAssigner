@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.ui.AdvancedSubScreen
 import com.multitts.assigner.ui.BooksScreen
 import com.multitts.assigner.ui.DecisionCenterScreen
@@ -80,6 +81,7 @@ import com.multitts.assigner.ui.SoundEffectsAndRulesScreen
 import com.multitts.assigner.ui.TextRulesSubScreen
 import com.multitts.assigner.ui.VoicesScreen
 import com.multitts.assigner.ui.components.BentoNestedTile
+import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import com.multitts.assigner.ui.theme.MultiTtsAssignerTheme
 import kotlinx.coroutines.launch
@@ -122,6 +124,7 @@ class MainActivity : ComponentActivity() {
                 val currentRoles by viewModel.currentRoles.collectAsState()
                 val voices by viewModel.voices.collectAsState()
                 val engines by viewModel.engines.collectAsState()
+                val onlineVoiceIds by viewModel.onlineVoiceIds.collectAsState()
                 val scanProgress by viewModel.scanProgress.collectAsState()
                 val llmProgress by viewModel.llmProgress.collectAsState()
                 val legadoState by viewModel.legadoState.collectAsState()
@@ -249,12 +252,16 @@ class MainActivity : ComponentActivity() {
                                 tierCutoffs = settings.tierCutoffs,
                                 enabledEngines = enabledEngineSet,
                                 excludeAllNarrators = settings.excludeAllNarrators,
+                                voiceSourceScope = settings.defaultVoiceSourceScope,
                                 isActiveListening = (activeBook.id == activeBookId),
                                 onSetActiveBook = { proxyViewModel.setActiveListeningBook(activeBook.id) },
                                 onBack = { viewModel.selectBook(null) },
                                 onExportZip = { launchExportZip(activeBook.id) },
                                 onShareZip = { launchShareZip(activeBook.id) },
-                                onReassign = { viewModel.reassignCurrentBook() },
+                                onReassign = { viewModel.reassignCurrentBook(settings.defaultVoiceSourceScope) },
+                                onUpdateVoiceSourceScope = { scope ->
+                                    viewModel.updateVoiceSourceScope(scope, reassignActive = true)
+                                },
                                 onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
                                 onIncrementalUpdate = {
                                     pendingIncrementalBookId = activeBook.id
@@ -323,6 +330,17 @@ class MainActivity : ComponentActivity() {
                                 )
                                 ProxySubPage.SOUND_RULES -> SoundEffectsAndRulesScreen(
                                     viewModel = proxyViewModel,
+                                    voiceCount = voices.size,
+                                    onlineVoiceCount = onlineVoiceIds.size,
+                                    onImportVoicePack = {
+                                        openVoicePackLauncher.launch(
+                                            arrayOf("application/zip", "text/yaml", "application/x-yaml", "*/*")
+                                        )
+                                    },
+                                    onGoVoicesTab = {
+                                        subPage = ProxySubPage.NONE
+                                        selectedTab = 3
+                                    },
                                     onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
                                     onBack = { subPage = ProxySubPage.NONE }
                                 )
@@ -359,6 +377,7 @@ class MainActivity : ComponentActivity() {
                                 when (selectedTab) {
                                     0 -> ProxyHomeScreen(
                                         viewModel = proxyViewModel,
+                                        onlineVoiceCount = onlineVoiceIds.size,
                                         onOpenDecisions = {
                                             decisionsInitialSubTab = 0
                                             subPage = ProxySubPage.DECISIONS
@@ -369,6 +388,7 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onOpenLlmSettings = { subPage = ProxySubPage.LOCAL_LLM },
                                         onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
+                                        onOpenConfigCenter = { subPage = ProxySubPage.SOUND_RULES },
                                         onGoBooksTab = { selectedTab = 1 }
                                     )
 
@@ -400,8 +420,8 @@ class MainActivity : ComponentActivity() {
                                         onUpdateConnection = { mode, customPkg, httpUrl ->
                                             viewModel.updateLegadoConnection(mode, customPkg, httpUrl)
                                         },
-                                        onStartExtract = { lBook, rMode, start1, end1, sMode ->
-                                            viewModel.importFromLegado(lBook, rMode, start1, end1, sMode)
+                                        onStartExtract = { lBook, rMode, start1, end1, sMode, vScope ->
+                                            viewModel.importFromLegado(lBook, rMode, start1, end1, sMode, vScope)
                                         },
                                         onOpenLinkedProject = { bookId ->
                                             viewModel.selectBook(bookId)
@@ -411,6 +431,7 @@ class MainActivity : ComponentActivity() {
                                     3 -> VoicesScreen(
                                         voices = voices,
                                         engines = engines,
+                                        onlineVoiceIds = onlineVoiceIds,
                                         excludeAllNarrators = settings.excludeAllNarrators,
                                         tierCutoffs = settings.tierCutoffs,
                                         auditioningVoiceId = auditioningVoiceId,
@@ -462,6 +483,7 @@ class MainActivity : ComponentActivity() {
                                     4 -> MoreHubScreen(
                                         viewModel = proxyViewModel,
                                         appSettings = settings,
+                                        voiceCount = voices.size,
                                         onOpenDecisions = {
                                             decisionsInitialSubTab = 0
                                             subPage = ProxySubPage.DECISIONS
@@ -471,7 +493,8 @@ class MainActivity : ComponentActivity() {
                                         onOpenSoundRules = { subPage = ProxySubPage.SOUND_RULES },
                                         onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM },
                                         onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
-                                        onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS }
+                                        onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS },
+                                        onClearAllVoices = { viewModel.clearAllVoices() }
                                     )
                                 }
                             }
@@ -487,9 +510,10 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // 扫描模式选择弹窗
+                // 扫描模式与音色来源选择弹窗
                 pendingScanChoice?.let { (uri, targetBookId) ->
                     var chosenMode by remember { mutableStateOf(ScanMode.DIALOGUE_WINDOW) }
+                    var chosenVoiceScope by remember { mutableStateOf(settings.defaultVoiceSourceScope) }
                     AlertDialog(
                         onDismissRequest = { pendingScanChoice = null },
                         containerColor = palette.card,
@@ -536,6 +560,18 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "配音音色来源",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.textSecondary
+                                )
+                                BentoSegmentedBar(
+                                    items = VoiceSourceScope.entries,
+                                    selected = chosenVoiceScope,
+                                    labelProvider = { it.label },
+                                    onSelect = { chosenVoiceScope = it }
+                                )
                             }
                         },
                         confirmButton = {
@@ -545,6 +581,7 @@ class MainActivity : ComponentActivity() {
                                     uri = uri,
                                     existingBookId = targetBookId,
                                     scanMode = chosenMode,
+                                    voiceSourceScope = chosenVoiceScope,
                                     openAfter = true
                                 )
                             }) {

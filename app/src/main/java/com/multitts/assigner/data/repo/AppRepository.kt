@@ -19,8 +19,8 @@ import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.SortMetric
-import com.multitts.assigner.data.model.VoiceCatalogFile
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.DialogueScanner
 import com.multitts.assigner.engine.LegadoBookshelfResponse
@@ -54,7 +54,8 @@ class AppRepository(
     private val context: Context,
     private val db: AppDatabase,
     val settingsStore: SettingsStore,
-    private val modelLifecycleManager: ModelLifecycleManager
+    private val modelLifecycleManager: ModelLifecycleManager,
+    val onlineEngineConfigStore: OnlineEngineConfigStore = OnlineEngineConfigStore(context)
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private var cachedNerModel: NerModelData? = null
@@ -80,24 +81,20 @@ class AppRepository(
         db.blacklistDao().delete(word.trim())
     }
 
+    /**
+     * v6.2.0 起不再自动从内置目录灌入预置音色：新安装初始为 0 个音色（全靠外部导入）；
+     * 老用户覆盖安装保留现有数据库里的旧音色与书库不被破坏。
+     */
     suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
-        if (db.voiceDao().count() > 0) return@withContext
-        val catalogText = context.assets.open("voice_catalog.json")
-            .bufferedReader(StandardCharsets.UTF_8)
-            .use { it.readText() }
-        val catalog = json.decodeFromString<VoiceCatalogFile>(catalogText)
-        val entities = catalog.voices.map { VoiceProfileEntity.fromProfile(it) }
-        db.voiceDao().insertAll(entities)
+        // 空实现：保持调用方签名兼容而不写入任何预置音色
+    }
 
-        val engines = catalog.voices.groupBy { it.engineCode }.map { (code, list) ->
-            EngineStateEntity(
-                engineCode = code,
-                engineName = list.first().engineName,
-                isEnabled = true,
-                voiceCount = list.size
-            )
-        }
-        db.voiceDao().insertEngines(engines)
+    /** 一键清空全部已导入音色与引擎配置（保留现有书库与角色工程） */
+    suspend fun clearAllVoicesAndEngines(): Int = withContext(Dispatchers.IO) {
+        val deletedVoices = db.voiceDao().deleteAllVoices()
+        db.voiceDao().deleteAllEngines()
+        onlineEngineConfigStore.clearAll()
+        deletedVoices
     }
 
     private fun getNerModel(): NerModelData {
@@ -124,6 +121,7 @@ class AppRepository(
         uri: Uri,
         existingBookId: Long? = null,
         scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        voiceSourceScope: VoiceSourceScope? = null,
         isCancelled: () -> Boolean = { false },
         onProgress: (ScanProgress) -> Unit
     ): Result<Long> = withContext(Dispatchers.IO) {
@@ -222,7 +220,12 @@ class AppRepository(
 
                 val assignResult = runAssignmentInternal(
                     roles = rawRoles,
-                    options = buildOptionsForBook(existingBook, settings, totalCharsOverride = totalChars)
+                    options = buildOptionsForBook(
+                        existingBook,
+                        settings,
+                        totalCharsOverride = totalChars,
+                        voiceSourceScopeOverride = voiceSourceScope
+                    )
                 )
 
                 // 如果刚才为了保留追更旧角色临时设为锁定，对于此前未锁定的旧角色保持原 isLocked 状态即可
@@ -298,6 +301,7 @@ class AppRepository(
         customStartOneBased: Int,
         customEndOneBased: Int,
         scanMode: ScanMode,
+        voiceSourceScope: VoiceSourceScope? = null,
         isCancelled: () -> Boolean,
         onResetCancelForAnalysis: () -> Unit,
         onProgress: (ScanProgress) -> Unit
@@ -504,7 +508,12 @@ class AppRepository(
 
                 val assignResult = runAssignmentInternal(
                     roles = rawRoles,
-                    options = buildOptionsForBook(existingBook, settings, totalCharsOverride = nextBookTotalChars)
+                    options = buildOptionsForBook(
+                        existingBook,
+                        settings,
+                        totalCharsOverride = nextBookTotalChars,
+                        voiceSourceScopeOverride = voiceSourceScope
+                    )
                 )
 
                 val finalRoles = assignResult.roles.map { r ->
@@ -573,11 +582,17 @@ class AppRepository(
     /**
      * 按当前最新音色排序、开关及书籍设置重新分配未锁定的角色音色。
      */
-    suspend fun reassignBook(bookId: Long) = withContext(Dispatchers.IO) {
+    suspend fun reassignBook(
+        bookId: Long,
+        voiceSourceScope: VoiceSourceScope? = null
+    ) = withContext(Dispatchers.IO) {
         val book = db.bookDao().getById(bookId) ?: return@withContext
         val roles = db.roleDao().getByBook(bookId).map { it.toDomain() }
         val settings = settingsStore.settings.value
-        val result = runAssignmentInternal(roles, buildOptionsForBook(book, settings))
+        val result = runAssignmentInternal(
+            roles,
+            buildOptionsForBook(book, settings, voiceSourceScopeOverride = voiceSourceScope)
+        )
         db.roleDao().replaceBookRoles(
             bookId,
             result.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
@@ -723,7 +738,7 @@ class AppRepository(
 
         val genericRoles = if (book.includeGenericRoles) {
             val voices = db.voiceDao().getAll()
-            val profiles = voices.map { it.toProfile() }
+            val profiles = onlineEngineConfigStore.applyOnlineFlags(voices.map { it.toProfile() })
             val prefs = voices.associate { it.id to it.toPreference() }
             val assignedSorted = roles
                 .filter { !it.isHidden && !it.speakerId.isNullOrBlank() }
@@ -859,26 +874,35 @@ class AppRepository(
     }
 
     /**
-     * 从用户选中的新语音包 .zip 或 config.yaml 动态导入音色，保留既有置顶/拉黑态。
+     * 从用户选中的新语音包 .zip / config.yaml / voice_pool.yaml 动态导入音色与引擎元信息，保留既有置顶/拉黑态。
      */
     suspend fun importVoicePack(uri: Uri): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureSeeded()
             val fileName = resolveDisplayName(uri)
-            val imported = context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            val pack = context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 FileInputStream(pfd.fileDescriptor).channel.use { ch ->
-                    runCatching { VoicePackImporter.importFromChannelOrNull(fileName, ch) }.getOrNull()
+                    runCatching { VoicePackImporter.importPackFromChannelOrNull(fileName, ch) }.getOrNull()
                 }
             } ?: context.contentResolver.openInputStream(uri)?.use { stream ->
-                VoicePackImporter.importFromStream(fileName, stream)
+                VoicePackImporter.importPackFromStream(fileName, stream)
             } ?: throw IllegalStateException("无法读取所选语音包文件")
 
+            val imported = pack.voices
             val existingMap = db.voiceDao().getAll().associateBy { it.id }
             val merged = imported.map { profile ->
                 val old = existingMap[profile.id]
                 VoiceProfileEntity.fromProfile(profile, old?.toPreference())
             }
             db.voiceDao().insertAll(merged)
+
+            val onlineIds = imported.filter { it.isOnline }.map { it.id }.toSet()
+            val offlineIds = imported.filter { !it.isOnline }.map { it.id }.toSet()
+            onlineEngineConfigStore.mergeImported(
+                engines = pack.engines,
+                onlineIds = onlineIds,
+                offlineIds = offlineIds,
+                voiceParams = pack.voiceParams
+            )
 
             // 刷新引擎统计
             val allAfter = db.voiceDao().getAll()
@@ -933,6 +957,7 @@ class AppRepository(
         val remaining = allAfter.count { it.engineCode == engineCode }
         if (remaining == 0) {
             db.voiceDao().deleteEngine(engineCode)
+            onlineEngineConfigStore.removeEngine(engineCode)
         } else {
             val engineName = allAfter.first { it.engineCode == engineCode }.engineName
             val wasEnabled = db.voiceDao().getEngines()
@@ -956,7 +981,7 @@ class AppRepository(
         options: AssignOptions
     ): VoiceAssigner.AssignmentResult {
         val voiceEntities = db.voiceDao().getAll()
-        val profiles = voiceEntities.map { it.toProfile() }
+        val profiles = onlineEngineConfigStore.applyOnlineFlags(voiceEntities.map { it.toProfile() })
         val prefs = voiceEntities.associate { it.id to it.toPreference() }
         return VoiceAssigner.assign(roles, profiles, prefs, options)
     }
@@ -964,7 +989,8 @@ class AppRepository(
     private suspend fun buildOptionsForBook(
         book: BookProjectEntity?,
         settings: AppSettings,
-        totalCharsOverride: Long? = null
+        totalCharsOverride: Long? = null,
+        voiceSourceScopeOverride: VoiceSourceScope? = null
     ): AssignOptions {
         val enabledEngines = db.voiceDao().getEngines()
             .filter { it.isEnabled }
@@ -983,7 +1009,8 @@ class AppRepository(
             enableIntervalRecycle = settings.enableIntervalRecycle,
             recycleSafeGapChars = settings.recycleSafeGapChars,
             bookTotalChars = totalCharsOverride ?: book?.totalChars ?: 0L,
-            tierCutoffs = settings.tierCutoffs
+            tierCutoffs = settings.tierCutoffs,
+            voiceSourceScope = voiceSourceScopeOverride ?: settings.defaultVoiceSourceScope
         )
     }
 

@@ -9,6 +9,7 @@ import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoicePreference
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 
 /**
@@ -66,6 +67,11 @@ object VoiceAssigner {
         return voices.mapNotNull { v ->
             val pref = preferences[v.id] ?: VoicePreference(v.id)
             if (v.engineCode !in options.enabledEngines) return@mapNotNull null
+            when (options.voiceSourceScope) {
+                VoiceSourceScope.ALL -> Unit
+                VoiceSourceScope.OFFLINE_ONLY -> if (v.isOnline) return@mapNotNull null
+                VoiceSourceScope.ONLINE_ONLY -> if (!v.isOnline) return@mapNotNull null
+            }
             if (!pref.isEnabled || pref.isBlacklisted || pref.isNarratorExcluded) return@mapNotNull null
             if (options.excludeAllNarrators && v.isNarrator) return@mapNotNull null
 

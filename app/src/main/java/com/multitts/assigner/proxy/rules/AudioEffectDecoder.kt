@@ -39,6 +39,14 @@ class AudioEffectDecoder {
         return WavAudioUtils.wrapPcmAsWav(scaledPcm, sampleRate = basePcm.sampleRate, channels = 1, bitsPerSample = 16)
     }
 
+    /** 一次性解码动态合成音频字节（不占用固定音效 LRU 缓存） */
+    fun decodeTransientToWav(rawAudioBytes: ByteArray, volume: Float = 1.0f): ByteArray? {
+        if (rawAudioBytes.isEmpty()) return null
+        val decoded = decodeUncachedMonoPcm(rawAudioBytes) ?: return null
+        val scaledPcm = WavAudioUtils.applyVolumeTo16BitPcm(decoded.mono16Pcm, volume)
+        return WavAudioUtils.wrapPcmAsWav(scaledPcm, sampleRate = decoded.sampleRate, channels = 1, bitsPerSample = 16)
+    }
+
     fun clearCache() {
         synchronized(cacheLock) { pcmCache.evictAll() }
     }

@@ -75,13 +75,15 @@ import com.multitts.assigner.ui.theme.LocalBentoPalette
 fun MoreHubScreen(
     viewModel: ProxyViewModel,
     appSettings: AppSettings,
+    voiceCount: Int = 0,
     onOpenDecisions: () -> Unit,
     onOpenSandbox: () -> Unit,
     onOpenTextRules: () -> Unit,
     onOpenSoundRules: () -> Unit,
     onOpenLocalLlm: () -> Unit,
     onOpenAdvanced: () -> Unit,
-    onOpenAssignerSettings: () -> Unit
+    onOpenAssignerSettings: () -> Unit,
+    onClearAllVoices: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalBentoPalette.current
@@ -91,6 +93,7 @@ fun MoreHubScreen(
     val soundRuleStats by viewModel.soundRuleStats.collectAsState()
     val blacklist by viewModel.blacklistWords.collectAsState()
     var showBlacklistDialog by remember { mutableStateOf(false) }
+    var showClearVoicesDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -107,7 +110,25 @@ fun MoreHubScreen(
             color = palette.textPrimary
         )
 
+        val importedModulesCount = listOf(
+            soundRuleStats.audioAssetsCount > 0,
+            soundRuleStats.soundRolesCount > 0,
+            soundRuleStats.soundReplaceActiveCount > 0,
+            soundRuleStats.datetimeActiveCount > 0,
+            soundRuleStats.polyphoneSafeCount + soundRuleStats.polyphonePinyinCount > 0,
+            voiceCount > 0
+        ).count { it }
+
         BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.GraphicEq,
+                iconTint = palette.statusGreen,
+                iconBg = palette.statusGreenBg,
+                title = "配置导入中心（6 项独立按需导入）",
+                subtitle = "已导入 $importedModulesCount/6 项（音效包/角色/替换 · 时间/多音 · 语音包 $voiceCount 个）",
+                onClick = onOpenSoundRules
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
             BentoMenuItemRow(
                 icon = Icons.Default.Psychology,
                 iconTint = palette.accent,
@@ -133,21 +154,6 @@ fun MoreHubScreen(
                 title = "特殊文体识别规则",
                 subtitle = "第一人称“我”、系统面板、心理独白与转述隔离",
                 onClick = onOpenTextRules
-            )
-            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
-            val sfxSummary = if (settings.enableSoundEffects) {
-                "音效${if (soundRuleStats.audioAssetsCount > 0) "(${soundRuleStats.audioAssetsCount}个)" else "已开"}"
-            } else {
-                "音效已关"
-            }
-            val prosodySummary = if (settings.enableProsodyProtection) "断句保护开启" else "断句保护关闭"
-            BentoMenuItemRow(
-                icon = Icons.Default.GraphicEq,
-                iconTint = palette.statusGreen,
-                iconBg = palette.statusGreenBg,
-                title = "音效与朗读规则",
-                subtitle = "$sfxSummary · 多音词/日期金额 · $prosodySummary",
-                onClick = onOpenSoundRules
             )
         }
 
@@ -207,7 +213,47 @@ fun MoreHubScreen(
                 subtitle = "随时核对选书、MultiTTS 连通与真声试听状态",
                 onClick = { viewModel.resetOnboarding() }
             )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            BentoMenuItemRow(
+                icon = Icons.Default.DeleteSweep,
+                iconTint = palette.danger,
+                iconBg = palette.dangerSoft,
+                title = "清空声音（重设纯外部音色库）",
+                subtitle = if (voiceCount > 0) {
+                    "当前共有 $voiceCount 个音色 · 一键清空后按需重新导入（保留书库）"
+                } else {
+                    "当前音色库为空（0 个声音）"
+                },
+                onClick = { showClearVoicesDialog = true }
+            )
         }
+    }
+
+    if (showClearVoicesDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearVoicesDialog = false },
+            title = { Text("确认清空声音库？") },
+            text = {
+                Text(
+                    "此操作将移除全部已加载的离线/在线音色与引擎配置（当前 $voiceCount 个声音），以便你重新按需从外部语音包或 voice_pool.yaml 导入。\n\n你的书库、章节进度及角色列表不会被删除。",
+                    fontSize = 13.sp,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearVoicesDialog = false
+                        onClearAllVoices()
+                    }
+                ) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearVoicesDialog = false }) { Text("取消") }
+            }
+        )
     }
 
     if (showBlacklistDialog) {
@@ -583,9 +629,14 @@ fun AdvancedSubScreen(
                 Spacer(Modifier.height(6.dp))
                 val modeOptions = listOf(
                     Triple(
+                        DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
+                        "MultiTTS <<角色名>> 标注整段直通（推荐）",
+                        "保留原文引号注入 “<<角色名>>台词”，100% 触发原版切音、保留原版音效；含在线音色时自动分片混拼"
+                    ),
+                    Triple(
                         DownstreamMode.DIRECT_ANDROID_TTS,
-                        "直控 MultiTTS 精准切音（推荐）",
-                        "无需开转发器，直接通过系统 TTS 通道逐句切换原版 MultiTTS 音色"
+                        "逐句 setVoice 直控通道（兼容备选）",
+                        "通过 Android TTS 逐句调用 setVoice（仅当你的 MultiTTS 版本响应外部 setVoice 时选用）"
                     ),
                     Triple(
                         DownstreamMode.HTTP_FORWARDER,
@@ -621,6 +672,21 @@ fun AdvancedSubScreen(
                         }
                     }
                 }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
+                BentoSwitchRow(
+                    title = "未登记临时龙套回落通用路人桶",
+                    subtitle = "开启时临时角色注 <<青年男/青年女>> 等命中导出 roles.zip；关闭时直接注识别出的人名",
+                    checked = settings.fallbackDynamicRoleToGenericBucket,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(fallbackDynamicRoleToGenericBucket = v) } }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.border)
+                BentoSwitchRow(
+                    title = "系统提示段也注入 <<系统提示>>",
+                    subtitle = "默认关闭以免和原版系统面板替换规则冲突；若你的 MultiTTS 角色池专门建了“系统提示”可开启",
+                    checked = settings.injectSystemMarkup,
+                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(injectSystemMarkup = v) } }
+                )
 
                 Spacer(Modifier.height(10.dp))
                 Button(
