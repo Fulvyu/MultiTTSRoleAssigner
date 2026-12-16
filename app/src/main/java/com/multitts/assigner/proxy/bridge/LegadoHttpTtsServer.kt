@@ -1,9 +1,7 @@
 package com.multitts.assigner.proxy.bridge
 
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
-import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.ProxySettings
-import com.multitts.assigner.proxy.compat.SegmentType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -141,28 +139,15 @@ class LegadoHttpTtsServer(
                                     lookaheadParagraph = lookahead,
                                     recordToLiveLog = true
                                 )
-                                val wavChunks = ArrayList<ByteArray>(decisions.size)
-                                for (dec in decisions) {
-                                    val isNar = dec.segment.type == SegmentType.NARRATION
-                                    val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
-                                        coordinator.roleRegistry.findAnchorTagForSpeaker(resolvedBook, dec.speakerKey)
-                                    } else {
-                                        null
-                                    }
-                                    val outcome = downstream.synthesizeSegmentWithDiagnostics(
-                                        text = dec.segment.text,
-                                        voiceId = dec.assignedVoiceId,
-                                        voiceCode = dec.assignedVoiceCode,
-                                        voiceDisplayName = dec.assignedVoiceName,
-                                        isNarration = isNar,
-                                        speed = speed,
-                                        settings = settings,
-                                        fallbackAnchorTag = anchorTag
-                                    )
-                                    diagnostics.recordSynthesisOutcome(outcome)
-                                    wavChunks.add(outcome.wavBytes)
-                                }
-                                WavAudioUtils.mergeWavs(wavChunks, settings.pauseBetweenRolesMs)
+                                val wavChunks = downstream.synthesizeDecisionsWav(
+                                    decisions = decisions,
+                                    bookKey = resolvedBook,
+                                    speed = speed,
+                                    settings = settings,
+                                    roleRegistry = coordinator.roleRegistry,
+                                    diagnostics = diagnostics
+                                )
+                                wavChunks.wavBytes
                             }
                         }
                         writeResponse(sock, 200, "audio/wav", wavBytes)

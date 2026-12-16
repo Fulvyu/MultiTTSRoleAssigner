@@ -7,7 +7,9 @@ import com.multitts.assigner.proxy.compat.InferenceMode
 import com.multitts.assigner.proxy.compat.InferenceTier
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.SegmentType
+import com.multitts.assigner.proxy.compat.UtteranceSegment
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
+import com.multitts.assigner.proxy.rules.SoundAndRuleEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,7 +27,8 @@ class AttributionCoordinator(
     val roleRegistry: RoleRegistry,
     val stateMachine: DialogueStateMachine,
     private val modelLifecycleManager: ModelLifecycleManager,
-    var bookGroupResolver: ((String) -> String)? = null
+    var bookGroupResolver: ((String) -> String)? = null,
+    private val soundAndRuleEngine: SoundAndRuleEngine? = null
 ) {
     private val logIdGen = AtomicLong(1L)
     private val logDeque = ArrayDeque<AttributionLogItem>(52)
@@ -46,16 +49,40 @@ class AttributionCoordinator(
         val resolvedBook = bookGroupResolver?.invoke(bookName) ?: bookName
         val safeBook = resolvedBook.trim().ifEmpty { "默认小说" }
 
-        val segments = TextSegmenter.segmentParagraph(
-            paragraph = paragraph,
+        val workingParagraph = soundAndRuleEngine?.preprocessParagraphForSoundEffects(paragraph, settings)?.text
+            ?: paragraph
+
+        val rawSegments = TextSegmenter.segmentParagraph(
+            paragraph = workingParagraph,
             enableSystemVoice = settings.enableSystemVoice,
             enableThoughtAttribution = settings.enableThoughtAttribution,
-            enableNestedQuoteIsolation = settings.enableNestedQuoteIsolation
+            enableNestedQuoteIsolation = settings.enableNestedQuoteIsolation,
+            enableProsodyProtection = settings.enableProsodyProtection
         )
-        if (segments.isEmpty()) return emptyList()
+        if (rawSegments.isEmpty()) return emptyList()
+
+        // 限制单段最大音效数量（0 表示不限）并分离音效与人声片段，确保状态机绝不被音效标签干扰
+        val filteredSegments = ArrayList<UtteranceSegment>(rawSegments.size)
+        val speechSegments = ArrayList<UtteranceSegment>(rawSegments.size)
+        var sfxKept = 0
+        for (seg in rawSegments) {
+            if (seg.type == SegmentType.SOUND_EFFECT) {
+                if (settings.maxSoundEffectsPerParagraph <= 0 || sfxKept < settings.maxSoundEffectsPerParagraph) {
+                    val resolvedSfx = soundAndRuleEngine?.resolveSoundEffect(seg.text)
+                    if (resolvedSfx != null) {
+                        filteredSegments.add(seg)
+                        sfxKept++
+                    }
+                }
+            } else {
+                filteredSegments.add(seg)
+                speechSegments.add(seg.copy(indexInParagraph = speechSegments.size))
+            }
+        }
+        if (filteredSegments.isEmpty()) return emptyList()
 
         // 互斥加载管理：在轻量档按需获取 OnnxBertNer，在增强档主动释放 ONNX 为本地 LLM 让出内存
-        val activeBert = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) {
+        val activeBert = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX && speechSegments.isNotEmpty()) {
             modelLifecycleManager.acquireOnnxNerOrNull()
         } else {
             modelLifecycleManager.touchActivity()
@@ -69,16 +96,46 @@ class AttributionCoordinator(
         }
 
         val t0 = System.currentTimeMillis()
-        val smResults = stateMachine.processParagraph(
-            bookKey = safeBook,
-            paragraph = paragraph,
-            segments = segments,
-            lookaheadParagraph = lookaheadParagraph,
-            enableFirstPersonProtagonist = settings.enableFirstPersonProtagonist
-        )
+        val cleanSpeechParagraph = workingParagraph.replace(Regex("""\([^()\r\n]{1,22}(?:音效|单元)\)"""), "")
+        val smResults = if (speechSegments.isNotEmpty()) {
+            stateMachine.processParagraph(
+                bookKey = safeBook,
+                paragraph = cleanSpeechParagraph,
+                segments = speechSegments,
+                lookaheadParagraph = lookaheadParagraph,
+                enableFirstPersonProtagonist = settings.enableFirstPersonProtagonist
+            )
+        } else {
+            emptyList()
+        }
 
-        val decisions = ArrayList<AttributionDecision>(smResults.size)
-        for (smRes in smResults) {
+        val decisions = ArrayList<AttributionDecision>(filteredSegments.size)
+        var speechCursor = 0
+        for (seg in filteredSegments) {
+            if (seg.type == SegmentType.SOUND_EFFECT) {
+                val resolvedSfx = soundAndRuleEngine?.resolveSoundEffect(seg.text)
+                if (resolvedSfx != null) {
+                    decisions.add(
+                        AttributionDecision(
+                            segment = seg,
+                            speakerKey = "__SOUND_EFFECT__",
+                            speakerDisplayName = resolvedSfx.displayName,
+                            assignedVoiceId = resolvedSfx.speakerId,
+                            assignedVoiceName = resolvedSfx.displayName,
+                            gender = Gender.UNKNOWN,
+                            confidence = 1.0,
+                            tierUsed = InferenceTier.SYSTEM_RULE,
+                            reason = "Audios音效(${seg.text})",
+                            isAmbiguous = false,
+                            latencyMs = System.currentTimeMillis() - t0,
+                            assignedVoiceCode = resolvedSfx.mp3FileName
+                        )
+                    )
+                }
+                continue
+            }
+
+            val smRes = smResults.getOrNull(speechCursor++) ?: continue
             var finalSpeakerKey = smRes.speakerKey
             var finalConfidence = smRes.confidence
             var finalTier = if (activeBert != null && smRes.tierUsed == InferenceTier.STATE_MACHINE) {
@@ -111,13 +168,19 @@ class AttributionCoordinator(
                 bookGroup = safeBook,
                 speakerKey = finalSpeakerKey,
                 settings = settings,
-                hintContext = paragraph,
+                hintContext = cleanSpeechParagraph,
                 genderHint = smRes.gender
             )
 
+            // 第二阶段朗读修正仅作用于提取音效后的人声片段，确保多音词绝不破坏音效咒语
+            val spokenText = soundAndRuleEngine?.applyReadingRulesToSpeechText(smRes.segment.text, settings)?.first
+                ?: smRes.segment.text
+            if (spokenText.isBlank()) continue
+            val finalSegment = seg.copy(text = spokenText)
+
             val cost = System.currentTimeMillis() - t0
             val dec = AttributionDecision(
-                segment = smRes.segment,
+                segment = finalSegment,
                 speakerKey = resolvedVoice.speakerKey,
                 speakerDisplayName = resolvedVoice.displayName,
                 assignedVoiceId = resolvedVoice.voiceId,
@@ -142,8 +205,8 @@ class AttributionCoordinator(
                         timestampMs = System.currentTimeMillis(),
                         bookName = safeBook,
                         segmentType = smRes.segment.type,
-                        utteranceText = smRes.segment.text,
-                        contextSnippet = paragraph.take(110),
+                        utteranceText = spokenText,
+                        contextSnippet = cleanSpeechParagraph.take(110),
                         speakerName = resolvedVoice.displayName,
                         speakerKey = resolvedVoice.speakerKey,
                         assignedVoiceId = resolvedVoice.voiceId,

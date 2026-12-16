@@ -37,6 +37,9 @@ import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.toVoiceSpeaker
 import com.multitts.assigner.proxy.inference.GgufHeaderInspector
 import com.multitts.assigner.proxy.inference.GgufInspection
+import com.multitts.assigner.proxy.rules.CustomReadingRule
+import com.multitts.assigner.proxy.rules.SoundAndRuleStats
+import com.multitts.assigner.proxy.rules.TextPipelinePreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -72,6 +75,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<ProxySettings> = app.proxySettingsStore.settingsFlow
     val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
     val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
+    val soundRuleStats: StateFlow<SoundAndRuleStats> = app.soundAndRuleRepository.stats
+    val customReadingRules: StateFlow<List<CustomReadingRule>> = app.soundAndRuleRepository.customRules
+
+    private val _rulePreview = MutableStateFlow<TextPipelinePreview?>(null)
+    val rulePreview: StateFlow<TextPipelinePreview?> = _rulePreview.asStateFlow()
+
+    private val _importingRules = MutableStateFlow(false)
+    val importingRules: StateFlow<Boolean> = _importingRules.asStateFlow()
 
     val books: StateFlow<List<BookProjectEntity>> = app.repository.observeBooks()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -476,14 +487,15 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         auditionCustomNovel(sample, markVerifiedOnSuccess = true)
     }
 
-    /** 真声试听任意小说文本（自动识别旁白与无提示词角色并分段合成拼接） */
+    /** 真声试听任意小说文本（自动识别旁白、对话与音效，并分段合成拼接） */
     fun auditionCustomNovel(novelText: String, markVerifiedOnSuccess: Boolean = false) {
         if (novelText.isBlank()) return
         viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = "__CUSTOM__"
-            postNotice("正在识别角色并调用原版 MultiTTS 逐句切音合成...")
+            postNotice("正在识别角色与音效并合成音频...")
             val (mergedWav, switchSummary, hasFallback) = withContext(Dispatchers.IO) {
+                app.soundAndRuleRepository.ensureInitialized()
                 val paragraphs = novelText.lines().map { it.trim() }.filter { it.isNotEmpty() }
                 val st = settings.value
                 val tempReg = RoleRegistry(
@@ -495,12 +507,12 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     commonBigrams = app.stateMachine.commonBigrams
                 }
                 val tempCoord = AttributionCoordinator(
-                    tempReg, tempSm, app.modelLifecycleManager
+                    roleRegistry = tempReg,
+                    stateMachine = tempSm,
+                    modelLifecycleManager = app.modelLifecycleManager,
+                    soundAndRuleEngine = app.soundAndRuleRepository.engine
                 )
-                val chunks = ArrayList<ByteArray>()
-                var dialogueTotal = 0
-                var dialogueHits = 0
-                var lastFallbackDetail: String? = null
+                val allDecisions = ArrayList<AttributionDecision>()
                 for (i in paragraphs.indices) {
                     val decs = tempCoord.attributeParagraph(
                         bookName = "__AUDITION_PREVIEW__",
@@ -509,47 +521,27 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                         lookaheadParagraph = paragraphs.getOrNull(i + 1),
                         recordToLiveLog = false
                     )
-                    for (d in decs) {
-                        val isNar = d.segment.type == SegmentType.NARRATION
-                        val anchorTag = if (st.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
-                            tempReg.findAnchorTagForSpeaker("__AUDITION_PREVIEW__", d.speakerKey)
-                        } else null
-                        val outcome = app.downstreamClient.synthesizeSegmentWithDiagnostics(
-                            text = d.segment.text,
-                            voiceId = d.assignedVoiceId,
-                            voiceCode = d.assignedVoiceCode,
-                            voiceDisplayName = d.assignedVoiceName,
-                            isNarration = isNar,
-                            speed = 50,
-                            settings = st,
-                            fallbackAnchorTag = anchorTag
-                        )
-                        chunks.add(outcome.wavBytes)
-                        if (!isNar) {
-                            dialogueTotal++
-                            if (outcome.status == VoiceSwitchStatus.CATALOG_MATCH ||
-                                outcome.status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK ||
-                                outcome.status == VoiceSwitchStatus.FORWARDER_HTTP ||
-                                outcome.status == VoiceSwitchStatus.ANCHOR_INJECTED
-                            ) {
-                                dialogueHits++
-                            } else if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
-                                lastFallbackDetail = outcome.detail
-                            }
-                        }
-                    }
+                    allDecisions.addAll(decs)
                 }
-                val merged = WavAudioUtils.mergeWavs(chunks, st.pauseBetweenRolesMs)
-                val summary = if (dialogueTotal > 0) {
-                    if (lastFallbackDetail != null && dialogueHits < dialogueTotal) {
-                        "对话切音 $dialogueHits/$dialogueTotal 命中（部分未安装已回落：$lastFallbackDetail）"
+                val synth = app.downstreamClient.synthesizeDecisionsWav(
+                    decisions = allDecisions,
+                    bookKey = "__AUDITION_PREVIEW__",
+                    speed = 50,
+                    settings = st,
+                    roleRegistry = tempReg,
+                    diagnostics = null
+                )
+                val sfxNote = if (synth.soundEffectsTriggered > 0) " · 触发音效 ${synth.soundEffectsTriggered} 个" else ""
+                val summary = if (synth.dialogueTotal > 0) {
+                    if (synth.lastFallbackDetail != null && synth.dialogueHits < synth.dialogueTotal) {
+                        "对话切音 ${synth.dialogueHits}/${synth.dialogueTotal} 命中（部分回落：${synth.lastFallbackDetail}）$sfxNote"
                     } else {
-                        "对话切音 $dialogueHits/$dialogueTotal 命中，旁白跟随主音色"
+                        "对话切音 ${synth.dialogueHits}/${synth.dialogueTotal} 命中$sfxNote"
                     }
                 } else {
-                    "纯旁白合成完成"
+                    "旁白合成完成$sfxNote"
                 }
-                Triple(merged, summary, lastFallbackDetail != null && dialogueHits == 0)
+                Triple(synth.wavBytes, summary, synth.lastFallbackDetail != null && synth.dialogueHits == 0)
             }
             refreshMemoryStats()
             if (mergedWav.size <= 4096) {
@@ -780,7 +772,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     commonBigrams = app.stateMachine.commonBigrams
                 }
                 val coordLight = AttributionCoordinator(
-                    isolatedRegistry, smLight, app.modelLifecycleManager
+                    isolatedRegistry, smLight, app.modelLifecycleManager, soundAndRuleEngine = app.soundAndRuleRepository.engine
                 )
 
                 val lightList = ArrayList<AttributionDecision>()
@@ -808,7 +800,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                         commonBigrams = app.stateMachine.commonBigrams
                     }
                     val coordEnh = AttributionCoordinator(
-                        regEnh, smEnh, app.modelLifecycleManager
+                        regEnh, smEnh, app.modelLifecycleManager, soundAndRuleEngine = app.soundAndRuleRepository.engine
                     )
                     val out = ArrayList<AttributionDecision>()
                     val enhSettings = current.copy(inferenceMode = InferenceMode.ENHANCED_LOCAL_LLM)
@@ -833,6 +825,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                         SegmentType.DIALOGUE -> "对白"
                         SegmentType.SYSTEM -> "系统"
                         SegmentType.THOUGHT -> "独白"
+                        SegmentType.SOUND_EFFECT -> "音效"
                     }
                     SandboxComparisonRow(
                         text = lDec.segment.text,
@@ -845,6 +838,75 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             _sandboxResults.value = rows
             _isTestingSandbox.value = false
             refreshMemoryStats()
+        }
+    }
+
+    /** 批量导入 MultiTTS 音效引擎 / 音效角色 / 音效替换 / 日期时间 / 多音词 配置包 (.zip / .yaml) */
+    fun importSoundOrRuleUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _importingRules.value = true
+            val summaries = ArrayList<String>()
+            val errors = ArrayList<String>()
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val fileName = queryFileName(uri) ?: "config.zip"
+                    val res = runCatching {
+                        app.contentResolver.openInputStream(uri)?.use { stream ->
+                            app.soundAndRuleRepository.importZipOrYaml(fileName, stream)
+                        } ?: error("无法打开文件")
+                    }
+                    res.onSuccess { summaries.add(it.message) }
+                        .onFailure { errors.add("$fileName: ${errMsg(it)}") }
+                }
+            }
+            app.audioEffectDecoder.clearCache()
+            _importingRules.value = false
+            val finalMsg = buildString {
+                if (summaries.isNotEmpty()) append(summaries.joinToString("；"))
+                if (errors.isNotEmpty()) {
+                    if (isNotEmpty()) append(" | 失败：")
+                    append(errors.joinToString("；"))
+                }
+            }.ifBlank { "未导入任何配置" }
+            postNotice(finalMsg, showToast = true)
+        }
+    }
+
+    fun resetSoundAndRulesToBuiltin() {
+        viewModelScope.launch {
+            _importingRules.value = true
+            app.soundAndRuleRepository.resetAllToBuiltinPresets()
+            app.audioEffectDecoder.clearCache()
+            _importingRules.value = false
+            postNotice("已恢复全部内置默认音效与朗读规则包", showToast = true)
+        }
+    }
+
+    fun addCustomReadingRule(name: String, source: String, target: String, isRegex: Boolean) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.addCustomRule(name, source, target, isRegex)
+            postNotice("已添加自定义纠偏规则：$source -> $target", showToast = true)
+        }
+    }
+
+    fun toggleCustomReadingRule(id: String) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.toggleCustomRule(id)
+        }
+    }
+
+    fun deleteCustomReadingRule(id: String) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.deleteCustomRule(id)
+        }
+    }
+
+    fun runRulePreview(sampleText: String) {
+        if (sampleText.isBlank()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            app.soundAndRuleRepository.ensureInitialized()
+            _rulePreview.value = app.soundAndRuleRepository.engine.previewParagraph(sampleText, settings.value)
         }
     }
 

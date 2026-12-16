@@ -16,6 +16,8 @@ import com.multitts.assigner.proxy.bridge.ProxyDiagnosticsTracker
 import com.multitts.assigner.proxy.compat.VoicePackCodec
 import com.multitts.assigner.proxy.data.ProxySettingsStore
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
+import com.multitts.assigner.proxy.rules.AudioEffectDecoder
+import com.multitts.assigner.proxy.rules.SoundAndRuleRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,6 +69,14 @@ class MultiTtsApp : Application() {
         RoleRegistry(nerModelData, initialVoices = defaultVoices)
     }
 
+    val soundAndRuleRepository: SoundAndRuleRepository by lazy {
+        SoundAndRuleRepository(applicationContext)
+    }
+
+    val audioEffectDecoder: AudioEffectDecoder by lazy {
+        AudioEffectDecoder()
+    }
+
     val stateMachine: DialogueStateMachine by lazy {
         DialogueStateMachine(nerModelData, roleRegistry).apply {
             commonBigrams = loadCommonBigrams()
@@ -74,7 +84,12 @@ class MultiTtsApp : Application() {
     }
 
     val coordinator: AttributionCoordinator by lazy {
-        AttributionCoordinator(roleRegistry, stateMachine, modelLifecycleManager).apply {
+        AttributionCoordinator(
+            roleRegistry = roleRegistry,
+            stateMachine = stateMachine,
+            modelLifecycleManager = modelLifecycleManager,
+            soundAndRuleEngine = soundAndRuleRepository.engine
+        ).apply {
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         }
     }
@@ -84,7 +99,7 @@ class MultiTtsApp : Application() {
     }
 
     val downstreamClient: MultiTtsDownstreamClient by lazy {
-        MultiTtsDownstreamClient(applicationContext)
+        MultiTtsDownstreamClient(applicationContext, soundAndRuleRepository, audioEffectDecoder)
     }
 
     val httpServer: LegadoHttpTtsServer by lazy {
@@ -104,8 +119,9 @@ class MultiTtsApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // 确保启动时建立统一音色库、书库与听书代理的双向同步
+        // 确保启动时建立统一音色库、书库与听书代理的双向同步，并在后台加载内置音效与朗读规则
         appScope.launch {
+            soundAndRuleRepository.initializeAsync()
             repository.ensureSeeded()
             proxyBridgeSync.initialSyncAndObserve()
         }

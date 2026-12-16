@@ -140,7 +140,9 @@ enum class SegmentType {
     /** 系统/公告/面板提示 */
     SYSTEM,
     /** 心理独白（单引号/括号） */
-    THOUGHT
+    THOUGHT,
+    /** Audios 音效片段（本地直解 MP3 或调用 MultiTTS Audios 音色，绝不直接念出括号咒语） */
+    SOUND_EFFECT
 }
 
 /** 切分后的单条朗读片段 */
@@ -185,6 +187,15 @@ enum class DownstreamMode {
     ANCHOR_COMPAT
 }
 
+/** 音效触发位置 */
+@Serializable
+enum class SoundEffectPosition {
+    /** 句首触发（Audios 裁判调度方案一，默认） */
+    SENTENCE_START,
+    /** 句末触发（Audios 裁判调度方案二） */
+    SENTENCE_END
+}
+
 /** 切音命中状态 */
 @Serializable
 enum class VoiceSwitchStatus {
@@ -194,6 +205,9 @@ enum class VoiceSwitchStatus {
     VOICE_REJECTED_FALLBACK,
     FORWARDER_HTTP,
     ANCHOR_INJECTED,
+    LOCAL_SOUND_EFFECT,
+    MULTITTS_SOUND_EFFECT,
+    SOUND_EFFECT_SKIPPED,
     SILENT_FALLBACK
 }
 
@@ -208,6 +222,8 @@ data class ProxyDiagnosticsSnapshot(
     val lastVoiceAction: String = "尚未触发发声",
     val voiceSwitchHits: Long = 0L,
     val voiceSwitchFallbacks: Long = 0L,
+    val lastSoundEffects: String = "",
+    val soundEffectHits: Long = 0L,
     val serverError: String? = null,
     val lastError: String? = null
 )
@@ -281,7 +297,19 @@ data class ProxySettings(
     val legadoImportedOnce: Boolean = false,
     val auditionVerifiedOnce: Boolean = false,
     val activeBookId: Long? = null,
-    val activeBookTitle: String = ""
+    val activeBookTitle: String = "",
+    val enableSoundEffects: Boolean = true,
+    val soundEffectVolume: Float = 0.85f,
+    val soundEffectPosition: SoundEffectPosition = SoundEffectPosition.SENTENCE_START,
+    val maxSoundEffectsPerParagraph: Int = 0,
+    val enableChapterTransitionEffects: Boolean = true,
+    val enableSystemPromptEffects: Boolean = true,
+    val enableReadingRules: Boolean = true,
+    val enableDatetimeRules: Boolean = true,
+    val enablePolyphoneRules: Boolean = true,
+    val allowLatinPinyinRules: Boolean = false,
+    val enableProsodyProtection: Boolean = true,
+    val soundEffectGapMs: Int = 25
 )
 
 /** 双档对比沙盒测试结果行 */

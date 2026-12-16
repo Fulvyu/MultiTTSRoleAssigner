@@ -16,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "6.0.0"
+        versionCode = 8
+        versionName = "6.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -71,7 +71,7 @@ android {
         checkReleaseBuilds = false
     }
     androidResources {
-        noCompress += "onnx"
+        noCompress += listOf("onnx", "zip")
     }
     packaging {
         resources {

@@ -5,13 +5,18 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.multitts.assigner.proxy.attribution.RoleRegistry
+import com.multitts.assigner.proxy.compat.AttributionDecision
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.Gender
 import com.multitts.assigner.proxy.compat.ProxySettings
+import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.VoicePackCodec
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
 import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.VoiceTier
+import com.multitts.assigner.proxy.rules.AudioEffectDecoder
+import com.multitts.assigner.proxy.rules.SoundAndRuleRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -50,6 +55,14 @@ data class SynthesisOutcome(
     val detail: String
 )
 
+data class SynthesizedBatchResult(
+    val wavBytes: ByteArray,
+    val dialogueTotal: Int,
+    val dialogueHits: Int,
+    val soundEffectsTriggered: Int,
+    val lastFallbackDetail: String?
+)
+
 data class SelfDiagnosticReport(
     val multiTtsInstalled: Boolean,
     val ttsInitOk: Boolean,
@@ -71,7 +84,9 @@ data class SelfDiagnosticReport(
  *   3. ANCHOR_COMPAT：针对老版无 setVoice 的 MultiTTS，注入零宽锚点标签配合 roles.yaml 触发角色切音。
  */
 class MultiTtsDownstreamClient(
-    private val context: Context?
+    private val context: Context?,
+    private val soundAndRuleRepository: SoundAndRuleRepository? = null,
+    private val audioEffectDecoder: AudioEffectDecoder? = null
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
@@ -249,6 +264,148 @@ class MultiTtsDownstreamClient(
             voiceTests = results,
             forwarderOnline = forwarderOk,
             summary = "org.nobody.multitts 已连接：$catalogNote"
+        )
+    }
+
+    /**
+     * 合成单条音效片段：优先本地直接解码已内置/导入的 MP3（不受原版 MultiTTS 静音裁剪影响），
+     * 缺失本地包时自动兜底通过 roleTts 调用原版 MultiTTS 的 Audios 音色；均不可用则静默略过。
+     */
+    suspend fun synthesizeSoundEffect(
+        cue: String,
+        speakerId: String,
+        mp3FileName: String,
+        displayName: String,
+        settings: ProxySettings
+    ): SynthesisOutcome {
+        val repo = soundAndRuleRepository
+        val decoder = audioEffectDecoder
+        if (repo != null && decoder != null && mp3FileName.isNotBlank()) {
+            val mp3Bytes = withContext(Dispatchers.IO) { repo.readAudioEffectMp3Bytes(mp3FileName) }
+            if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
+                val wav = withContext(Dispatchers.Default) {
+                    decoder.decodeAudioBytesToWav(mp3FileName, mp3Bytes, settings.soundEffectVolume)
+                }
+                if (wav != null && wav.size > 44) {
+                    return SynthesisOutcome(
+                        wavBytes = wav,
+                        status = VoiceSwitchStatus.LOCAL_SOUND_EFFECT,
+                        detail = "本地音效(${displayName.ifBlank { cue }})"
+                    )
+                }
+            }
+        }
+
+        // 兜底通道：直控原版 MultiTTS 调用 Audios 音色
+        val ctx = context
+        if (ctx != null && speakerId.isNotBlank()) {
+            val fallbackOutcome = synthMutex.withLock {
+                val roleInst = ensureRoleTts(ctx)
+                if (roleInst != null) {
+                    val code = speakerId.removePrefix("audio_")
+                    val (status, _) = applyVoiceOnRoleTts(roleInst, speakerId, code, displayName)
+                    if (status == VoiceSwitchStatus.CATALOG_MATCH || status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK) {
+                        val wav = synthesizeOnInstance(roleInst, "。", 50)
+                        if (wav != null && wav.size > 44) {
+                            return@withLock SynthesisOutcome(
+                                wavBytes = wav,
+                                status = VoiceSwitchStatus.MULTITTS_SOUND_EFFECT,
+                                detail = "MultiTTS音效(${displayName.ifBlank { cue }})"
+                            )
+                        }
+                    }
+                }
+                null
+            }
+            if (fallbackOutcome != null) return fallbackOutcome
+        }
+
+        return SynthesisOutcome(
+            wavBytes = ByteArray(0),
+            status = VoiceSwitchStatus.SOUND_EFFECT_SKIPPED,
+            detail = "音效跳过(${displayName.ifBlank { cue }})"
+        )
+    }
+
+    /** 统一编排一段话内的音效与多人声切片，合成并无缝拼接成完整 WAV */
+    suspend fun synthesizeDecisionsWav(
+        decisions: List<AttributionDecision>,
+        bookKey: String,
+        speed: Int,
+        settings: ProxySettings,
+        roleRegistry: RoleRegistry? = null,
+        diagnostics: ProxyDiagnosticsTracker? = null
+    ): SynthesizedBatchResult {
+        val chunksWithPause = ArrayList<Pair<ByteArray, Int>>(decisions.size)
+        val triggeredEffectNames = ArrayList<String>()
+        var dialogueTotal = 0
+        var dialogueHits = 0
+        var sfxCount = 0
+        var lastFallbackDetail: String? = null
+
+        for (dec in decisions) {
+            if (dec.segment.type == SegmentType.SOUND_EFFECT) {
+                val outcome = synthesizeSoundEffect(
+                    cue = dec.segment.text,
+                    speakerId = dec.assignedVoiceId,
+                    mp3FileName = dec.assignedVoiceCode,
+                    displayName = dec.speakerDisplayName,
+                    settings = settings
+                )
+                diagnostics?.recordSynthesisOutcome(outcome)
+                if (outcome.wavBytes.size > 44) {
+                    chunksWithPause.add(outcome.wavBytes to settings.soundEffectGapMs)
+                    sfxCount++
+                    triggeredEffectNames.add(dec.speakerDisplayName.ifBlank { dec.segment.text })
+                }
+                continue
+            }
+
+            val isNar = dec.segment.type == SegmentType.NARRATION
+            val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                roleRegistry?.findAnchorTagForSpeaker(bookKey, dec.speakerKey)
+            } else {
+                null
+            }
+            val outcome = synthesizeSegmentWithDiagnostics(
+                text = dec.segment.text,
+                voiceId = dec.assignedVoiceId,
+                voiceCode = dec.assignedVoiceCode,
+                voiceDisplayName = dec.assignedVoiceName,
+                isNarration = isNar,
+                speed = speed,
+                settings = settings,
+                fallbackAnchorTag = anchorTag
+            )
+            diagnostics?.recordSynthesisOutcome(outcome)
+            if (outcome.wavBytes.size > 44) {
+                chunksWithPause.add(outcome.wavBytes to settings.pauseBetweenRolesMs)
+            }
+            if (!isNar) {
+                dialogueTotal++
+                if (outcome.status == VoiceSwitchStatus.CATALOG_MATCH ||
+                    outcome.status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK ||
+                    outcome.status == VoiceSwitchStatus.FORWARDER_HTTP ||
+                    outcome.status == VoiceSwitchStatus.ANCHOR_INJECTED
+                ) {
+                    dialogueHits++
+                } else if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
+                    lastFallbackDetail = outcome.detail
+                }
+            }
+        }
+
+        if (triggeredEffectNames.isNotEmpty()) {
+            diagnostics?.recordParagraphSoundEffects(triggeredEffectNames)
+        }
+
+        val merged = WavAudioUtils.mergeWavsWithGaps(chunksWithPause)
+        return SynthesizedBatchResult(
+            wavBytes = merged,
+            dialogueTotal = dialogueTotal,
+            dialogueHits = dialogueHits,
+            soundEffectsTriggered = sfxCount,
+            lastFallbackDetail = lastFallbackDetail
         )
     }
 

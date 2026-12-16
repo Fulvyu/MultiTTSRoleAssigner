@@ -76,6 +76,7 @@ import com.multitts.assigner.ui.RolesScreen
 import com.multitts.assigner.ui.SandboxScreen
 import com.multitts.assigner.ui.ScanProgressDialog
 import com.multitts.assigner.ui.SettingsScreen
+import com.multitts.assigner.ui.SoundEffectsAndRulesScreen
 import com.multitts.assigner.ui.TextRulesSubScreen
 import com.multitts.assigner.ui.VoicesScreen
 import com.multitts.assigner.ui.components.BentoNestedTile
@@ -90,6 +91,7 @@ private enum class ProxySubPage {
     TEXT_RULES,
     LOCAL_LLM,
     ADVANCED,
+    SOUND_RULES,
     ASSIGNER_SETTINGS
 }
 
@@ -319,6 +321,11 @@ class MainActivity : ComponentActivity() {
                                     viewModel = proxyViewModel,
                                     onBack = { subPage = ProxySubPage.NONE }
                                 )
+                                ProxySubPage.SOUND_RULES -> SoundEffectsAndRulesScreen(
+                                    viewModel = proxyViewModel,
+                                    onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
                                 ProxySubPage.ASSIGNER_SETTINGS -> SettingsScreen(
                                     settings = settings,
                                     settingsStore = viewModel.settingsStore,
@@ -461,6 +468,7 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onOpenSandbox = { subPage = ProxySubPage.SANDBOX },
                                         onOpenTextRules = { subPage = ProxySubPage.TEXT_RULES },
+                                        onOpenSoundRules = { subPage = ProxySubPage.SOUND_RULES },
                                         onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM },
                                         onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
                                         onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS }

@@ -662,8 +662,14 @@ fun ProxyHomeScreen(
                 diagnostics.lastError != null -> "请求异常：${diagnostics.lastError}"
                 diagnostics.totalRequests == 0L ->
                     "已收请求 0 次 · 若听书无记录，请在阅读 MD3「朗读设置→朗读引擎」选中本代理"
-                else ->
-                    "已收 ${diagnostics.totalRequests} 次 (${diagnostics.lastChannel}) · 切音命中 ${diagnostics.voiceSwitchHits} / 回落 ${diagnostics.voiceSwitchFallbacks}"
+                else -> {
+                    val sfxInfo = if (diagnostics.lastSoundEffects.isNotBlank()) {
+                        " · 音效：${diagnostics.lastSoundEffects}"
+                    } else if (diagnostics.soundEffectHits > 0L) {
+                        " · 音效 ${diagnostics.soundEffectHits} 次"
+                    } else ""
+                    "已收 ${diagnostics.totalRequests} 次 (${diagnostics.lastChannel}) · 切音命中 ${diagnostics.voiceSwitchHits} / 回落 ${diagnostics.voiceSwitchFallbacks}$sfxInfo"
+                }
             }
             Box(
                 modifier = Modifier

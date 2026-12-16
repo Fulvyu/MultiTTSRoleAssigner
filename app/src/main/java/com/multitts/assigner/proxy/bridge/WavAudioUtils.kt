@@ -56,17 +56,25 @@ object WavAudioUtils {
         )
     }
 
-    /** 将多个 WAV 片段统一为 24kHz / 16bit / 单声道并穿插可控微停顿，打包为完整 WAV */
+    /** 将多个 WAV 片段统一为统一采样率/16bit/单声道并穿插可控微停顿，打包为完整 WAV */
     fun mergeWavs(wavChunks: List<ByteArray>, pauseMsBetweenChunks: Int = 90): ByteArray {
-        val parsed = wavChunks.mapNotNull { parseWavOrNull(it) }
+        val gap = pauseMsBetweenChunks.coerceIn(0, 600)
+        return mergeWavsWithGaps(wavChunks.map { it to gap })
+    }
+
+    /** 支持为每个片段单独指定紧随其后的微停顿毫秒数（例如音效后衔接 25ms，角色间衔接 90ms），自动过滤空音频 */
+    fun mergeWavsWithGaps(chunksWithPauseAfterMs: List<Pair<ByteArray, Int>>): ByteArray {
+        val parsed = chunksWithPauseAfterMs.mapNotNull { (bytes, gapMs) ->
+            parseWavOrNull(bytes)?.let { it to gapMs.coerceIn(0, 600) }
+        }
         if (parsed.isEmpty()) return buildSilentWav(24000, 100)
 
-        val targetRate = parsed.maxOf { it.sampleRate }.coerceIn(16000, 48000)
-        val silenceBytesCount = ((targetRate * pauseMsBetweenChunks.coerceIn(0, 600)) / 1000) * 2
-        val silence = ByteArray(silenceBytesCount)
-
-        val pcmOut = ByteArrayOutputStream(parsed.sumOf { it.pcmBytes.size } + parsed.size * silenceBytesCount)
-        parsed.forEachIndexed { idx, chunk ->
+        val targetRate = parsed.maxOf { it.first.sampleRate }.coerceIn(16000, 48000)
+        val estimatedSize = parsed.sumOf { (pcm, gapMs) ->
+            pcm.pcmBytes.size + ((targetRate * gapMs) / 1000) * 2
+        }
+        val pcmOut = ByteArrayOutputStream(estimatedSize.coerceAtLeast(1024))
+        parsed.forEachIndexed { idx, (chunk, gapMs) ->
             val mono16 = toMono16Bit(chunk)
             val resampled = if (chunk.sampleRate == targetRate) {
                 mono16
@@ -74,11 +82,30 @@ object WavAudioUtils {
                 resample16BitMono(mono16, chunk.sampleRate, targetRate)
             }
             pcmOut.write(resampled)
-            if (idx < parsed.lastIndex && silence.isNotEmpty()) {
-                pcmOut.write(silence)
+            if (idx < parsed.lastIndex && gapMs > 0) {
+                val silenceBytes = ((targetRate * gapMs) / 1000) * 2
+                if (silenceBytes > 0) {
+                    pcmOut.write(ByteArray(silenceBytes))
+                }
             }
         }
         return wrapPcmAsWav(pcmOut.toByteArray(), sampleRate = targetRate, channels = 1, bitsPerSample = 16)
+    }
+
+    /** 对 16-bit Little-Endian PCM 做音量缩放并防削波限幅 */
+    fun applyVolumeTo16BitPcm(pcmBytes: ByteArray, volume: Float): ByteArray {
+        val gain = volume.coerceIn(0.1f, 1.5f)
+        if (kotlin.math.abs(gain - 1.0f) < 0.01f) return pcmBytes
+        val samples = pcmBytes.size / 2
+        if (samples <= 0) return pcmBytes
+        val src = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val out = ByteArray(samples * 2)
+        val dst = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until samples) {
+            val scaled = (src.getShort(i * 2).toFloat() * gain).toInt().coerceIn(-32768, 32767)
+            dst.putShort(scaled.toShort())
+        }
+        return out
     }
 
     fun buildSilentWav(sampleRate: Int = 24000, durationMs: Int = 120): ByteArray {
@@ -112,7 +139,7 @@ object WavAudioUtils {
         return out
     }
 
-    private fun toMono16Bit(audio: PcmAudio): ByteArray {
+    internal fun toMono16Bit(audio: PcmAudio): ByteArray {
         if (audio.bitsPerSample == 16 && audio.channels == 1) return audio.pcmBytes
         if (audio.bitsPerSample == 16 && audio.channels == 2) {
             val frames = audio.pcmBytes.size / 4

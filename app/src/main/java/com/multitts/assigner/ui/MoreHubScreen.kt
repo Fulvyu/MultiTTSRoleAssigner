@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Psychology
@@ -77,6 +78,7 @@ fun MoreHubScreen(
     onOpenDecisions: () -> Unit,
     onOpenSandbox: () -> Unit,
     onOpenTextRules: () -> Unit,
+    onOpenSoundRules: () -> Unit,
     onOpenLocalLlm: () -> Unit,
     onOpenAdvanced: () -> Unit,
     onOpenAssignerSettings: () -> Unit
@@ -86,6 +88,7 @@ fun MoreHubScreen(
     val settings by viewModel.settings.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
+    val soundRuleStats by viewModel.soundRuleStats.collectAsState()
     val blacklist by viewModel.blacklistWords.collectAsState()
     var showBlacklistDialog by remember { mutableStateOf(false) }
 
@@ -130,6 +133,21 @@ fun MoreHubScreen(
                 title = "特殊文体识别规则",
                 subtitle = "第一人称“我”、系统面板、心理独白与转述隔离",
                 onClick = onOpenTextRules
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            val sfxSummary = if (settings.enableSoundEffects) {
+                "音效${if (soundRuleStats.audioAssetsCount > 0) "(${soundRuleStats.audioAssetsCount}个)" else "已开"}"
+            } else {
+                "音效已关"
+            }
+            val prosodySummary = if (settings.enableProsodyProtection) "断句保护开启" else "断句保护关闭"
+            BentoMenuItemRow(
+                icon = Icons.Default.GraphicEq,
+                iconTint = palette.statusGreen,
+                iconBg = palette.statusGreenBg,
+                title = "音效与朗读规则",
+                subtitle = "$sfxSummary · 多音词/日期金额 · $prosodySummary",
+                onClick = onOpenSoundRules
             )
         }
 

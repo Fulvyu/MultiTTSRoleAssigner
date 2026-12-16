@@ -43,12 +43,26 @@ class ProxyDiagnosticsTracker {
             VoiceSwitchStatus.SILENT_FALLBACK -> 1L
             else -> 0L
         }
+        val sfxInc = when (outcome.status) {
+            VoiceSwitchStatus.LOCAL_SOUND_EFFECT,
+            VoiceSwitchStatus.MULTITTS_SOUND_EFFECT -> 1L
+            else -> 0L
+        }
         _state.update { cur ->
             cur.copy(
                 lastVoiceAction = outcome.detail,
                 voiceSwitchHits = cur.voiceSwitchHits + hitInc,
-                voiceSwitchFallbacks = cur.voiceSwitchFallbacks + fallbackInc
+                voiceSwitchFallbacks = cur.voiceSwitchFallbacks + fallbackInc,
+                soundEffectHits = cur.soundEffectHits + sfxInc
             )
+        }
+    }
+
+    fun recordParagraphSoundEffects(effectNames: List<String>) {
+        val cleaned = effectNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleaned.isEmpty()) return
+        _state.update { cur ->
+            cur.copy(lastSoundEffects = cleaned.take(4).joinToString("、"))
         }
     }
 

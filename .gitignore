@@ -21,6 +21,9 @@ release/
 # 97.7 MB 中文 BERT-base ONNX 模型权重（克隆后请运行 tools/download_bert_ner.py 自动获取）
 app/src/main/assets/ner/model.int8.onnx
 
+# 31.2 MB 本地打包音效素材包不入 Git，仅构建 APK 时自动内置
+app/src/main/assets/presets/audios_engine_pack.zip
+
 # Python / 系统临时文件
 __pycache__/
 *.py[cod]

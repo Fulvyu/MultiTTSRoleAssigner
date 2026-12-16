@@ -9,8 +9,6 @@ import android.speech.tts.SynthesisRequest
 import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import com.multitts.assigner.MultiTtsApp
-import com.multitts.assigner.proxy.compat.DownstreamMode
-import com.multitts.assigner.proxy.compat.SegmentType
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -67,28 +65,14 @@ class ProxyTtsService : TextToSpeechService() {
                 settings = settings,
                 recordToLiveLog = true
             )
-            val chunks = ArrayList<ByteArray>(decisions.size)
-            for (dec in decisions) {
-                val isNar = dec.segment.type == SegmentType.NARRATION
-                val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
-                    app.coordinator.roleRegistry.findAnchorTagForSpeaker(resolvedBook, dec.speakerKey)
-                } else {
-                    null
-                }
-                val outcome = app.downstreamClient.synthesizeSegmentWithDiagnostics(
-                    text = dec.segment.text,
-                    voiceId = dec.assignedVoiceId,
-                    voiceCode = dec.assignedVoiceCode,
-                    voiceDisplayName = dec.assignedVoiceName,
-                    isNarration = isNar,
-                    speed = normalizedSpeed,
-                    settings = settings,
-                    fallbackAnchorTag = anchorTag
-                )
-                app.diagnostics.recordSynthesisOutcome(outcome)
-                chunks.add(outcome.wavBytes)
-            }
-            WavAudioUtils.mergeWavs(chunks, settings.pauseBetweenRolesMs)
+            app.downstreamClient.synthesizeDecisionsWav(
+                decisions = decisions,
+                bookKey = resolvedBook,
+                speed = normalizedSpeed,
+                settings = settings,
+                roleRegistry = app.coordinator.roleRegistry,
+                diagnostics = app.diagnostics
+            ).wavBytes
         }
 
         val pcm = WavAudioUtils.parseWavOrNull(mergedWav)

@@ -23,12 +23,16 @@ object TextSegmenter {
     )
 
     private val NON_THOUGHT_BRACKET = Regex("""^[\d\s\-./~:：年月日第章回卷节集psPS]+$""")
+    private val SOUND_CUE_INNER = Regex("""^[^()\r\n]{1,18}(?:音效|单元)$""")
+    private val THOUGHT_CONTEXT_VERBS = listOf("想", "暗道", "心道", "心想", "暗忖", "琢磨", "默念", "心里", "心中", "脑海", "自忖")
+    private val SPEECH_CUE_VERBS = listOf("：", ":", "说", "道", "问", "喊", "叫", "骂", "笑", "答", "低声", "冷笑", "开口", "轻声", "怒道", "叹", "嘀咕", "念叨")
 
     fun segmentParagraph(
         paragraph: String,
         enableSystemVoice: Boolean = true,
         enableThoughtAttribution: Boolean = true,
-        enableNestedQuoteIsolation: Boolean = true
+        enableNestedQuoteIsolation: Boolean = true,
+        enableProsodyProtection: Boolean = true
     ): List<UtteranceSegment> {
         if (paragraph.isBlank()) return emptyList()
 
@@ -40,12 +44,31 @@ object TextSegmenter {
         while (i < n) {
             val ch = paragraph[i]
 
+            // 0. 优先识别 Audios 音效咒语标识，例如 (古门开音效) / (咳单元)
+            if (ch == '(') {
+                val closeParen = paragraph.indexOf(')', i + 1)
+                if (closeParen > i + 2 && closeParen - i <= 22) {
+                    val innerCue = paragraph.substring(i + 1, closeParen)
+                    if (SOUND_CUE_INNER.matches(innerCue)) {
+                        val rawCue = paragraph.substring(i, closeParen + 1)
+                        spans.add(RawSpan(SegmentType.SOUND_EFFECT, rawCue, rawCue, i, closeParen + 1))
+                        i = closeParen + 1
+                        continue
+                    }
+                }
+            }
+
             // 1. 优先识别双引号对白（“...” / 「...」 / "..."）
             if (isDialogueOpenQuote(ch, paragraph, i)) {
                 val closeChar = matchingDialogueClose(ch)
                 val endIdx = findMatchingDialogueClose(paragraph, i + 1, ch, closeChar, enableNestedQuoteIsolation)
                 if (endIdx > i) {
                     val inner = paragraph.substring(i + 1, endIdx)
+                    if (enableProsodyProtection && isNonDialogueShortOrOnomatopoeiaQuote(inner, paragraph, i, endIdx)) {
+                        // 行中短词强调（如一个“摄像头”正对着）不切分成独立对白，防止断句异常
+                        i++
+                        continue
+                    }
                     if (inner.isNotBlank()) {
                         spans.add(RawSpan(SegmentType.DIALOGUE, inner, paragraph.substring(i, endIdx + 1), i, endIdx + 1))
                     }
@@ -99,7 +122,7 @@ object TextSegmenter {
                 val endIdx = paragraph.indexOf(closeChar, i + 1)
                 if (endIdx > i + 1) {
                     val inner = paragraph.substring(i + 1, endIdx).trim()
-                    if (isLikelyThought(ch, inner, paragraph, i, endIdx)) {
+                    if (isLikelyThought(ch, inner, paragraph, i, endIdx, enableProsodyProtection)) {
                         spans.add(RawSpan(SegmentType.THOUGHT, inner, paragraph.substring(i, endIdx + 1), i, endIdx + 1))
                         i = endIdx + 1
                         continue
@@ -111,18 +134,17 @@ object TextSegmenter {
         }
 
         // 将中间的旁白切片补全为有序列表，并标注同段相邻对白组 ID
-        val result = ArrayList<UtteranceSegment>(spans.size * 2 + 1)
+        val rawMerged = ArrayList<UtteranceSegment>(spans.size * 2 + 1)
         var cursor = 0
         var lastDialogueSegIndex = -1
-        var currentAdjacentGroup = -1
 
         for (sp in spans) {
             if (sp.start > cursor) {
                 val nar = paragraph.substring(cursor, sp.start)
                 if (nar.isNotBlank()) {
-                    result.add(
+                    rawMerged.add(
                         UtteranceSegment(
-                            indexInParagraph = result.size,
+                            indexInParagraph = rawMerged.size,
                             type = SegmentType.NARRATION,
                             text = nar.trim(),
                             rawText = nar,
@@ -137,24 +159,24 @@ object TextSegmenter {
             var adjGroup = -1
             if (sp.type == SegmentType.DIALOGUE) {
                 if (lastDialogueSegIndex >= 0) {
-                    val prev = result[lastDialogueSegIndex]
+                    val prev = rawMerged[lastDialogueSegIndex]
                     if (paragraph.substring(prev.endOffset, sp.start).isBlank()) {
                         if (prev.adjacentGroupId >= 0) {
                             adjGroup = prev.adjacentGroupId
                         } else {
                             groupCounter++
                             adjGroup = groupCounter
-                            result[lastDialogueSegIndex] = prev.copy(adjacentGroupId = adjGroup)
+                            rawMerged[lastDialogueSegIndex] = prev.copy(adjacentGroupId = adjGroup)
                         }
                     }
                 }
-            } else {
+            } else if (sp.type != SegmentType.SOUND_EFFECT) {
                 lastDialogueSegIndex = -1
             }
 
-            result.add(
+            rawMerged.add(
                 UtteranceSegment(
-                    indexInParagraph = result.size,
+                    indexInParagraph = rawMerged.size,
                     type = sp.type,
                     text = sp.text.trim(),
                     rawText = sp.rawText,
@@ -164,7 +186,7 @@ object TextSegmenter {
                 )
             )
             if (sp.type == SegmentType.DIALOGUE) {
-                lastDialogueSegIndex = result.lastIndex
+                lastDialogueSegIndex = rawMerged.lastIndex
             }
             cursor = sp.end
         }
@@ -172,9 +194,9 @@ object TextSegmenter {
         if (cursor < n) {
             val tail = paragraph.substring(cursor)
             if (tail.isNotBlank()) {
-                result.add(
+                rawMerged.add(
                     UtteranceSegment(
-                        indexInParagraph = result.size,
+                        indexInParagraph = rawMerged.size,
                         type = SegmentType.NARRATION,
                         text = tail.trim(),
                         rawText = tail,
@@ -184,7 +206,83 @@ object TextSegmenter {
                 )
             }
         }
-        return result
+
+        // 若对话/旁白/独白内部残留了音效咒语（如嵌套在对话里的拟声单元），将其二次拆出为独立 SOUND_EFFECT
+        val finalOut = ArrayList<UtteranceSegment>(rawMerged.size + 2)
+        for (seg in rawMerged) {
+            if (seg.type == SegmentType.SOUND_EFFECT || !seg.text.contains("音效)") && !seg.text.contains("单元)")) {
+                finalOut.add(seg.copy(indexInParagraph = finalOut.size))
+                continue
+            }
+            splitEmbeddedSoundCues(seg, finalOut)
+        }
+        return finalOut
+    }
+
+    private fun splitEmbeddedSoundCues(seg: UtteranceSegment, out: MutableList<UtteranceSegment>) {
+        val text = seg.text
+        var pos = 0
+        var i = 0
+        while (i < text.length) {
+            if (text[i] == '(') {
+                val close = text.indexOf(')', i + 1)
+                if (close > i + 2 && close - i <= 22) {
+                    val inner = text.substring(i + 1, close)
+                    if (SOUND_CUE_INNER.matches(inner)) {
+                        if (i > pos) {
+                            val before = text.substring(pos, i).trim()
+                            if (before.isNotEmpty()) {
+                                out.add(seg.copy(indexInParagraph = out.size, text = before, adjacentGroupId = seg.adjacentGroupId))
+                            }
+                        }
+                        val cue = text.substring(i, close + 1)
+                        out.add(
+                            UtteranceSegment(
+                                indexInParagraph = out.size,
+                                type = SegmentType.SOUND_EFFECT,
+                                text = cue,
+                                rawText = cue,
+                                startOffset = seg.startOffset + i,
+                                endOffset = seg.startOffset + close + 1
+                            )
+                        )
+                        pos = close + 1
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            i++
+        }
+        if (pos < text.length) {
+            val tail = text.substring(pos).trim()
+            if (tail.isNotEmpty()) {
+                out.add(seg.copy(indexInParagraph = out.size, text = tail, adjacentGroupId = seg.adjacentGroupId))
+            }
+        }
+    }
+
+    private fun isNonDialogueShortOrOnomatopoeiaQuote(
+        inner: String,
+        fullParagraph: String,
+        openIdx: Int,
+        closeIdx: Int
+    ): Boolean {
+        val trimmed = inner.trim()
+        if (trimmed.isEmpty()) return true
+        // 1. 位于段首（前面仅空白）永远按正常对话切分（包含 "......" 等无语沉默对白）
+        if (fullParagraph.substring(0, openIdx).isBlank()) return false
+        // 2. 引号内含句子/省略标点则属于正常对话或语气表现
+        val hasSentencePunct = trimmed.any { it in charArrayOf('。', '！', '？', '!', '?', '…', '，', ',', '.', '；', ';') }
+        if (hasSentencePunct || trimmed.length > 6) return false
+        // 3. 引号前后若有说话提示词，则属于对话（例如 他说“好”）
+        val beforeWindow = fullParagraph.substring(maxOf(0, openIdx - 8), openIdx)
+        if (SPEECH_CUE_VERBS.any { beforeWindow.contains(it) }) return false
+        val afterWindow = fullParagraph.substring(minOf(fullParagraph.length, closeIdx + 1), minOf(fullParagraph.length, closeIdx + 7))
+        if (SPEECH_CUE_VERBS.any { afterWindow.contains(it) }) return false
+        // 4. 引号前紧接普通叙事汉字（非标点、非空白）的纯短词属于句中强调词（例如 一个“摄像头”正对着）
+        val prevCh = fullParagraph[openIdx - 1]
+        return prevCh in '\u4E00'..'\u9FFF' || prevCh.isLetterOrDigit()
     }
 
     private fun isDialogueOpenQuote(ch: Char, text: String, idx: Int): Boolean {
@@ -242,12 +340,20 @@ object TextSegmenter {
         inner: String,
         fullParagraph: String,
         start: Int,
-        end: Int
+        end: Int,
+        enableProsodyProtection: Boolean
     ): Boolean {
         if (inner.length < 3) return false
         if (inner in THOUGHT_EXCLUDE_EXACT) return false
         if (NON_THOUGHT_BRACKET.matches(inner)) return false
-        if (openChar == '‘') return true
+        if (openChar == '‘') {
+            if (!enableProsodyProtection) return true
+            // 收紧单引号心理独白识别，防止 ‘摄像头’/‘扫描仪’/‘真香’ 等强调短词被拆成心理独白
+            val hasPunct = inner.any { it in charArrayOf('？', '！', '。', '…', '，', '?', '!') }
+            val beforeCtx = fullParagraph.substring(maxOf(0, start - 8), start)
+            val hasThoughtVerb = THOUGHT_CONTEXT_VERBS.any { beforeCtx.contains(it) }
+            return hasPunct || inner.length >= 7 || hasThoughtVerb
+        }
         // 括号场景过滤典型注释：如 "注：..."、"PS：..."、纯英文字母注解
         if (inner.startsWith("注") || inner.startsWith("译") || inner.startsWith("ps", ignoreCase = true)) {
             return false
