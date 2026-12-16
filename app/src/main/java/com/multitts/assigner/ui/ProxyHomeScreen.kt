@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoIconSegmentedBar
@@ -91,6 +92,7 @@ fun ProxyHomeScreen(
     val statusMsg by viewModel.statusMessage.collectAsState()
     val roles by viewModel.roles.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
+    val diagnostics by viewModel.diagnostics.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
     val isAuditioning by viewModel.isAuditioning.collectAsState()
 
@@ -123,8 +125,13 @@ fun ProxyHomeScreen(
     }
 
     val difficultLogs = remember(logs) { logs.filter { it.isDifficultCase } }
+    val driverReady = when (settings.downstreamMode) {
+        DownstreamMode.HTTP_FORWARDER -> probe?.forwarderOnline == true
+        DownstreamMode.DIRECT_ANDROID_TTS, DownstreamMode.ANCHOR_COMPAT ->
+            probe?.systemMultiTtsInstalled == true || probe?.forwarderOnline == true
+    }
     val step1Ready = activeBook != null || roles.isNotEmpty()
-    val step2Ready = (probe?.forwarderOnline == true) && settings.legadoImportedOnce
+    val step2Ready = driverReady && settings.legadoImportedOnce
     val step3Ready = settings.auditionVerifiedOnce
     val showGuide = !settings.onboardingDismissed && !(step1Ready && step2Ready && step3Ready)
 
@@ -303,15 +310,24 @@ fun ProxyHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        StepIndicatorDot(done = step2Ready)
-                        Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StepIndicatorDot(done = step2Ready)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "2. 导入并在阅读中选中本代理",
+                                fontSize = 13.sp,
+                                color = palette.textPrimary
+                            )
+                        }
                         Text(
-                            text = "2. 打开 MultiTTS 转发 并导入阅读",
-                            fontSize = 13.sp,
-                            color = palette.textPrimary
+                            text = "点「导阅读」后，需在阅读 MD3「朗读设置→朗读引擎」手动切换为本应用，并关闭阅读自带多角色",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.padding(start = 24.dp, top = 2.dp)
                         )
                     }
+                    Spacer(Modifier.width(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         MiniActionPill("开MultiTTS") { viewModel.openOriginalMultiTts(context) }
                         MiniActionPill("导阅读") { viewModel.launchLegadoImport(context) }
@@ -538,7 +554,34 @@ fun ProxyHomeScreen(
                 )
             }
 
-            val forwarderOk = probe?.forwarderOnline == true
+            val (driverTitle, driverSubtitle) = when (settings.downstreamMode) {
+                DownstreamMode.DIRECT_ANDROID_TTS -> {
+                    if (probe?.systemMultiTtsInstalled == true) {
+                        val sub = if ((probe?.androidTtsVoiceCount ?: 0) > 0) {
+                            "逐句切音 (${probe?.androidTtsVoiceCount}音色)"
+                        } else {
+                            "直控 MultiTTS 切音"
+                        }
+                        "直控 MultiTTS" to sub
+                    } else {
+                        "未装 MultiTTS" to "请安装原版 MultiTTS"
+                    }
+                }
+                DownstreamMode.HTTP_FORWARDER -> {
+                    if (probe?.forwarderOnline == true) {
+                        "转发服务已连" to "HTTP 8774 通道 · 点此设置"
+                    } else {
+                        "待连接转发" to "建议改用直控 MultiTTS"
+                    }
+                }
+                DownstreamMode.ANCHOR_COMPAT -> {
+                    if (probe?.systemMultiTtsInstalled == true) {
+                        "锚点兼容模式" to "零宽锚点切音 · 点此设置"
+                    } else {
+                        "未装 MultiTTS" to "请安装原版 MultiTTS"
+                    }
+                }
+            }
             BentoCard(
                 modifier = Modifier.weight(1f),
                 onClick = onOpenAdvanced,
@@ -557,18 +600,18 @@ fun ProxyHomeScreen(
                         modifier = Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(if (forwarderOk) palette.statusGreen else palette.amber)
+                            .background(if (driverReady) palette.statusGreen else palette.amber)
                     )
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = if (forwarderOk) "MultiTTS 已连" else "待连接转发",
+                    text = driverTitle,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
                 Text(
-                    text = if (forwarderOk) "转发服务在线 · 点此设置" else "需在 MultiTTS 开转发",
+                    text = driverSubtitle,
                     fontSize = 12.sp,
                     color = palette.textSecondary,
                     maxLines = 1,
@@ -600,6 +643,42 @@ fun ProxyHomeScreen(
                     Text("全部", fontSize = 12.sp, color = palette.accent)
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
                 }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            // 实时链路诊断条
+            val diagBg = when {
+                diagnostics.serverError != null || diagnostics.lastError != null -> palette.dangerSoft
+                diagnostics.totalRequests > 0L -> palette.statusGreenBg
+                else -> palette.nestedTile
+            }
+            val diagTextColor = when {
+                diagnostics.serverError != null || diagnostics.lastError != null -> palette.danger
+                diagnostics.totalRequests > 0L -> palette.statusGreen
+                else -> palette.textSecondary
+            }
+            val diagText = when {
+                diagnostics.serverError != null -> "服务异常：${diagnostics.serverError}"
+                diagnostics.lastError != null -> "请求异常：${diagnostics.lastError}"
+                diagnostics.totalRequests == 0L ->
+                    "已收请求 0 次 · 若听书无记录，请在阅读 MD3「朗读设置→朗读引擎」选中本代理"
+                else ->
+                    "已收 ${diagnostics.totalRequests} 次 (${diagnostics.lastChannel}) · 切音命中 ${diagnostics.voiceSwitchHits} / 回落 ${diagnostics.voiceSwitchFallbacks}"
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(diagBg)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = diagText,
+                    fontSize = 11.sp,
+                    color = diagTextColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             Spacer(Modifier.height(10.dp))
 

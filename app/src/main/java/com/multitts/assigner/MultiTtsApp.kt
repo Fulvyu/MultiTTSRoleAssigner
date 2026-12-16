@@ -12,6 +12,7 @@ import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
 import com.multitts.assigner.proxy.bridge.MultiTtsDownstreamClient
+import com.multitts.assigner.proxy.bridge.ProxyDiagnosticsTracker
 import com.multitts.assigner.proxy.compat.VoicePackCodec
 import com.multitts.assigner.proxy.data.ProxySettingsStore
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
@@ -78,12 +79,16 @@ class MultiTtsApp : Application() {
         }
     }
 
+    val diagnostics: ProxyDiagnosticsTracker by lazy {
+        ProxyDiagnosticsTracker()
+    }
+
     val downstreamClient: MultiTtsDownstreamClient by lazy {
         MultiTtsDownstreamClient(applicationContext)
     }
 
     val httpServer: LegadoHttpTtsServer by lazy {
-        LegadoHttpTtsServer(coordinator, downstreamClient) { proxySettingsStore.currentSettings() }
+        LegadoHttpTtsServer(coordinator, downstreamClient, diagnostics) { proxySettingsStore.currentSettings() }
     }
 
     val proxyBridgeSync: ProxyBridgeSync by lazy {

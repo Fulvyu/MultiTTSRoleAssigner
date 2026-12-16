@@ -9,6 +9,8 @@ import android.speech.tts.SynthesisRequest
 import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import com.multitts.assigner.MultiTtsApp
+import com.multitts.assigner.proxy.compat.DownstreamMode
+import com.multitts.assigner.proxy.compat.SegmentType
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -47,26 +49,44 @@ class ProxyTtsService : TextToSpeechService() {
         }
 
         val speechRate = request.speechRate.coerceIn(25, 300)
-        val normalizedSpeed = ((speechRate / 2.0f).toInt()).coerceIn(10, 100)
+        val normalizedSpeed = ((speechRate / 2.0f).toInt()).coerceIn(20, 150)
         val settings = app.proxySettingsStore.currentSettings()
+        val rawBook = "系统TTS默认书"
+        val resolvedBook = app.coordinator.bookGroupResolver?.invoke(rawBook)?.trim()?.ifEmpty { "默认小说" } ?: rawBook
+
+        app.diagnostics.recordIncomingRequest(
+            channel = "系统 TTS 引擎",
+            bookName = resolvedBook,
+            textPreview = text
+        )
 
         val mergedWav = runBlocking {
             val decisions = app.coordinator.attributeParagraph(
-                bookName = "系统TTS默认书",
+                bookName = rawBook,
                 paragraph = text,
                 settings = settings,
                 recordToLiveLog = true
             )
             val chunks = ArrayList<ByteArray>(decisions.size)
             for (dec in decisions) {
-                chunks.add(
-                    app.downstreamClient.synthesizeSegmentWav(
-                        text = dec.segment.text,
-                        voiceCode = dec.assignedVoiceId,
-                        speed = normalizedSpeed,
-                        settings = settings
-                    )
+                val isNar = dec.segment.type == SegmentType.NARRATION
+                val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                    app.coordinator.roleRegistry.findAnchorTagForSpeaker(resolvedBook, dec.speakerKey)
+                } else {
+                    null
+                }
+                val outcome = app.downstreamClient.synthesizeSegmentWithDiagnostics(
+                    text = dec.segment.text,
+                    voiceId = dec.assignedVoiceId,
+                    voiceCode = dec.assignedVoiceCode,
+                    voiceDisplayName = dec.assignedVoiceName,
+                    isNarration = isNar,
+                    speed = normalizedSpeed,
+                    settings = settings,
+                    fallbackAnchorTag = anchorTag
                 )
+                app.diagnostics.recordSynthesisOutcome(outcome)
+                chunks.add(outcome.wavBytes)
             }
             WavAudioUtils.mergeWavs(chunks, settings.pauseBetweenRolesMs)
         }

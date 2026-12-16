@@ -239,9 +239,12 @@ class RoleRegistry(
             pickVoiceForCharacter(bookGroup, canonical, inferredGender, inferredAge, settings)
         }
 
-        val resolvedSpeakerId = chosenVoice?.effectiveVoiceKey()
+        val resolvedSpeakerId = chosenVoice?.id
             ?: bucketSpeaker?.speakerId
             ?: if (inferredGender == Gender.FEMALE) settings.defaultFemaleSpeakerId else settings.defaultMaleSpeakerId
+        val resolvedSpeakerCode = chosenVoice?.effectiveVoiceKey()
+            ?: bucketSpeaker?.speakerId
+            ?: resolvedSpeakerId
         val resolvedSpeakerName = chosenVoice?.speakerName
             ?: bucketSpeaker?.speakerName?.takeIf { it.isNotBlank() }
             ?: "自动分配"
@@ -267,7 +270,7 @@ class RoleRegistry(
             speakerKey = canonical,
             displayName = canonical,
             voiceId = chosenVoice?.id ?: newEntry.speakerId,
-            voiceCode = resolvedSpeakerId,
+            voiceCode = resolvedSpeakerCode,
             voiceDisplayName = newEntry.speakerName,
             gender = inferredGender
         )
@@ -304,7 +307,7 @@ class RoleRegistry(
         val map = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
         val prev = map[canonical] ?: RoleEntry(name = canonical, group = bookGroup, isDynamic = true)
         val updated = prev.copy(
-            speakerId = voice.effectiveVoiceKey(),
+            speakerId = voice.id,
             speakerName = voice.speakerName,
             gender = voice.gender,
             isLocked = true
@@ -312,6 +315,16 @@ class RoleRegistry(
         map[canonical] = updated
         rebuildAliasIndex(bookGroup)
         onRolePersisted?.invoke(updated)
+    }
+
+    /** 查找角色对应的零宽隐形锚点标签（与 RolesZipCodec.buildAnchorCompatPair 下标一一对应） */
+    @Synchronized
+    fun findAnchorTagForSpeaker(bookGroup: String, speakerKey: String): String? {
+        if (speakerKey == SpecialRoles.NARRATOR_KEY) return null
+        val canonical = if (speakerKey.startsWith("__")) speakerKey else canonicalizeName(bookGroup, speakerKey)
+        val roles = getRolesForBook(bookGroup).filter { it.speakerId.isNotBlank() && it.name.isNotBlank() }
+        val idx = roles.indexOfFirst { it.name == canonical }
+        return if (idx >= 0) RolesZipCodec.anchorTagForIndex(idx + 1) else null
     }
 
     /** 人工纠错：将 wrongName 合并为 targetRoleName 的别名 */
@@ -382,8 +395,11 @@ class RoleRegistry(
     ): VoiceSpeaker? {
         val usedIds = bookRoles[bookGroup]?.values?.map { it.speakerId }?.toHashSet().orEmpty()
         val reservedIds = setOf(
+            findVoice(settings.narratorSpeakerId)?.id ?: settings.narratorSpeakerId,
             findVoice(settings.narratorSpeakerId)?.effectiveVoiceKey() ?: settings.narratorSpeakerId,
+            findVoice(settings.protagonistSpeakerId)?.id ?: settings.protagonistSpeakerId,
             findVoice(settings.protagonistSpeakerId)?.effectiveVoiceKey() ?: settings.protagonistSpeakerId,
+            findVoice(settings.systemSpeakerId)?.id ?: settings.systemSpeakerId,
             findVoice(settings.systemSpeakerId)?.effectiveVoiceKey() ?: settings.systemSpeakerId
         )
 

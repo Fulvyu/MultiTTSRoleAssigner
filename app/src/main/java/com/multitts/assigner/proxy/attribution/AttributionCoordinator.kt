@@ -120,7 +120,7 @@ class AttributionCoordinator(
                 segment = smRes.segment,
                 speakerKey = resolvedVoice.speakerKey,
                 speakerDisplayName = resolvedVoice.displayName,
-                assignedVoiceId = resolvedVoice.voiceCode,
+                assignedVoiceId = resolvedVoice.voiceId,
                 assignedVoiceName = resolvedVoice.voiceDisplayName,
                 gender = resolvedVoice.gender,
                 confidence = finalConfidence,
@@ -128,7 +128,8 @@ class AttributionCoordinator(
                 reason = finalReason,
                 isAmbiguous = isAmbiguous,
                 latencyMs = cost,
-                candidateScores = smRes.candidateScores
+                candidateScores = smRes.candidateScores,
+                assignedVoiceCode = resolvedVoice.voiceCode
             )
             decisions.add(dec)
 
@@ -145,7 +146,7 @@ class AttributionCoordinator(
                         contextSnippet = paragraph.take(110),
                         speakerName = resolvedVoice.displayName,
                         speakerKey = resolvedVoice.speakerKey,
-                        assignedVoiceId = resolvedVoice.voiceCode,
+                        assignedVoiceId = resolvedVoice.voiceId,
                         assignedVoiceName = resolvedVoice.voiceDisplayName,
                         confidence = finalConfidence,
                         tierUsed = finalTier,

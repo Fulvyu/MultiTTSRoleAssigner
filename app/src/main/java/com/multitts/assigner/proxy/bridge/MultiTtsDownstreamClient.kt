@@ -4,11 +4,13 @@ import android.content.Context
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.Gender
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.VoicePackCodec
-import com.multitts.assigner.proxy.compat.VoicePool
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.VoiceTier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +28,7 @@ import okhttp3.Request
 import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -35,14 +38,37 @@ data class DownstreamProbeResult(
     val systemMultiTtsInstalled: Boolean,
     val discoveredVoicesCount: Int,
     val activeChannelName: String,
-    val message: String
+    val message: String,
+    val androidMultiTtsReady: Boolean = false,
+    val androidTtsVoiceCount: Int = 0,
+    val sampleVoiceNames: List<String> = emptyList()
+)
+
+data class SynthesisOutcome(
+    val wavBytes: ByteArray,
+    val status: VoiceSwitchStatus,
+    val detail: String
+)
+
+data class SelfDiagnosticReport(
+    val multiTtsInstalled: Boolean,
+    val ttsInitOk: Boolean,
+    val enumeratedVoiceCount: Int,
+    val sampleVoiceNames: List<String>,
+    val voiceTests: List<String>,
+    val forwarderOnline: Boolean,
+    val summary: String
 )
 
 /**
- * 下游原版 MultiTTS 双通道发声客户端：
- *   1. 主通道：直连原版 MultiTTS 本地转发服务 (默认 127.0.0.1:8774)，串行精确指定发音人合成 WAV 并回传；
- *   2. 兜底通道：若当前 MultiTTS 版本无转发服务，自动切回 Android TextToSpeech(org.nobody.multitts) synthesizeToFile，
- *      可选携带隐形锚点标签，确保无转发器设备也能用上智能归属与原版离线语音包。
+ * 下游原版 MultiTTS (org.nobody.multitts) 驱动客户端：
+ *   1. DIRECT_ANDROID_TTS（默认推荐）：通过 Android TextToSpeech 绑定 org.nobody.multitts，
+ *      采用「独立旁白句柄 + 专用角色切音句柄」双实例机制：
+ *      - 旁白从不调用 setVoice(...)，100% 跟随原版 MultiTTS 当前主发音人；
+ *      - 对话/主角/系统优先按完整 voiceId（如 bytedance_BV119_24k）匹配 tts.voices 并调 setVoice；
+ *      - 若 MultiTTS 音色过多导致 Binder 枚举超限返回空表，自动直构 Voice(voiceId, ...) 调用 setVoice；
+ *   2. HTTP_FORWARDER：兼容第三方或支持 ?voice= 参数的本地 HTTP 转发服务 (/forward)，失败时降级直控切音；
+ *   3. ANCHOR_COMPAT：针对老版无 setVoice 的 MultiTTS，注入零宽锚点标签配合 roles.yaml 触发角色切音。
  */
 class MultiTtsDownstreamClient(
     private val context: Context?
@@ -54,33 +80,89 @@ class MultiTtsDownstreamClient(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val synthMutex = Mutex()
-    private var androidTts: TextToSpeech? = null
-    private var ttsReady: CompletableDeferred<Boolean>? = null
+
+    // 独立旁白句柄：绝不调用 setVoice(...)，保证跟随原版 MultiTTS 当前主发音人
+    private var narratorTts: TextToSpeech? = null
+    private var narratorReady: CompletableDeferred<Boolean>? = null
+
+    // 专用角色切音句柄：只用于 setVoice(...) 切换指定角色/系统/主角音色
+    private var roleTts: TextToSpeech? = null
+    private var roleReady: CompletableDeferred<Boolean>? = null
+    private var defaultVoiceSnapshot: Voice? = null
+    private var cachedRoleVoices: Set<Voice>? = null
+    private var lastRoleVoiceApplied: String? = null
 
     suspend fun probeStatus(settings: ProxySettings): DownstreamProbeResult = withContext(Dispatchers.IO) {
         val baseUrl = "http://${settings.downstreamHost}:${settings.downstreamPort}"
         val voices = fetchForwarderVoices(baseUrl)
-        val forwarderOk = voices != null || checkSimpleReachable(baseUrl)
+        val forwarderSynthOk = voices != null || probeForwarderEndpoint(baseUrl)
         val hasPkg = isMultiTtsInstalled()
 
-        val channel = when {
-            settings.useDownstreamForwarder && forwarderOk -> "MultiTTS 本地转发器直连 (精确音色)"
-            hasPkg -> "Android TTS 桥接兜底 (org.nobody.multitts)"
-            else -> "未检测到 MultiTTS 运行"
+        var androidReady = false
+        var androidVoiceCount = 0
+        var samples = emptyList<String>()
+        if (hasPkg && context != null) {
+            synthMutex.withLock {
+                val roleInst = ensureRoleTts(context)
+                androidReady = roleInst != null
+                if (roleInst != null) {
+                    val catalog = getOrFetchVoiceCatalog(roleInst)
+                    androidVoiceCount = catalog.size
+                    samples = catalog.take(5).map { it.name }
+                }
+            }
         }
+
+        val effectiveMode = resolveEffectiveMode(settings)
+        val channel = when {
+            effectiveMode == DownstreamMode.HTTP_FORWARDER && forwarderSynthOk ->
+                "HTTP 转发服务 (${settings.downstreamHost}:${settings.downstreamPort})"
+            effectiveMode == DownstreamMode.ANCHOR_COMPAT && hasPkg ->
+                "隐形锚点兼容模式 (org.nobody.multitts)"
+            hasPkg ->
+                "直控原版 MultiTTS (逐句 setVoice 切音)"
+            forwarderSynthOk ->
+                "HTTP 转发服务 (${settings.downstreamHost}:${settings.downstreamPort})"
+            else ->
+                "未检测到原版 MultiTTS (org.nobody.multitts)"
+        }
+
         val msg = when {
-            forwarderOk -> "已连接 MultiTTS 转发服务 ($baseUrl)，读取到 ${voices?.size ?: 0} 个发音人"
-            hasPkg -> "未探测到 ${settings.downstreamPort} 转发端口；建议在 MultiTTS 左上角菜单开启【转发】，或使用系统 TTS 桥接兜底"
-            else -> "本机尚未启动 MultiTTS 转发器且未检测到 org.nobody.multitts"
+            effectiveMode == DownstreamMode.DIRECT_ANDROID_TTS && hasPkg -> {
+                if (androidReady) {
+                    val countDesc = if (androidVoiceCount > 0) "枚举到 $androidVoiceCount 个真实音色" else "音色表较大将直构 voiceId 切音"
+                    "直控原版 MultiTTS 已就绪（$countDesc）；旁白跟随 MultiTTS 主发音人"
+                } else {
+                    "已检测到原版 MultiTTS，将在首次发声时自动唤醒直控通道"
+                }
+            }
+            effectiveMode == DownstreamMode.HTTP_FORWARDER && forwarderSynthOk ->
+                "已连接 HTTP 转发服务 ($baseUrl)，读取到 ${voices?.size ?: 0} 个发音人"
+            effectiveMode == DownstreamMode.ANCHOR_COMPAT && hasPkg ->
+                "隐形锚点兼容模式已就绪（需在 MultiTTS 导入锚点兼容包）"
+            hasPkg ->
+                "未探测到有效的 $baseUrl HTTP 转发接口；已可切换为「直控原版 MultiTTS」"
+            else ->
+                "本机未安装原版 MultiTTS (org.nobody.multitts) 且未开启转发器"
         }
 
         DownstreamProbeResult(
-            forwarderOnline = forwarderOk,
+            forwarderOnline = forwarderSynthOk,
             systemMultiTtsInstalled = hasPkg,
-            discoveredVoicesCount = voices?.size ?: 0,
+            discoveredVoicesCount = voices?.size ?: androidVoiceCount,
             activeChannelName = channel,
-            message = msg
+            message = msg,
+            androidMultiTtsReady = androidReady,
+            androidTtsVoiceCount = androidVoiceCount,
+            sampleVoiceNames = samples
         )
+    }
+
+    /** 从本机原版 MultiTTS 读取暴露给 Android TTS 的真实 Voice.name 集合 */
+    suspend fun fetchInstalledAndroidTtsVoiceIds(): Set<String> = synthMutex.withLock {
+        val ctx = context ?: return@withLock emptySet()
+        val inst = ensureRoleTts(ctx) ?: return@withLock emptySet()
+        getOrFetchVoiceCatalog(inst).mapTo(LinkedHashSet()) { it.name }
     }
 
     /** 从 MultiTTS 本地转发服务拉取当前已导入/启用的真实音色列表 */
@@ -100,41 +182,312 @@ class MultiTtsDownstreamClient(
         null
     }
 
-    /** 串行调用原版 MultiTTS 合成单条片段音频（带自动降级兜底） */
+    /** 一键自检原版 MultiTTS 切音能力，返回真实枚举数量、样本名与切音实测结果 */
+    suspend fun runSelfDiagnostic(
+        testVoices: List<Pair<String, String>>,
+        settings: ProxySettings
+    ): SelfDiagnosticReport = synthMutex.withLock {
+        val hasPkg = isMultiTtsInstalled()
+        val baseUrl = "http://${settings.downstreamHost}:${settings.downstreamPort}"
+        val forwarderOk = withContext(Dispatchers.IO) { probeForwarderEndpoint(baseUrl) }
+        val ctx = context
+        if (!hasPkg || ctx == null) {
+            return@withLock SelfDiagnosticReport(
+                multiTtsInstalled = hasPkg,
+                ttsInitOk = false,
+                enumeratedVoiceCount = 0,
+                sampleVoiceNames = emptyList(),
+                voiceTests = emptyList(),
+                forwarderOnline = forwarderOk,
+                summary = if (!hasPkg) "未检测到原版 MultiTTS (org.nobody.multitts)" else "无应用上下文"
+            )
+        }
+
+        val roleInst = ensureRoleTts(ctx)
+        if (roleInst == null) {
+            return@withLock SelfDiagnosticReport(
+                multiTtsInstalled = true,
+                ttsInitOk = false,
+                enumeratedVoiceCount = 0,
+                sampleVoiceNames = emptyList(),
+                voiceTests = emptyList(),
+                forwarderOnline = forwarderOk,
+                summary = "绑定 org.nobody.multitts 初始化失败或超时，请先手动打开一次原版 MultiTTS 并授予后台权限"
+            )
+        }
+
+        val catalog = getOrFetchVoiceCatalog(roleInst)
+        val samples = catalog.take(6).map { it.name }
+        val results = ArrayList<String>()
+
+        // 测试旁白默认句柄
+        val narInst = ensureNarratorTts(ctx)
+        val narBytes = if (narInst != null) {
+            synthesizeOnInstance(narInst, "旁白测试。", 50)?.size ?: 0
+        } else 0
+        results.add("默认旁白句柄：${if (narBytes > 44) "成功 (${narBytes}B)" else "未出声"}")
+
+        for ((voiceId, voiceCode) in testVoices.take(2)) {
+            if (voiceId.isBlank() && voiceCode.isBlank()) continue
+            val (status, detail) = applyVoiceOnRoleTts(roleInst, voiceId, voiceCode, "")
+            val wavSize = if (status == VoiceSwitchStatus.CATALOG_MATCH || status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK) {
+                synthesizeOnInstance(roleInst, "角色切音测试。", 50)?.size ?: 0
+            } else 0
+            results.add("$voiceId -> $detail${if (wavSize > 44) " · 产出 ${wavSize}B" else ""}")
+        }
+
+        val catalogNote = if (catalog.isNotEmpty()) {
+            "枚举到 ${catalog.size} 个系统音色（样本：${samples.take(3).joinToString(", ")}）"
+        } else {
+            "tts.voices 返回空（常见于 MultiTTS 音色过多触发 Binder 上限），已自动使用直构 Voice 切音"
+        }
+        SelfDiagnosticReport(
+            multiTtsInstalled = true,
+            ttsInitOk = true,
+            enumeratedVoiceCount = catalog.size,
+            sampleVoiceNames = samples,
+            voiceTests = results,
+            forwarderOnline = forwarderOk,
+            summary = "org.nobody.multitts 已连接：$catalogNote"
+        )
+    }
+
+    /** 兼容旧调用方的简化入口 */
     suspend fun synthesizeSegmentWav(
         text: String,
         voiceCode: String,
         speed: Int,
         settings: ProxySettings,
-        fallbackAnchorTag: String? = null
-    ): ByteArray = synthMutex.withLock {
-        if (text.isBlank()) return@withLock WavAudioUtils.buildSilentWav(24000, 60)
+        fallbackAnchorTag: String? = null,
+        voiceId: String = voiceCode,
+        voiceDisplayName: String = "",
+        isNarration: Boolean = false
+    ): ByteArray {
+        return synthesizeSegmentWithDiagnostics(
+            text = text,
+            voiceId = voiceId,
+            voiceCode = voiceCode,
+            voiceDisplayName = voiceDisplayName,
+            isNarration = isNarration,
+            speed = speed,
+            settings = settings,
+            fallbackAnchorTag = fallbackAnchorTag
+        ).wavBytes
+    }
 
-        if (settings.useDownstreamForwarder) {
-            val wav = tryForwarderSynthesize(text, voiceCode, speed, settings)
-            if (wav != null && wav.size > 44) {
-                return@withLock wav
+    /** 串行调用原版 MultiTTS 合成单条片段音频并返回切音命中状态 */
+    suspend fun synthesizeSegmentWithDiagnostics(
+        text: String,
+        voiceId: String,
+        voiceCode: String = "",
+        voiceDisplayName: String = "",
+        isNarration: Boolean = false,
+        speed: Int = 50,
+        settings: ProxySettings = ProxySettings(),
+        fallbackAnchorTag: String? = null
+    ): SynthesisOutcome = synthMutex.withLock {
+        if (text.isBlank()) {
+            return@withLock SynthesisOutcome(
+                wavBytes = WavAudioUtils.buildSilentWav(24000, 60),
+                status = VoiceSwitchStatus.NARRATOR_DEFAULT,
+                detail = "空白片段"
+            )
+        }
+
+        val mode = resolveEffectiveMode(settings)
+
+        // 1. HTTP 转发模式（仅当用户明确选用且接口返回合法 WAV 时采纳）
+        if (mode == DownstreamMode.HTTP_FORWARDER) {
+            val effectiveKey = voiceId.ifBlank { voiceCode }
+            val wav = tryForwarderSynthesize(text, effectiveKey, speed, settings)
+            if (wav != null && isValidWavBytes(wav)) {
+                return@withLock SynthesisOutcome(
+                    wavBytes = wav,
+                    status = VoiceSwitchStatus.FORWARDER_HTTP,
+                    detail = "HTTP转发(${effectiveKey})"
+                )
             }
         }
 
-        // 兜底通道：Android TextToSpeech (org.nobody.multitts)
-        val ttsText = if (!fallbackAnchorTag.isNullOrBlank()) "$fallbackAnchorTag$text" else text
-        val bridged = tryAndroidMultiTtsSynthesize(ttsText, speed)
-        if (bridged != null && bridged.size > 44) {
-            return@withLock bridged
+        // 2. 隐形锚点兼容模式（老版无 setVoice 支持的 MultiTTS）
+        if (mode == DownstreamMode.ANCHOR_COMPAT) {
+            val ctx = context
+            val narTts = if (ctx != null) ensureNarratorTts(ctx) else null
+            if (narTts != null) {
+                val payloadText = if (!isNarration && !fallbackAnchorTag.isNullOrBlank()) {
+                    "$fallbackAnchorTag“$text”"
+                } else {
+                    text
+                }
+                val wav = synthesizeOnInstance(narTts, payloadText, speed)
+                if (wav != null && wav.size > 44) {
+                    val status = if (!isNarration && !fallbackAnchorTag.isNullOrBlank()) {
+                        VoiceSwitchStatus.ANCHOR_INJECTED
+                    } else {
+                        VoiceSwitchStatus.NARRATOR_DEFAULT
+                    }
+                    return@withLock SynthesisOutcome(
+                        wavBytes = wav,
+                        status = status,
+                        detail = if (status == VoiceSwitchStatus.ANCHOR_INJECTED) "隐形锚点切音($voiceDisplayName)" else "旁白"
+                    )
+                }
+            }
         }
 
-        WavAudioUtils.buildSilentWav(24000, 120)
+        // 3. 主链路：直控原版 MultiTTS (DIRECT_ANDROID_TTS)
+        val ctx = context
+        if (ctx != null) {
+            // 旁白遵循用户选择：跟随原版 MultiTTS 当前勾选的主发音人
+            if (isNarration && settings.narratorFollowsMultiTtsDefault) {
+                val roleInst = roleTts
+                if (roleInst != null && lastRoleVoiceApplied != null) {
+                    resetRoleTtsDefaultVoice(roleInst)
+                }
+                val narInst = ensureNarratorTts(ctx)
+                if (narInst != null) {
+                    val wav = synthesizeOnInstance(narInst, text, speed)
+                    if (wav != null && wav.size > 44) {
+                        return@withLock SynthesisOutcome(
+                            wavBytes = wav,
+                            status = VoiceSwitchStatus.NARRATOR_DEFAULT,
+                            detail = "旁白→MultiTTS主音色"
+                        )
+                    }
+                }
+            } else {
+                // 角色 / 主角 / 系统提示 / 用户指定旁白音色：在 roleTts 上调用 setVoice(...)
+                val roleInst = ensureRoleTts(ctx)
+                if (roleInst != null) {
+                    val (switchStatus, switchDetail) = applyVoiceOnRoleTts(
+                        tts = roleInst,
+                        voiceId = voiceId,
+                        voiceCode = voiceCode,
+                        voiceDisplayName = voiceDisplayName
+                    )
+                    if (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
+                        switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
+                    ) {
+                        val wav = synthesizeOnInstance(roleInst, text, speed)
+                        if (wav != null && wav.size > 44) {
+                            return@withLock SynthesisOutcome(
+                                wavBytes = wav,
+                                status = switchStatus,
+                                detail = switchDetail
+                            )
+                        }
+                    }
+                    // 若角色音色在 MultiTTS 中未安装被拒绝，降级用 narratorTts 保证不静音并保留真实状态
+                    val fallbackInst = ensureNarratorTts(ctx) ?: roleInst
+                    val wav = synthesizeOnInstance(fallbackInst, text, speed)
+                    if (wav != null && wav.size > 44) {
+                        return@withLock SynthesisOutcome(
+                            wavBytes = wav,
+                            status = VoiceSwitchStatus.VOICE_REJECTED_FALLBACK,
+                            detail = switchDetail
+                        )
+                    }
+                }
+            }
+        }
+
+        SynthesisOutcome(
+            wavBytes = WavAudioUtils.buildSilentWav(24000, 120),
+            status = VoiceSwitchStatus.SILENT_FALLBACK,
+            detail = "下游 MultiTTS 无响应，已输出静音占位"
+        )
+    }
+
+    private fun resolveEffectiveMode(settings: ProxySettings): DownstreamMode {
+        return settings.downstreamMode
+    }
+
+    private fun applyVoiceOnRoleTts(
+        tts: TextToSpeech,
+        voiceId: String,
+        voiceCode: String,
+        voiceDisplayName: String
+    ): Pair<VoiceSwitchStatus, String> {
+        val candidates = buildCandidateVoiceNames(voiceId, voiceCode)
+        if (candidates.isEmpty() && voiceDisplayName.isBlank()) {
+            return VoiceSwitchStatus.VOICE_REJECTED_FALLBACK to "未指定目标音色"
+        }
+
+        // 若上次已经切在同一个音色，避免无谓 binder 枚举
+        val primaryKey = candidates.firstOrNull() ?: voiceDisplayName
+        if (lastRoleVoiceApplied == primaryKey && primaryKey.isNotBlank()) {
+            val quickCached = cachedRoleVoices?.let { findVoiceInCatalog(it, voiceId, voiceCode, voiceDisplayName) }
+            if (quickCached != null) {
+                if (runCatching { tts.setVoice(quickCached) }.getOrDefault(TextToSpeech.ERROR) == TextToSpeech.SUCCESS) {
+                    return VoiceSwitchStatus.CATALOG_MATCH to "目录匹配(${quickCached.name})"
+                }
+            }
+        }
+
+        // 1) 优先从 tts.voices 目录精准匹配（阅读 MD3 同款方案）
+        val catalog = getOrFetchVoiceCatalog(tts)
+        if (catalog.isNotEmpty()) {
+            val matched = findVoiceInCatalog(catalog, voiceId, voiceCode, voiceDisplayName)
+            if (matched != null) {
+                val rc = runCatching { tts.setVoice(matched) }.getOrDefault(TextToSpeech.ERROR)
+                if (rc == TextToSpeech.SUCCESS) {
+                    lastRoleVoiceApplied = matched.name
+                    return VoiceSwitchStatus.CATALOG_MATCH to "目录匹配(${matched.name})"
+                }
+            }
+        }
+
+        // 2) 若目录因 Binder 1MB 上限返回空或未列入，尝试直构 Voice(name, ...) 下发给 MultiTTS
+        for (name in candidates) {
+            val synthetic = runCatching {
+                Voice(
+                    name,
+                    Locale.CHINA,
+                    Voice.QUALITY_NORMAL,
+                    Voice.LATENCY_NORMAL,
+                    false,
+                    emptySet()
+                )
+            }.getOrNull() ?: continue
+
+            val rc = runCatching { tts.setVoice(synthetic) }.getOrDefault(TextToSpeech.ERROR)
+            if (rc == TextToSpeech.SUCCESS) {
+                lastRoleVoiceApplied = name
+                return VoiceSwitchStatus.SYNTHETIC_VOICE_OK to "直构Voice切音($name)"
+            }
+        }
+
+        resetRoleTtsDefaultVoice(tts)
+        return VoiceSwitchStatus.VOICE_REJECTED_FALLBACK to "MultiTTS未命中($primaryKey)"
+    }
+
+    private fun resetRoleTtsDefaultVoice(tts: TextToSpeech) {
+        lastRoleVoiceApplied = null
+        val defVoice = defaultVoiceSnapshot ?: runCatching { tts.defaultVoice }.getOrNull()
+        if (defVoice != null) {
+            runCatching { tts.setVoice(defVoice) }
+        } else {
+            runCatching { tts.setLanguage(Locale.CHINA) }
+        }
+    }
+
+    private fun getOrFetchVoiceCatalog(tts: TextToSpeech): Set<Voice> {
+        cachedRoleVoices?.let { return it }
+        val loaded = runCatching { tts.voices }.getOrNull().orEmpty()
+        if (loaded.isNotEmpty()) {
+            cachedRoleVoices = loaded
+        }
+        return loaded
     }
 
     private suspend fun tryForwarderSynthesize(
         text: String,
-        voiceCode: String,
+        voiceKey: String,
         speed: Int,
         settings: ProxySettings
     ): ByteArray? = withContext(Dispatchers.IO) {
         val encodedText = URLEncoder.encode(text, StandardCharsets.UTF_8.name())
-        val encodedVoice = URLEncoder.encode(voiceCode, StandardCharsets.UTF_8.name())
+        val encodedVoice = URLEncoder.encode(voiceKey, StandardCharsets.UTF_8.name())
         val path = settings.downstreamPathTemplate
             .replace("{{text}}", encodedText)
             .replace("{{voice}}", encodedVoice)
@@ -151,13 +504,11 @@ class MultiTtsDownstreamClient(
         }.getOrNull()
     }
 
-    private suspend fun tryAndroidMultiTtsSynthesize(text: String, speed: Int): ByteArray? =
+    private suspend fun synthesizeOnInstance(tts: TextToSpeech, text: String, speed: Int): ByteArray? =
         withContext(Dispatchers.IO) {
             val ctx = context ?: return@withContext null
-            val tts = ensureAndroidTts(ctx) ?: return@withContext null
-
-            val rate = (speed.coerceIn(1, 100) / 50f).coerceIn(0.4f, 2.5f)
-            tts.setSpeechRate(rate)
+            val rate = (speed.coerceIn(1, 200) / 50f).coerceIn(0.4f, 3.0f)
+            runCatching { tts.setSpeechRate(rate) }
 
             val tempFile = File(ctx.cacheDir, "mtts_${UUID.randomUUID()}.wav")
             val done = CompletableDeferred<Boolean>()
@@ -179,32 +530,34 @@ class MultiTtsDownstreamClient(
                 }
             })
 
-            val resCode = tts.synthesizeToFile(text, Bundle(), tempFile, uttId)
+            val resCode = runCatching {
+                tts.synthesizeToFile(text, Bundle(), tempFile, uttId)
+            }.getOrDefault(TextToSpeech.ERROR)
             if (resCode != TextToSpeech.SUCCESS) {
                 tempFile.delete()
                 return@withContext null
             }
 
-            val ok = withTimeoutOrNull(12000L) { done.await() } ?: false
+            val ok = withTimeoutOrNull(18000L) { done.await() } ?: false
             val bytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
             tempFile.delete()
             bytes
         }
 
-    private suspend fun ensureAndroidTts(ctx: Context): TextToSpeech? {
-        androidTts?.let {
-            if (ttsReady?.isCompleted == true) return it
+    private suspend fun ensureNarratorTts(ctx: Context): TextToSpeech? {
+        narratorTts?.let {
+            if (narratorReady?.isCompleted == true) return it
         }
         val deferred = CompletableDeferred<Boolean>()
-        ttsReady = deferred
+        narratorReady = deferred
         val instance = withContext(Dispatchers.Main) {
             TextToSpeech(ctx.applicationContext, { status ->
                 deferred.complete(status == TextToSpeech.SUCCESS)
             }, "org.nobody.multitts")
         }
-        val ok = withTimeoutOrNull(5000L) { deferred.await() } ?: false
+        val ok = withTimeoutOrNull(6000L) { deferred.await() } ?: false
         return if (ok) {
-            androidTts = instance
+            narratorTts = instance
             instance
         } else {
             runCatching { instance.shutdown() }
@@ -212,10 +565,41 @@ class MultiTtsDownstreamClient(
         }
     }
 
-    private fun checkSimpleReachable(baseUrl: String): Boolean {
-        val req = Request.Builder().url(baseUrl).get().build()
+    private suspend fun ensureRoleTts(ctx: Context): TextToSpeech? {
+        roleTts?.let {
+            if (roleReady?.isCompleted == true) return it
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        roleReady = deferred
+        val instance = withContext(Dispatchers.Main) {
+            TextToSpeech(ctx.applicationContext, { status ->
+                deferred.complete(status == TextToSpeech.SUCCESS)
+            }, "org.nobody.multitts")
+        }
+        val ok = withTimeoutOrNull(6000L) { deferred.await() } ?: false
+        return if (ok) {
+            roleTts = instance
+            defaultVoiceSnapshot = runCatching { instance.defaultVoice }.getOrNull()
+            cachedRoleVoices = null
+            lastRoleVoiceApplied = null
+            instance
+        } else {
+            runCatching { instance.shutdown() }
+            null
+        }
+    }
+
+    /** 精准探活转发器：仅当 /forward 返回 HTTP 200 且内容为音频流时才算在线 */
+    private fun probeForwarderEndpoint(baseUrl: String): Boolean {
+        val url = "$baseUrl/forward?text=%E6%B5%8B%E8%AF%95&speed=50"
+        val req = Request.Builder().url(url).get().build()
         return runCatching {
-            client.newCall(req).execute().use { resp -> resp.code in 200..499 }
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                val bytes = resp.body?.bytes() ?: return@use false
+                ct.startsWith("audio/") || isValidWavBytes(bytes)
+            }
         }.getOrDefault(false)
     }
 
@@ -271,7 +655,61 @@ class MultiTtsDownstreamClient(
     }
 
     fun release() {
-        runCatching { androidTts?.shutdown() }
-        androidTts = null
+        runCatching { narratorTts?.shutdown() }
+        narratorTts = null
+        narratorReady = null
+        runCatching { roleTts?.shutdown() }
+        roleTts = null
+        roleReady = null
+        cachedRoleVoices = null
+        defaultVoiceSnapshot = null
+        lastRoleVoiceApplied = null
+    }
+
+    companion object {
+        internal fun buildCandidateVoiceNames(voiceId: String, voiceCode: String): List<String> {
+            val list = ArrayList<String>(3)
+            val idTrim = voiceId.trim()
+            val codeTrim = voiceCode.trim()
+            if (idTrim.isNotEmpty()) list.add(idTrim)
+            if (codeTrim.isNotEmpty() && codeTrim != idTrim) list.add(codeTrim)
+            return list
+        }
+
+        internal fun findVoiceInCatalog(
+            catalog: Collection<Voice>,
+            voiceId: String,
+            voiceCode: String,
+            voiceDisplayName: String
+        ): Voice? {
+            if (catalog.isEmpty()) return null
+            val idTrim = voiceId.trim()
+            val codeTrim = voiceCode.trim()
+            val dispTrim = voiceDisplayName.trim()
+
+            if (idTrim.isNotEmpty()) {
+                catalog.firstOrNull { it.name == idTrim }?.let { return it }
+                catalog.firstOrNull { it.name.equals(idTrim, ignoreCase = true) }?.let { return it }
+            }
+            if (codeTrim.isNotEmpty()) {
+                catalog.firstOrNull { it.name == codeTrim }?.let { return it }
+                catalog.firstOrNull { it.name.endsWith("_$codeTrim") }?.let { return it }
+            }
+            if (dispTrim.isNotEmpty()) {
+                val shortDisp = dispTrim.substringAfter('•').trim()
+                if (shortDisp.isNotEmpty()) {
+                    catalog.firstOrNull { it.name.contains(shortDisp) }?.let { return it }
+                }
+            }
+            return null
+        }
+
+        internal fun isValidWavBytes(bytes: ByteArray): Boolean {
+            return bytes.size > 44 &&
+                bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte()
+        }
     }
 }

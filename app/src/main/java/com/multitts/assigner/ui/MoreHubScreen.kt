@@ -41,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.repo.AppSettings
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoMenuItemRow
 import com.multitts.assigner.ui.components.BentoSubPageScaffold
@@ -492,6 +494,9 @@ fun AdvancedSubScreen(
     val palette = LocalBentoPalette.current
     val settings by viewModel.settings.collectAsState()
     val voices by viewModel.voices.collectAsState()
+    val probe by viewModel.probeResult.collectAsState()
+    val diagnostics by viewModel.diagnostics.collectAsState()
+    val diagnosticReport by viewModel.diagnosticReport.collectAsState()
     var showNarratorPicker by remember { mutableStateOf(false) }
 
     val importVoicePackLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -516,21 +521,34 @@ fun AdvancedSubScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("默认旁白与原版语音包", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Text("旁白与原版语音包", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                BentoSwitchRow(
+                    title = "旁白跟随原版 MultiTTS 当前主发音人",
+                    subtitle = "推荐开启：旁白由 MultiTTS 里勾选的音色朗读，仅角色对话切换专属音色",
+                    checked = settings.narratorFollowsMultiTtsDefault,
+                    onCheckedChange = { v -> viewModel.setNarratorFollowsMultiTts(v) }
+                )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "当前默认旁白：${currentNarrator?.speakerName ?: settings.narratorSpeakerId} · 共有 ${voices.size} 个统一音色",
+                    text = if (settings.narratorFollowsMultiTtsDefault) {
+                        "当前旁白：跟随 MultiTTS 主发音人 · 统一音色库共 ${voices.size} 个"
+                    } else {
+                        "当前指定旁白：${currentNarrator?.speakerName ?: settings.narratorSpeakerId} · 共 ${voices.size} 个音色"
+                    },
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { showNarratorPicker = true },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("切换旁白音色")
+                    if (!settings.narratorFollowsMultiTtsDefault) {
+                        Button(
+                            onClick = { showNarratorPicker = true },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("切换旁白音色")
+                        }
                     }
                     FilledTonalButton(
                         onClick = { importVoicePackLauncher.launch(arrayOf("*/*")) },
@@ -543,14 +561,87 @@ fun AdvancedSubScreen(
             }
 
             BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("幕后 MultiTTS 桥接参数", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Spacer(Modifier.height(8.dp))
-                BentoSwitchRow(
-                    title = "优先直连 MultiTTS 转发服务",
-                    subtitle = "关闭则切到系统 TTS 桥接兜底",
-                    checked = settings.useDownstreamForwarder,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(useDownstreamForwarder = v) } }
+                Text("幕后 MultiTTS 驱动模式与自检", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                val modeOptions = listOf(
+                    Triple(
+                        DownstreamMode.DIRECT_ANDROID_TTS,
+                        "直控 MultiTTS 精准切音（推荐）",
+                        "无需开转发器，直接通过系统 TTS 通道逐句切换原版 MultiTTS 音色"
+                    ),
+                    Triple(
+                        DownstreamMode.HTTP_FORWARDER,
+                        "HTTP 转发服务 (8774)",
+                        "仅适用于支持 ?voice= 参数的外部/定制转发服务"
+                    ),
+                    Triple(
+                        DownstreamMode.ANCHOR_COMPAT,
+                        "隐形锚点兼容模式",
+                        "为不支持切音的老版 MultiTTS 注入零宽锚点配合 roles.yaml"
+                    )
                 )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    modeOptions.forEach { (mode, title, desc) ->
+                        val selected = settings.downstreamMode == mode
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) palette.accentSoft else palette.nestedTile)
+                                .clickable { viewModel.setDownstreamMode(mode) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = { viewModel.setDownstreamMode(mode) }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                Text(desc, fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { viewModel.runMultiTtsSelfDiagnostic() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("一键自检 MultiTTS 切音能力")
+                }
+
+                val reportBoxText = buildString {
+                    appendLine("实时链路：已收请求 ${diagnostics.totalRequests} 次（${diagnostics.lastChannel}） · 切音命中 ${diagnostics.voiceSwitchHits} / 回落 ${diagnostics.voiceSwitchFallbacks}")
+                    if (diagnostics.lastTextPreview.isNotBlank()) {
+                        appendLine("最近句：[${diagnostics.lastBookName}] 「${diagnostics.lastTextPreview}」 -> ${diagnostics.lastVoiceAction}")
+                    }
+                    diagnostics.serverError?.let { appendLine("端口异常：$it") }
+                    diagnostics.lastError?.let { appendLine("最近报错：$it") }
+                    probe?.let {
+                        appendLine("驱动探活：${it.message}")
+                    }
+                    diagnosticReport?.let {
+                        appendLine()
+                        append(it)
+                    }
+                }.trim()
+                if (reportBoxText.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = reportBoxText,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.nestedTile)
+                            .padding(10.dp)
+                    )
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

@@ -1,7 +1,9 @@
 package com.multitts.assigner.proxy.bridge
 
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.ProxySettings
+import com.multitts.assigner.proxy.compat.SegmentType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,13 +29,14 @@ import java.nio.charset.StandardCharsets
 
 /**
  * 轻量零依赖本地 HTTP TTS 服务端（完全适配 HapeLee/legado-with-MD3 v3.26.34）：
- *   - GET/POST /tts : 接收 speakText / speakSpeed / bookName，执行智能归属并拼接 MultiTTS 音频流；
- *   - GET /legado/http-tts.json : 输出符合 legado-with-MD3 规范的 HTTP TTS 配置 JSON；
+ *   - GET/POST /tts : 接收 speakText / speakSpeed / scale / bookName，执行智能归属并直控 MultiTTS 拼接音频；
+ *   - GET /legado/http-tts.json : 输出符合 legado-with-MD3 规范的 HTTP TTS 配置 JSON（单线程串行合成保证语序）；
  *   - GET /health : 探活接口。
  */
 class LegadoHttpTtsServer(
     private val coordinator: AttributionCoordinator,
     private val downstream: MultiTtsDownstreamClient,
+    private val diagnostics: ProxyDiagnosticsTracker = ProxyDiagnosticsTracker(),
     private val settingsProvider: () -> ProxySettings
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,12 +55,16 @@ class LegadoHttpTtsServer(
 
     @Synchronized
     fun start(port: Int) {
-        if (isRunning && listeningPort == port) return
+        if (isRunning && listeningPort == port) {
+            diagnostics.recordServerError(null)
+            return
+        }
         stop()
         val ss = ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"))
         serverSocket = ss
         listeningPort = port
         isRunning = true
+        diagnostics.recordServerError(null)
 
         acceptJob = scope.launch {
             while (isRunning && !ss.isClosed) {
@@ -80,69 +87,101 @@ class LegadoHttpTtsServer(
 
     private fun handleConnection(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 20000
-            val input = BufferedInputStream(sock.getInputStream())
-            val req = readHttpRequest(input) ?: return
-            val pathOnly = req.target.substringBefore('?')
-            val queryParams = parseFormParams(req.target.substringAfter('?', ""))
+            try {
+                sock.soTimeout = 30000
+                val input = BufferedInputStream(sock.getInputStream())
+                val req = readHttpRequest(input) ?: return
+                val pathOnly = req.target.substringBefore('?')
+                val queryParams = parseFormParams(req.target.substringAfter('?', ""))
 
-            when (pathOnly) {
-                "/health" -> {
-                    val body = """{"status":"ok","port":$listeningPort}""".toByteArray(StandardCharsets.UTF_8)
-                    writeResponse(sock, 200, "application/json; charset=utf-8", body)
-                }
-                "/legado/http-tts.json" -> {
-                    val cfg = buildLegadoHttpTtsJson(listeningPort).toByteArray(StandardCharsets.UTF_8)
-                    writeResponse(sock, 200, "application/json; charset=utf-8", cfg)
-                }
-                "/tts" -> {
-                    val params = LinkedHashMap<String, String>(queryParams)
-                    if (req.method.equals("POST", ignoreCase = true) && req.body.isNotEmpty()) {
-                        val bodyStr = String(req.body, StandardCharsets.UTF_8)
-                        val ct = req.headers["content-type"].orEmpty().lowercase()
-                        if (ct.contains("application/json") || bodyStr.trimStart().startsWith("{")) {
-                            runCatching {
-                                val obj = json.parseToJsonElement(bodyStr).jsonObject
-                                obj.forEach { (k, v) -> params[k] = v.jsonPrimitive.content }
-                            }
-                        } else {
-                            params.putAll(parseFormParams(bodyStr))
-                        }
+                when (pathOnly) {
+                    "/health" -> {
+                        val body = """{"status":"ok","port":$listeningPort}""".toByteArray(StandardCharsets.UTF_8)
+                        writeResponse(sock, 200, "application/json; charset=utf-8", body)
                     }
+                    "/legado/http-tts.json" -> {
+                        val cfg = buildLegadoHttpTtsJson(listeningPort).toByteArray(StandardCharsets.UTF_8)
+                        writeResponse(sock, 200, "application/json; charset=utf-8", cfg)
+                    }
+                    "/tts" -> {
+                        val params = LinkedHashMap<String, String>(queryParams)
+                        if (req.method.equals("POST", ignoreCase = true) && req.body.isNotEmpty()) {
+                            val bodyStr = String(req.body, StandardCharsets.UTF_8)
+                            val ct = req.headers["content-type"].orEmpty().lowercase()
+                            if (ct.contains("application/json") || bodyStr.trimStart().startsWith("{")) {
+                                runCatching {
+                                    val obj = json.parseToJsonElement(bodyStr).jsonObject
+                                    obj.forEach { (k, v) -> params[k] = v.jsonPrimitive.content }
+                                }
+                            } else {
+                                params.putAll(parseFormParams(bodyStr))
+                            }
+                        }
 
-                    val text = (params["text"] ?: params["speakText"]).orEmpty()
-                    val speed = (params["speed"] ?: params["speakSpeed"])?.toIntOrNull() ?: 50
-                    val book = (params["book"] ?: params["bookName"]).orEmpty().ifBlank { "默认小说" }
-                    val lookahead = params["nextText"]
+                        val text = (params["text"] ?: params["speakText"]).orEmpty()
+                        val rawSpeed = (params["speed"] ?: params["speakSpeed"])?.toIntOrNull()
+                        val speed = normalizeIncomingSpeed(rawSpeed, params["scale"])
+                        val book = (params["book"] ?: params["bookName"]).orEmpty().ifBlank { "默认小说" }
+                        val resolvedBook = coordinator.bookGroupResolver?.invoke(book)?.trim()?.ifEmpty { "默认小说" } ?: book
+                        val lookahead = params["nextText"]
 
-                    val wavBytes = runBlocking {
-                        synthesisOrderMutex.withLock {
-                            val settings = settingsProvider()
-                            val decisions = coordinator.attributeParagraph(
-                                bookName = book,
-                                paragraph = text,
-                                settings = settings,
-                                lookaheadParagraph = lookahead,
-                                recordToLiveLog = true
-                            )
-                            val wavChunks = ArrayList<ByteArray>(decisions.size)
-                            for (dec in decisions) {
-                                val wav = downstream.synthesizeSegmentWav(
-                                    text = dec.segment.text,
-                                    voiceCode = dec.assignedVoiceId,
-                                    speed = speed,
-                                    settings = settings
+                        diagnostics.recordIncomingRequest(
+                            channel = "阅读 HTTP 代理",
+                            bookName = resolvedBook,
+                            textPreview = text
+                        )
+
+                        val wavBytes = runBlocking {
+                            synthesisOrderMutex.withLock {
+                                val settings = settingsProvider()
+                                val decisions = coordinator.attributeParagraph(
+                                    bookName = book,
+                                    paragraph = text,
+                                    settings = settings,
+                                    lookaheadParagraph = lookahead,
+                                    recordToLiveLog = true
                                 )
-                                wavChunks.add(wav)
+                                val wavChunks = ArrayList<ByteArray>(decisions.size)
+                                for (dec in decisions) {
+                                    val isNar = dec.segment.type == SegmentType.NARRATION
+                                    val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                                        coordinator.roleRegistry.findAnchorTagForSpeaker(resolvedBook, dec.speakerKey)
+                                    } else {
+                                        null
+                                    }
+                                    val outcome = downstream.synthesizeSegmentWithDiagnostics(
+                                        text = dec.segment.text,
+                                        voiceId = dec.assignedVoiceId,
+                                        voiceCode = dec.assignedVoiceCode,
+                                        voiceDisplayName = dec.assignedVoiceName,
+                                        isNarration = isNar,
+                                        speed = speed,
+                                        settings = settings,
+                                        fallbackAnchorTag = anchorTag
+                                    )
+                                    diagnostics.recordSynthesisOutcome(outcome)
+                                    wavChunks.add(outcome.wavBytes)
+                                }
+                                WavAudioUtils.mergeWavs(wavChunks, settings.pauseBetweenRolesMs)
                             }
-                            WavAudioUtils.mergeWavs(wavChunks, settings.pauseBetweenRolesMs)
                         }
+                        writeResponse(sock, 200, "audio/wav", wavBytes)
                     }
-                    writeResponse(sock, 200, "audio/wav", wavBytes)
+                    else -> {
+                        val msg = "Not Found: $pathOnly".toByteArray(StandardCharsets.UTF_8)
+                        writeResponse(sock, 404, "text/plain; charset=utf-8", msg)
+                    }
                 }
-                else -> {
-                    val msg = "Not Found: $pathOnly".toByteArray(StandardCharsets.UTF_8)
-                    writeResponse(sock, 404, "text/plain; charset=utf-8", msg)
+            } catch (t: Throwable) {
+                val msg = t.message ?: t::class.java.simpleName
+                diagnostics.recordRequestError("HTTP 请求处理异常: $msg")
+                runCatching {
+                    writeResponse(
+                        sock,
+                        500,
+                        "text/plain; charset=utf-8",
+                        "SmartProxy Error: $msg".toByteArray(StandardCharsets.UTF_8)
+                    )
                 }
             }
         }
@@ -173,15 +212,15 @@ class LegadoHttpTtsServer(
                                 lines[idx].substring(colon + 1).trim()
                         }
                     }
-                    val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 2_000_000) ?: 0
-                    val body = ByteArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val n = input.read(body, read, contentLength - read)
-                        if (n <= 0) break
-                        read += n
+                    val isChunked = headers["transfer-encoding"]
+                        ?.contains("chunked", ignoreCase = true) == true
+                    val body = if (isChunked) {
+                        readChunkedBody(input)
+                    } else {
+                        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+                        readFixedBody(input, contentLength)
                     }
-                    return ParsedHttpRequest(reqLine[0], reqLine[1], headers, body.copyOf(read))
+                    return ParsedHttpRequest(reqLine[0], reqLine[1], headers, body)
                 } else {
                     state = 0
                 }
@@ -190,8 +229,67 @@ class LegadoHttpTtsServer(
         }
     }
 
+    private fun readFixedBody(input: BufferedInputStream, contentLength: Int): ByteArray {
+        if (contentLength <= 0) return ByteArray(0)
+        val body = ByteArray(contentLength)
+        var read = 0
+        while (read < contentLength) {
+            val n = input.read(body, read, contentLength - read)
+            if (n <= 0) break
+            read += n
+        }
+        return if (read == contentLength) body else body.copyOf(read)
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
+        val out = ByteArrayOutputStream(1024)
+        while (out.size() < MAX_BODY_BYTES) {
+            val sizeLine = readLineCrlf(input) ?: break
+            val hexPart = sizeLine.substringBefore(';').trim()
+            if (hexPart.isEmpty()) continue
+            val chunkSize = hexPart.toIntOrNull(16) ?: break
+            if (chunkSize <= 0) {
+                // 消费尾随空行/trailer
+                while (true) {
+                    val trailer = readLineCrlf(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            val toRead = minOf(chunkSize, MAX_BODY_BYTES - out.size())
+            val buf = readFixedBody(input, toRead)
+            out.write(buf)
+            // 丢弃该 chunk 末尾紧跟的 CRLF
+            readLineCrlf(input)
+        }
+        return out.toByteArray()
+    }
+
+    private fun readLineCrlf(input: BufferedInputStream): String? {
+        val lineBuf = ByteArrayOutputStream(64)
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                return if (lineBuf.size() == 0) null else lineBuf.toString(StandardCharsets.UTF_8.name())
+            }
+            if (b == '\n'.code) {
+                val arr = lineBuf.toByteArray()
+                val len = if (arr.isNotEmpty() && arr[arr.size - 1] == '\r'.code.toByte()) arr.size - 1 else arr.size
+                return String(arr, 0, len, StandardCharsets.UTF_8)
+            }
+            lineBuf.write(b)
+            if (lineBuf.size() > 8192) {
+                return lineBuf.toString(StandardCharsets.UTF_8.name())
+            }
+        }
+    }
+
     private fun writeResponse(socket: Socket, status: Int, contentType: String, body: ByteArray) {
-        val statusText = if (status == 200) "OK" else "Not Found"
+        val statusText = when (status) {
+            200 -> "OK"
+            404 -> "Not Found"
+            else -> "Internal Server Error"
+        }
         val headers = buildString {
             append("HTTP/1.1 ").append(status).append(' ').append(statusText).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
@@ -211,12 +309,21 @@ class LegadoHttpTtsServer(
         for (pair in query.split('&')) {
             val eq = pair.indexOf('=')
             if (eq > 0) {
-                val k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8.name())
-                val v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8.name())
+                val k = safeUrlDecode(pair.substring(0, eq))
+                val v = safeUrlDecode(pair.substring(eq + 1))
                 map[k] = v
             }
         }
         return map
+    }
+
+    private fun safeUrlDecode(raw: String): String {
+        return runCatching {
+            URLDecoder.decode(raw, StandardCharsets.UTF_8.name())
+        }.recoverCatching {
+            val sanitized = raw.replace(Regex("""%(?![0-9a-fA-F]{2})"""), "%25")
+            URLDecoder.decode(sanitized, StandardCharsets.UTF_8.name())
+        }.getOrDefault(raw)
     }
 
     private data class ParsedHttpRequest(
@@ -227,9 +334,25 @@ class LegadoHttpTtsServer(
     )
 
     companion object {
+        private const val MAX_BODY_BYTES = 2_000_000
+
+        /**
+         * 将阅读 MD3（默认 speakSpeed=10 表示 1.0x）或标准 1..100（50 表示 1.0x）语速统一归一化为内部 50=1.0x 刻度。
+         */
+        internal fun normalizeIncomingSpeed(rawSpeed: Int?, scaleHint: String? = null): Int {
+            if (rawSpeed == null || rawSpeed <= 0) return 50
+            val isLegadoScale = scaleHint.equals("legado", ignoreCase = true) ||
+                (scaleHint.isNullOrBlank() && rawSpeed in 1..25)
+            return if (isLegadoScale) {
+                (rawSpeed * 5).coerceIn(20, 150)
+            } else {
+                rawSpeed.coerceIn(10, 200)
+            }
+        }
+
         /** 生成可直接导入 HapeLee/legado-with-MD3 (3.26.34) 的 HTTP TTS JSON */
         fun buildLegadoHttpTtsJson(port: Int = 18775): String {
-            val postConfig = """{"method":"POST","body":"text={{java.encodeURI(speakText)}}&speed={{speakSpeed}}&book={{java.encodeURI(typeof book!=='undefined'&&book?book.name:(typeof bookName!=='undefined'?bookName:'默认小说'))}}"}"""
+            val postConfig = """{"method":"POST","body":"text={{java.encodeURI(speakText)}}&speed={{speakSpeed}}&scale=legado&book={{java.encodeURI(typeof book!=='undefined'&&book?book.name:(typeof bookName!=='undefined'?bookName:'默认小说'))}}"}"""
             val arr = buildJsonArray {
                 add(
                     buildJsonObject {
@@ -238,7 +361,9 @@ class LegadoHttpTtsServer(
                         put("url", "http://127.0.0.1:$port/tts,$postConfig")
                         put("contentType", "audio/wav")
                         put("concurrentRate", "0")
+                        put("synthesisThreadCount", 1)
                         put("loginCheckJs", "")
+                        put("lastUpdateTime", System.currentTimeMillis())
                     }
                 )
             }

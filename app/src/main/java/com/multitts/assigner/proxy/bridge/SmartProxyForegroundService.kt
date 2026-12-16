@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.multitts.assigner.MainActivity
 import com.multitts.assigner.MultiTtsApp
 import com.multitts.assigner.R
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
 
 /**
@@ -40,10 +41,21 @@ class SmartProxyForegroundService : Service() {
         val app = applicationContext as? MultiTtsApp
         if (app != null) {
             val settings = app.proxySettingsStore.currentSettings()
-            runCatching { app.httpServer.start(settings.httpServerPort) }
+            runCatching {
+                app.httpServer.start(settings.httpServerPort)
+            }.onSuccess {
+                app.diagnostics.recordServerError(null)
+            }.onFailure { err ->
+                app.diagnostics.recordServerError("端口 ${settings.httpServerPort} 启动失败: ${err.message}")
+            }
             app.modelLifecycleManager.startIdleWatchdog(settings.idleUnloadMinutes)
-            val modeName = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) "轻量档(状态机+ONNX)" else "增强档(门控+小LLM)"
-            val notif = buildNotification("监听 127.0.0.1:${settings.httpServerPort} · $modeName")
+            val modeName = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) "轻量档" else "增强档"
+            val driveName = when (settings.downstreamMode) {
+                DownstreamMode.DIRECT_ANDROID_TTS -> "直控 MultiTTS 切音"
+                DownstreamMode.HTTP_FORWARDER -> "HTTP 转发器"
+                DownstreamMode.ANCHOR_COMPAT -> "隐形锚点兼容"
+            }
+            val notif = buildNotification("监听 127.0.0.1:${settings.httpServerPort} · $modeName · $driveName")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             } else {

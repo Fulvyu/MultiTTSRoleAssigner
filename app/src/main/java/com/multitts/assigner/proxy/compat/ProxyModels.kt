@@ -174,6 +174,44 @@ enum class InferenceMode {
     ENHANCED_LOCAL_LLM
 }
 
+/** 下游 MultiTTS 发声控制模式 */
+@Serializable
+enum class DownstreamMode {
+    /** 直控原版 MultiTTS 系统引擎：逐句通过 TextToSpeech.setVoice 精准切音（推荐） */
+    DIRECT_ANDROID_TTS,
+    /** 兼容旧版 / 第三方 HTTP 转发服务 (/forward?voice=...) */
+    HTTP_FORWARDER,
+    /** 无 setVoice 支持老版 MultiTTS 隐形锚点兼容模式 */
+    ANCHOR_COMPAT
+}
+
+/** 切音命中状态 */
+@Serializable
+enum class VoiceSwitchStatus {
+    NARRATOR_DEFAULT,
+    CATALOG_MATCH,
+    SYNTHETIC_VOICE_OK,
+    VOICE_REJECTED_FALLBACK,
+    FORWARDER_HTTP,
+    ANCHOR_INJECTED,
+    SILENT_FALLBACK
+}
+
+/** 代理实时链路诊断快照（供首页与高级设置排查请求是否到达与切音是否命中） */
+@Serializable
+data class ProxyDiagnosticsSnapshot(
+    val totalRequests: Long = 0L,
+    val lastChannel: String = "尚未收到阅读请求",
+    val lastBookName: String = "",
+    val lastTextPreview: String = "",
+    val lastRequestAtMs: Long = 0L,
+    val lastVoiceAction: String = "尚未触发发声",
+    val voiceSwitchHits: Long = 0L,
+    val voiceSwitchFallbacks: Long = 0L,
+    val serverError: String? = null,
+    val lastError: String? = null
+)
+
 /** 对话归属判定结果 */
 data class AttributionDecision(
     val segment: UtteranceSegment,
@@ -187,7 +225,8 @@ data class AttributionDecision(
     val reason: String,
     val isAmbiguous: Boolean = false,
     val latencyMs: Long = 0L,
-    val candidateScores: Map<String, Double> = emptyMap()
+    val candidateScores: Map<String, Double> = emptyMap(),
+    val assignedVoiceCode: String = ""
 )
 
 /** 实时归属日志条（保留最近 50 句供 App 内核查与一键纠错） */
@@ -225,7 +264,9 @@ data class ProxySettings(
     val defaultMaleSpeakerId: String = "bytedance_BV119_24k",
     val defaultFemaleSpeakerId: String = "microsoft_zh-CN-XiaoxiaoNeural",
     val httpServerPort: Int = 18775,
-    val useDownstreamForwarder: Boolean = true,
+    val downstreamMode: DownstreamMode = DownstreamMode.DIRECT_ANDROID_TTS,
+    val narratorFollowsMultiTtsDefault: Boolean = true,
+    val useDownstreamForwarder: Boolean = false,
     val downstreamHost: String = "127.0.0.1",
     val downstreamPort: Int = 8774,
     val downstreamPathTemplate: String = "/forward?text={{text}}&speed={{speed}}&voice={{voice}}",

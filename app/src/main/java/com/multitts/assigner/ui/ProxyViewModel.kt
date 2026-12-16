@@ -23,7 +23,9 @@ import com.multitts.assigner.proxy.bridge.SmartProxyForegroundService
 import com.multitts.assigner.proxy.bridge.WavAudioUtils
 import com.multitts.assigner.proxy.compat.AttributionDecision
 import com.multitts.assigner.proxy.compat.AttributionLogItem
+import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
+import com.multitts.assigner.proxy.compat.ProxyDiagnosticsSnapshot
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.RoleEntry
 import com.multitts.assigner.proxy.compat.RolesZipCodec
@@ -31,6 +33,7 @@ import com.multitts.assigner.proxy.compat.SandboxComparisonRow
 import com.multitts.assigner.proxy.compat.MemoryStats
 import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.toVoiceSpeaker
 import com.multitts.assigner.proxy.inference.GgufHeaderInspector
 import com.multitts.assigner.proxy.inference.GgufInspection
@@ -68,6 +71,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     val settings: StateFlow<ProxySettings> = app.proxySettingsStore.settingsFlow
     val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
+    val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
 
     val books: StateFlow<List<BookProjectEntity>> = app.repository.observeBooks()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -87,6 +91,9 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _probeResult = MutableStateFlow<DownstreamProbeResult?>(null)
     val probeResult: StateFlow<DownstreamProbeResult?> = _probeResult.asStateFlow()
+
+    private val _diagnosticReport = MutableStateFlow<String?>(null)
+    val diagnosticReport: StateFlow<String?> = _diagnosticReport.asStateFlow()
 
     private val _statusMessage = MutableStateFlow("准备就绪，一键启动即可配合阅读 MD3 听书。")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -217,10 +224,74 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             val synced = app.downstreamClient.fetchForwarderVoices(baseUrl)
             if (!synced.isNullOrEmpty()) {
                 val count = app.repository.importForwarderVoices(synced)
-                postNotice("已同步并写入统一音色库 $count 个实时发音人", showToast = true)
+                postNotice("已从转发器同步并写入统一音色库 $count 个实时发音人", showToast = true)
             } else {
-                postNotice("未检测到 MultiTTS 转发服务 ($baseUrl)，请先在 MultiTTS 开启【转发】", showToast = true)
+                val installedIds = app.downstreamClient.fetchInstalledAndroidTtsVoiceIds()
+                if (installedIds.isNotEmpty()) {
+                    postNotice("直控通道已检测到 MultiTTS ${installedIds.size} 个真实音色（可直接按角色精准切音）", showToast = true)
+                } else {
+                    postNotice("未检测到 HTTP /voices 接口；若已安装原版 MultiTTS 可直接使用「直控 MultiTTS」通道", showToast = true)
+                }
             }
+        }
+    }
+
+    fun setDownstreamMode(mode: DownstreamMode) {
+        app.proxySettingsStore.update {
+            it.copy(
+                downstreamMode = mode,
+                useDownstreamForwarder = (mode == DownstreamMode.HTTP_FORWARDER)
+            )
+        }
+        probeDownstream(silent = true)
+        val desc = when (mode) {
+            DownstreamMode.DIRECT_ANDROID_TTS -> "已切为直控原版 MultiTTS (逐句 setVoice 切音)"
+            DownstreamMode.HTTP_FORWARDER -> "已切为本地 HTTP 转发器模式"
+            DownstreamMode.ANCHOR_COMPAT -> "已切为老版隐形锚点兼容模式"
+        }
+        postNotice(desc, showToast = true)
+    }
+
+    fun setNarratorFollowsMultiTts(follow: Boolean) {
+        app.proxySettingsStore.update { it.copy(narratorFollowsMultiTtsDefault = follow) }
+        postNotice(
+            if (follow) "旁白已设为跟随原版 MultiTTS 当前主发音人" else "旁白已改为使用本应用指定的默认旁白音色",
+            showToast = true
+        )
+    }
+
+    fun runMultiTtsSelfDiagnostic() {
+        viewModelScope.launch {
+            postNotice("正在自检原版 MultiTTS 切音链路...")
+            val activeBook = app.proxyBridgeSync.getActiveBookSnapshot()
+            val roleSamples = if (activeBook != null) {
+                app.roleRegistry.getRolesForBook(activeBook.title)
+                    .filter { it.speakerId.isNotBlank() }
+                    .take(2)
+                    .map { r ->
+                        val v = app.roleRegistry.findVoice(r.speakerId)
+                        (v?.id ?: r.speakerId) to (v?.effectiveVoiceKey() ?: r.speakerId)
+                    }
+            } else {
+                emptyList()
+            }.ifEmpty {
+                val st = settings.value
+                listOf(
+                    st.defaultMaleSpeakerId to (app.roleRegistry.findVoice(st.defaultMaleSpeakerId)?.effectiveVoiceKey() ?: st.defaultMaleSpeakerId),
+                    st.defaultFemaleSpeakerId to (app.roleRegistry.findVoice(st.defaultFemaleSpeakerId)?.effectiveVoiceKey() ?: st.defaultFemaleSpeakerId)
+                )
+            }
+            val report = app.downstreamClient.runSelfDiagnostic(roleSamples, settings.value)
+            val text = buildString {
+                appendLine(report.summary)
+                if (report.voiceTests.isNotEmpty()) {
+                    report.voiceTests.forEach { appendLine("• $it") }
+                }
+                append("8774 HTTP转发探活：${if (report.forwarderOnline) "在线" else "未响应（直控模式不依赖它）"}")
+            }.trim()
+            _diagnosticReport.value = text
+            probeDownstream(silent = true)
+            postNotice(report.summary, showToast = true)
         }
     }
 
@@ -287,21 +358,39 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 一键唤起 HapeLee/legado-with-MD3 导入 HTTP TTS 配置 */
-    fun launchLegadoImport(context: Context): Boolean {
-        ensureServiceStarted()
-        val uriStr = LegadoHttpTtsServer.buildLegadoImportUri(settings.value.httpServerPort)
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return runCatching {
-            context.startActivity(intent)
-            app.proxySettingsStore.update { it.copy(legadoImportedOnce = true) }
-            postNotice("已向阅读(legado-with-MD3)发起一键导入，请在弹出窗口点击确定", showToast = true)
-            true
-        }.getOrElse {
-            copyLegadoJsonToClipboard(context)
-            false
+    /** 一键唤起 HapeLee/legado-with-MD3 导入 HTTP TTS 配置（先同步绑定本地端口避免导入竞态） */
+    fun launchLegadoImport(context: Context) {
+        viewModelScope.launch {
+            val port = settings.value.httpServerPort
+            val bindErr = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.httpServer.start(port)
+                    app.diagnostics.recordServerError(null)
+                }.exceptionOrNull()
+            }
+            if (bindErr != null) {
+                val msg = "本地 HTTP 端口 $port 启动失败：${bindErr.message}"
+                app.diagnostics.recordServerError(msg)
+                postNotice(msg, showToast = true)
+                return@launch
+            }
+            SmartProxyForegroundService.start(app)
+            _serviceRunning.value = true
+            if (_serviceStartedAtMs.value == null) {
+                _serviceStartedAtMs.value = System.currentTimeMillis()
+            }
+
+            val uriStr = LegadoHttpTtsServer.buildLegadoImportUri(port)
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching {
+                context.startActivity(intent)
+                app.proxySettingsStore.update { it.copy(legadoImportedOnce = true) }
+                postNotice("已唤起阅读导入：点确定后请在阅读「朗读设置→朗读引擎」选中本代理", showToast = true)
+            }.onFailure {
+                copyLegadoJsonToClipboard(context)
+            }
         }
     }
 
@@ -341,28 +430,36 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = voice.id
-            postNotice("正在通过原版 MultiTTS 合成「${voice.displayName}」试听...")
-            val wav = withContext(Dispatchers.IO) {
-                app.downstreamClient.synthesizeSegmentWav(
+            postNotice("正在通过原版 MultiTTS 切音合成「${voice.displayName}」...")
+            val outcome = withContext(Dispatchers.IO) {
+                app.downstreamClient.synthesizeSegmentWithDiagnostics(
                     text = "你好，我是${voice.displayName}，正在为你智能配音朗读小说。",
+                    voiceId = voice.id,
                     voiceCode = voice.effectiveVoiceKey(),
+                    voiceDisplayName = voice.displayName,
+                    isNarration = false,
                     speed = 50,
                     settings = settings.value
                 )
             }
-            if (wav.size <= 120) {
+            if (outcome.wavBytes.size <= 120) {
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
-                postNotice("未收到音频响应，请先打开原版 MultiTTS 并启用【转发】后重试", showToast = true)
+                postNotice("未收到音频响应，请先打开一次原版 MultiTTS 确认已安装语音包", showToast = true)
                 return@launch
             }
-            AuditionPlayer.playWavBytes(app, wav) { ok, err ->
+            if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
+                postNotice("注意：${outcome.detail}（已回落默认声播放）", showToast = true)
+            } else {
+                postNotice("「${voice.displayName}」${outcome.detail}，正在播放...")
+            }
+            AuditionPlayer.playWavBytes(app, outcome.wavBytes) { ok, err ->
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
                 if (!ok && err != null) {
                     postNotice("试听播放失败：$err", showToast = true)
-                } else {
-                    postNotice("「${voice.displayName}」试听完成")
+                } else if (outcome.status != VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
+                    postNotice("「${voice.displayName}」试听完成（${outcome.detail}）")
                 }
             }
         }
@@ -385,8 +482,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = "__CUSTOM__"
-            postNotice("正在识别角色并调用幕后 MultiTTS 合成语音...")
-            val mergedWav = withContext(Dispatchers.IO) {
+            postNotice("正在识别角色并调用原版 MultiTTS 逐句切音合成...")
+            val (mergedWav, switchSummary, hasFallback) = withContext(Dispatchers.IO) {
                 val paragraphs = novelText.lines().map { it.trim() }.filter { it.isNotEmpty() }
                 val st = settings.value
                 val tempReg = RoleRegistry(
@@ -401,6 +498,9 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     tempReg, tempSm, app.modelLifecycleManager
                 )
                 val chunks = ArrayList<ByteArray>()
+                var dialogueTotal = 0
+                var dialogueHits = 0
+                var lastFallbackDetail: String? = null
                 for (i in paragraphs.indices) {
                     val decs = tempCoord.attributeParagraph(
                         bookName = "__AUDITION_PREVIEW__",
@@ -410,34 +510,63 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                         recordToLiveLog = false
                     )
                     for (d in decs) {
-                        chunks.add(
-                            app.downstreamClient.synthesizeSegmentWav(
-                                text = d.segment.text,
-                                voiceCode = d.assignedVoiceId,
-                                speed = 50,
-                                settings = st
-                            )
+                        val isNar = d.segment.type == SegmentType.NARRATION
+                        val anchorTag = if (st.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                            tempReg.findAnchorTagForSpeaker("__AUDITION_PREVIEW__", d.speakerKey)
+                        } else null
+                        val outcome = app.downstreamClient.synthesizeSegmentWithDiagnostics(
+                            text = d.segment.text,
+                            voiceId = d.assignedVoiceId,
+                            voiceCode = d.assignedVoiceCode,
+                            voiceDisplayName = d.assignedVoiceName,
+                            isNarration = isNar,
+                            speed = 50,
+                            settings = st,
+                            fallbackAnchorTag = anchorTag
                         )
+                        chunks.add(outcome.wavBytes)
+                        if (!isNar) {
+                            dialogueTotal++
+                            if (outcome.status == VoiceSwitchStatus.CATALOG_MATCH ||
+                                outcome.status == VoiceSwitchStatus.SYNTHETIC_VOICE_OK ||
+                                outcome.status == VoiceSwitchStatus.FORWARDER_HTTP ||
+                                outcome.status == VoiceSwitchStatus.ANCHOR_INJECTED
+                            ) {
+                                dialogueHits++
+                            } else if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
+                                lastFallbackDetail = outcome.detail
+                            }
+                        }
                     }
                 }
-                WavAudioUtils.mergeWavs(chunks, st.pauseBetweenRolesMs)
+                val merged = WavAudioUtils.mergeWavs(chunks, st.pauseBetweenRolesMs)
+                val summary = if (dialogueTotal > 0) {
+                    if (lastFallbackDetail != null && dialogueHits < dialogueTotal) {
+                        "对话切音 $dialogueHits/$dialogueTotal 命中（部分未安装已回落：$lastFallbackDetail）"
+                    } else {
+                        "对话切音 $dialogueHits/$dialogueTotal 命中，旁白跟随主音色"
+                    }
+                } else {
+                    "纯旁白合成完成"
+                }
+                Triple(merged, summary, lastFallbackDetail != null && dialogueHits == 0)
             }
             refreshMemoryStats()
             if (mergedWav.size <= 4096) {
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
-                postNotice("未能从幕后 MultiTTS 获取有效语音，请先确认 MultiTTS 已开启【转发】服务", showToast = true)
+                postNotice("未能从幕后 MultiTTS 获取有效语音，请先确认已安装 MultiTTS 并至少打开过一次", showToast = true)
                 return@launch
             }
             if (markVerifiedOnSuccess) {
                 app.proxySettingsStore.update { it.copy(auditionVerifiedOnce = true) }
             }
-            postNotice("正在播放多角色拼接试听...")
+            postNotice("播放中 · $switchSummary", showToast = hasFallback)
             AuditionPlayer.playWavBytes(app, mergedWav) { ok, err ->
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
                 postNotice(
-                    if (ok) "多角色对话真声试听完成" else "播放失败：${err.orEmpty()}",
+                    if (ok) "试听完成 · $switchSummary" else "播放失败：${err.orEmpty()}",
                     showToast = !ok
                 )
             }
