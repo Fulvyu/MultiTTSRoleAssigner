@@ -4,6 +4,7 @@ import android.content.Context
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.engine.OnnxBertNer
+import com.multitts.assigner.engine.OnnxDialogueAttributor
 import com.multitts.assigner.proxy.compat.InferenceMode
 import com.multitts.assigner.proxy.compat.ProxySettings
 import kotlinx.coroutines.CoroutineScope
@@ -28,12 +29,13 @@ class ModelLifecycleManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var onnxNer: OnnxBertNer? = null
+    private var onnxAttributor: OnnxDialogueAttributor? = null
     private var localLlm: LocalLlmBackend? = null
     private var currentLlmKey: String = ""
     @Volatile
     private var lastActivityMs: Long = System.currentTimeMillis()
     @Volatile
-    private var idleLimitMs: Long = 3 * 60_000L
+    private var idleLimitMs: Long = 5 * 60_000L
     private var watchdogJob: Job? = null
 
     /** 可注入测试用的自定义 LocalLlmBackend */
@@ -56,16 +58,25 @@ class ModelLifecycleManager(
         }
     }
 
-    /** 切换模式时主动清理互斥引擎内存 */
+    /** 切换模式时主动清理不再需要的引擎内存；SMART_HYBRID 模式允许 ONNX 与 GGUF 协同常驻 */
     @Synchronized
     fun onModeChanged(newMode: InferenceMode) {
-        if (newMode == InferenceMode.LIGHT_ONNX) {
-            runCatching { localLlm?.release() }
-            localLlm = null
-            currentLlmKey = ""
-        } else {
-            runCatching { onnxNer?.close() }
-            onnxNer = null
+        when (newMode) {
+            InferenceMode.LIGHT_ONNX -> {
+                runCatching { localLlm?.release() }
+                localLlm = null
+                currentLlmKey = ""
+            }
+            InferenceMode.SMART_HYBRID -> {
+                // 16GB 手机智能切换模式：允许 ONNX (~100MB) 与 0.5B GGUF (~550MB) 协同常驻，闲置 5 分钟后统一自动释放
+                touchActivity()
+            }
+            InferenceMode.ENHANCED_LOCAL_LLM -> {
+                runCatching { onnxNer?.close() }
+                onnxNer = null
+                runCatching { onnxAttributor?.close() }
+                onnxAttributor = null
+            }
         }
     }
 
@@ -81,10 +92,11 @@ class ModelLifecycleManager(
     @Synchronized
     fun acquireOnnxNerOrNull(
         onProgress: ((ScanProgress) -> Unit)? = null,
-        preferredThreads: Int? = null
+        preferredThreads: Int? = null,
+        allowCoResideWithLlm: Boolean = false
     ): OnnxBertNer? {
         touchActivity()
-        if (localLlm != null) {
+        if (!allowCoResideWithLlm && localLlm != null) {
             runCatching { localLlm?.release() }
             localLlm = null
             currentLlmKey = ""
@@ -104,7 +116,7 @@ class ModelLifecycleManager(
             val modelFile = ensureAssetCopied(ctx, "ner/model.int8.onnx", "model.int8.onnx", onProgress)
             onProgress?.invoke(
                 ScanProgress(
-                    stage = "加载 12 层中文 NER 引擎",
+                    stage = "加载 12 层网文专精 NER 引擎",
                     progress = 0.05f,
                     detail = "正在构建 ${targetThreads} 线程低占用推理会话..."
                 )
@@ -129,12 +141,49 @@ class ModelLifecycleManager(
         }.getOrNull()
     }
 
+    /** 按需加载轻量离线 12 层双向 RoBERTa 对白与心理归属 ONNX 分类器 */
     @Synchronized
-    fun acquireLocalLlmOrNull(settings: ProxySettings): LocalLlmBackend? {
+    fun acquireOnnxAttributorOrNull(
+        allowCoResideWithLlm: Boolean = false
+    ): OnnxDialogueAttributor? {
         touchActivity()
-        if (onnxNer != null) {
-            runCatching { onnxNer?.close() }
-            onnxNer = null
+        if (!allowCoResideWithLlm && localLlm != null) {
+            runCatching { localLlm?.release() }
+            localLlm = null
+            currentLlmKey = ""
+        }
+        onnxAttributor?.let { return it }
+        val ctx = context ?: return null
+        val targetThreads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        return runCatching {
+            val modelFile = ensureAssetCopied(ctx, "attribution/speaker_cls.int8.onnx", "speaker_cls.int8.onnx", null)
+            ctx.assets.open("attribution/vocab.txt").use { vocabStream ->
+                OnnxDialogueAttributor(
+                    modelFilePath = modelFile.absolutePath,
+                    vocabStream = vocabStream,
+                    numThreads = targetThreads
+                ).also {
+                    onnxAttributor = it
+                }
+            }
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun acquireLocalLlmOrNull(
+        settings: ProxySettings,
+        allowCoResideWithOnnx: Boolean = false
+    ): LocalLlmBackend? {
+        touchActivity()
+        if (!allowCoResideWithOnnx && settings.inferenceMode != InferenceMode.SMART_HYBRID) {
+            if (onnxNer != null) {
+                runCatching { onnxNer?.close() }
+                onnxNer = null
+            }
+            if (onnxAttributor != null) {
+                runCatching { onnxAttributor?.close() }
+                onnxAttributor = null
+            }
         }
         val factory = customLlmFactory
         val key = "${settings.localLlmEndpoint}|${settings.ggufModelPath}|${settings.localLlmTimeoutMs}"
@@ -159,13 +208,19 @@ class ModelLifecycleManager(
     fun unloadAll() {
         runCatching { onnxNer?.close() }
         onnxNer = null
+        runCatching { onnxAttributor?.close() }
+        onnxAttributor = null
         runCatching { localLlm?.release() }
         localLlm = null
         currentLlmKey = ""
     }
 
     fun activeEngineSummary(): String = when {
-        onnxNer != null -> "ONNX BERT 已加载 (~100MB)"
+        (onnxNer != null || onnxAttributor != null) && localLlm?.isModelLoadedInMemory() == true ->
+            "智能协同常驻：ONNX + GGUF（闲置自动释放）"
+        onnxNer != null && onnxAttributor != null -> "双 ONNX 轻量引擎已加载 (~190MB)"
+        onnxNer != null -> "网文专精 ONNX NER 已加载 (~100MB)"
+        onnxAttributor != null -> "轻量 ONNX 对白归属已加载 (~100MB)"
         localLlm?.isModelLoadedInMemory() == true -> "内置 llama.cpp 已加载 GGUF"
         localLlm != null -> "端侧 LLM 已配置（按需自动加载）"
         else -> "当前按需待命 (0MB 模型驻留)"

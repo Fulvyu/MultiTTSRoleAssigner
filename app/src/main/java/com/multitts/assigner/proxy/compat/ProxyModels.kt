@@ -176,9 +176,11 @@ enum class InferenceTier {
 /** 推理模式档位 */
 @Serializable
 enum class InferenceMode {
-    /** 轻量档：状态机 + INT8 ONNX BERT */
+    /** 轻量档：状态机 + 网文专精 ONNX NER + 轻量双向 ONNX 对白归属 */
     LIGHT_ONNX,
-    /** 增强档：门控状态机 + 端侧小 LLM (GGUF) */
+    /** 智能切换（推荐）：正常音效与有归属对话走轻量模式，无归属对白/心理独白/疑似路人自动切增强精准模式 */
+    SMART_HYBRID,
+    /** 增强档：门控状态机 + 端侧小 LLM (GGUF) + 自动滑动章节预读 */
     ENHANCED_LOCAL_LLM
 }
 
@@ -281,7 +283,7 @@ data class AttributionLogItem(
 /** 代理全局设置 */
 @Serializable
 data class ProxySettings(
-    val inferenceMode: InferenceMode = InferenceMode.LIGHT_ONNX,
+    val inferenceMode: InferenceMode = InferenceMode.SMART_HYBRID,
     val enableFirstPersonProtagonist: Boolean = true,
     val enableSystemVoice: Boolean = true,
     val enableThoughtAttribution: Boolean = true,

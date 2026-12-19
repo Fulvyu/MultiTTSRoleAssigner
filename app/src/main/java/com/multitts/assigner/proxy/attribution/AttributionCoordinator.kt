@@ -7,6 +7,7 @@ import com.multitts.assigner.proxy.compat.InferenceMode
 import com.multitts.assigner.proxy.compat.InferenceTier
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.SegmentType
+import com.multitts.assigner.proxy.compat.SpecialRoles
 import com.multitts.assigner.proxy.compat.UtteranceSegment
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
 import com.multitts.assigner.proxy.rules.SoundAndRuleEngine
@@ -96,9 +97,16 @@ class AttributionCoordinator(
         }
         if (filteredSegments.isEmpty()) return emptyList()
 
-        // 互斥加载管理：在轻量档按需获取 OnnxBertNer，在增强档主动释放 ONNX 为本地 LLM 让出内存
-        val activeBert = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX && speechSegments.isNotEmpty()) {
-            modelLifecycleManager.acquireOnnxNerOrNull()
+        // 引擎加载管理：
+        //   - LIGHT_ONNX：使用网文专精 ONNX NER + 轻量双向 ONNX 对白归属（释放 LLM）
+        //   - SMART_HYBRID：允许 ONNX 与 0.5B GGUF 协同常驻（音效与有归属对话走轻量，无归属/心理/路人走精准）
+        //   - ENHANCED_LOCAL_LLM：纯增强档（释放 ONNX 让出内存）
+        val activeBert = if ((settings.inferenceMode == InferenceMode.LIGHT_ONNX ||
+                settings.inferenceMode == InferenceMode.SMART_HYBRID) && speechSegments.isNotEmpty()
+        ) {
+            modelLifecycleManager.acquireOnnxNerOrNull(
+                allowCoResideWithLlm = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
+            )
         } else {
             modelLifecycleManager.touchActivity()
             null
@@ -176,30 +184,103 @@ class AttributionCoordinator(
             var finalReason = smRes.reason
             var isAmbiguous = smRes.isAmbiguous
 
-            // C 路线：优先 0ms 查自动滑动预读缓存；未命中才在增强档尝试非阻塞实时小 LLM（绝不阻塞卡死）
-            if (settings.inferenceMode == InferenceMode.ENHANCED_LOCAL_LLM &&
-                smRes.isAmbiguous &&
-                (smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT)
-            ) {
-                val cached = chapterPreloader?.lookupCachedSpeaker(safeBook, smRes.segment.text)
-                if (cached != null) {
-                    finalSpeakerKey = cached.speakerKey
-                    finalConfidence = maxOf(finalConfidence, 0.92)
-                    finalTier = InferenceTier.LOCAL_LLM
-                    finalReason = "自动滑动预读零延迟命中(${cached.reason})"
-                    isAmbiguous = false
-                    stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
-                } else {
-                    val llmPick = invokeGatedLocalLlm(safeBook, cleanSpeechParagraph, smRes, settings)
-                    if (llmPick != null) {
-                        finalSpeakerKey = llmPick.first
-                        finalConfidence = maxOf(finalConfidence, 0.89)
-                        finalTier = InferenceTier.LOCAL_LLM
-                        finalReason = "增强档专项小LLM裁决(${llmPick.second})"
-                        isAmbiguous = false
-                        stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
-                    } else {
-                        finalReason = "${smRes.reason} [增强档忙/预读中, 已秒级规则兜底]"
+            // 判定是否属于需要神经语义归属的疑难句：无主语/低置信对白、心理独白、疑似路人插话
+            val isDialogueOrThought = smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT
+            val needsSemanticAttribution = isDialogueOrThought && (
+                smRes.isAmbiguous ||
+                smRes.segment.type == SegmentType.THOUGHT ||
+                smRes.speakerKey == SpecialRoles.PASSERBY_KEY ||
+                smRes.speakerKey.startsWith("__UNKNOWN")
+            )
+
+            when (settings.inferenceMode) {
+                InferenceMode.LIGHT_ONNX -> {
+                    // 轻量离线档：疑难对白/心理独白/疑似路人 -> 本地 12 层双向 ONNX 分类器 (~40ms，无需 GGUF)
+                    if (needsSemanticAttribution) {
+                        val onnxPick = invokeLightOnnxAttributor(
+                            bookKey = safeBook,
+                            currentParagraph = cleanSpeechParagraph,
+                            smRes = smRes,
+                            allowCoResideWithLlm = false
+                        )
+                        if (onnxPick != null) {
+                            finalSpeakerKey = onnxPick.speakerKey
+                            finalConfidence = maxOf(finalConfidence, onnxPick.confidence)
+                            finalTier = InferenceTier.ONNX_BERT
+                            finalReason = onnxPick.reason
+                            isAmbiguous = false
+                            stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                        }
+                    }
+                }
+                InferenceMode.SMART_HYBRID -> {
+                    // 智能切换模式：
+                    //   - 音效触发 & 有明确归属的对白 -> 由轻量模式（规则 + 网文专精 ONNX NER）直接秒判
+                    //   - 无归属对白 / 心理独白 / 疑似路人 -> 自动切精准模式（0ms 滑动预读缓存 -> 非阻塞 0.5B GGUF -> 轻量 ONNX 分类器无缝兜底）
+                    if (needsSemanticAttribution) {
+                        val cached = chapterPreloader?.lookupCachedSpeaker(safeBook, smRes.segment.text)
+                        if (cached != null) {
+                            finalSpeakerKey = cached.speakerKey
+                            finalConfidence = maxOf(finalConfidence, 0.92)
+                            finalTier = InferenceTier.LOCAL_LLM
+                            finalReason = "智能切换→精准预读零延迟命中(${cached.reason})"
+                            isAmbiguous = false
+                            stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                        } else {
+                            val llmPick = invokeGatedLocalLlm(safeBook, cleanSpeechParagraph, smRes, settings)
+                            if (llmPick != null) {
+                                finalSpeakerKey = llmPick.first
+                                finalConfidence = maxOf(finalConfidence, 0.89)
+                                finalTier = InferenceTier.LOCAL_LLM
+                                finalReason = "智能切换→精准小LLM裁决(${llmPick.second})"
+                                isAmbiguous = false
+                                stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                            } else {
+                                // GGUF 未导入或正忙时，自动降级至轻量双向 ONNX 分类器 (~40ms)，绝不卡顿也不乱猜
+                                val onnxFallback = invokeLightOnnxAttributor(
+                                    bookKey = safeBook,
+                                    currentParagraph = cleanSpeechParagraph,
+                                    smRes = smRes,
+                                    allowCoResideWithLlm = true
+                                )
+                                if (onnxFallback != null) {
+                                    finalSpeakerKey = onnxFallback.speakerKey
+                                    finalConfidence = maxOf(finalConfidence, onnxFallback.confidence)
+                                    finalTier = InferenceTier.ONNX_BERT
+                                    finalReason = "智能切换→轻量ONNX无缝兜底(${onnxFallback.reason})"
+                                    isAmbiguous = false
+                                    stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                                } else {
+                                    finalReason = "${smRes.reason} [智能切换：精准档预读中, 已规则兜底]"
+                                }
+                            }
+                        }
+                    }
+                }
+                InferenceMode.ENHANCED_LOCAL_LLM -> {
+                    // 纯增强档：优先 0ms 查自动滑动预读缓存；未命中才尝试非阻塞实时小 LLM（绝不阻塞卡死）
+                    if (needsSemanticAttribution) {
+                        val cached = chapterPreloader?.lookupCachedSpeaker(safeBook, smRes.segment.text)
+                        if (cached != null) {
+                            finalSpeakerKey = cached.speakerKey
+                            finalConfidence = maxOf(finalConfidence, 0.92)
+                            finalTier = InferenceTier.LOCAL_LLM
+                            finalReason = "自动滑动预读零延迟命中(${cached.reason})"
+                            isAmbiguous = false
+                            stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                        } else {
+                            val llmPick = invokeGatedLocalLlm(safeBook, cleanSpeechParagraph, smRes, settings)
+                            if (llmPick != null) {
+                                finalSpeakerKey = llmPick.first
+                                finalConfidence = maxOf(finalConfidence, 0.89)
+                                finalTier = InferenceTier.LOCAL_LLM
+                                finalReason = "增强档专项小LLM裁决(${llmPick.second})"
+                                isAmbiguous = false
+                                stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                            } else {
+                                finalReason = "${smRes.reason} [增强档忙/预读中, 已秒级规则兜底]"
+                            }
+                        }
                     }
                 }
             }
@@ -283,13 +364,42 @@ class AttributionCoordinator(
         return decisions
     }
 
+    private fun invokeLightOnnxAttributor(
+        bookKey: String,
+        currentParagraph: String,
+        smRes: DialogueStateMachine.StateAttributionResult,
+        allowCoResideWithLlm: Boolean
+    ): com.multitts.assigner.engine.OnnxDialogueAttributor.AttributionPick? {
+        val attributor = modelLifecycleManager.acquireOnnxAttributorOrNull(allowCoResideWithLlm) ?: return null
+        val candidates = buildCandidatePool(bookKey, smRes)
+        val rawHistory = synchronized(recentRawParagraphs) {
+            recentRawParagraphs[bookKey]?.toList().orEmpty()
+        }
+        val historyForPrompt = if (rawHistory.isNotEmpty()) {
+            rawHistory.takeLast(4)
+        } else {
+            stateMachine.getRecentHistory(bookKey)
+                .takeLast(4)
+                .map { it.utteranceText }
+        }
+        return attributor.chooseSpeaker(
+            recentRawParagraphs = historyForPrompt,
+            currentParagraph = currentParagraph,
+            targetUtterance = smRes.segment.text,
+            candidates = candidates
+        )
+    }
+
     private suspend fun invokeGatedLocalLlm(
         bookKey: String,
         currentParagraph: String,
         smRes: DialogueStateMachine.StateAttributionResult,
         settings: ProxySettings
     ): Pair<String, String>? {
-        val backend = modelLifecycleManager.acquireLocalLlmOrNull(settings) ?: return null
+        val backend = modelLifecycleManager.acquireLocalLlmOrNull(
+            settings = settings,
+            allowCoResideWithOnnx = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
+        ) ?: return null
         val candidates = buildCandidatePool(bookKey, smRes)
 
         val rawHistory = synchronized(recentRawParagraphs) {

@@ -128,7 +128,11 @@ class SmartProxyForegroundService : Service() {
     }
 
     private fun buildProxyRunningNotification(settings: com.multitts.assigner.proxy.compat.ProxySettings): Notification {
-        val modeName = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) "轻量档" else "增强档"
+        val modeName = when (settings.inferenceMode) {
+            InferenceMode.LIGHT_ONNX -> "轻量离线"
+            InferenceMode.SMART_HYBRID -> "智能切换"
+            InferenceMode.ENHANCED_LOCAL_LLM -> "增强精准"
+        }
         val driveName = when (settings.downstreamMode) {
             DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH -> "MultiTTS <<标注>>直通"
             DownstreamMode.DIRECT_ANDROID_TTS -> "直控 MultiTTS 切音"

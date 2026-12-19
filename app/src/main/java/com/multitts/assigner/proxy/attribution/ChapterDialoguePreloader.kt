@@ -73,9 +73,11 @@ class ChapterDialoguePreloader(
         return cache[fp]
     }
 
-    /** 实时听书每播放一段时调用，节流触发后台滑动预读 */
+    /** 实时听书每播放一段时调用，节流触发后台滑动预读（增强精准与智能切换模式均生效） */
     fun onParagraphPlayed(bookKey: String, paragraph: String, settings: ProxySettings) {
-        if (settings.inferenceMode != InferenceMode.ENHANCED_LOCAL_LLM) return
+        if (settings.inferenceMode != InferenceMode.ENHANCED_LOCAL_LLM &&
+            settings.inferenceMode != InferenceMode.SMART_HYBRID
+        ) return
         if (paragraph.length < 6) return
         val now = System.currentTimeMillis()
         // 同本书 6 秒内不重复触发定位扫描，避免高并发 IO
@@ -108,7 +110,10 @@ class ChapterDialoguePreloader(
         snippet: String,
         settings: ProxySettings
     ) {
-        val backend = modelLifecycleManager.acquireLocalLlmOrNull(settings) ?: return
+        val backend = modelLifecycleManager.acquireLocalLlmOrNull(
+            settings = settings,
+            allowCoResideWithOnnx = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
+        ) ?: return
         if (!backend.probeReady()) return
 
         val book = findBookByTitle(bookKey) ?: return
@@ -226,7 +231,10 @@ class ChapterDialoguePreloader(
         paragraphs: List<String>,
         settings: ProxySettings
     ) {
-        val backend = modelLifecycleManager.acquireLocalLlmOrNull(settings) ?: return
+        val backend = modelLifecycleManager.acquireLocalLlmOrNull(
+            settings = settings,
+            allowCoResideWithOnnx = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
+        ) ?: return
         val isolatedSm = DialogueStateMachine(nerModelData, roleRegistry)
         val rawHistory = ArrayDeque<String>(6)
 

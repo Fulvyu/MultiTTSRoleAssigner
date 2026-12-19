@@ -104,7 +104,7 @@ if ($BuildType -eq 'Debug') {
 } else {
     $builtApk = Join-Path $projectRoot 'app\build\outputs\apk\release\app-release.apk'
     if (Test-Path $builtApk) {
-        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v7.7.2.apk'
+        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v7.7.3.apk'
         $latestApk = Join-Path $releaseDir 'MultiTTS听书助手-latest.apk'
         Copy-Item -Force $builtApk $outApk
         Copy-Item -Force $builtApk $latestApk

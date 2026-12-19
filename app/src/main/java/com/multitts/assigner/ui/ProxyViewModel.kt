@@ -356,10 +356,13 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         app.modelLifecycleManager.onModeChanged(mode)
         refreshMemoryStats()
         postNotice(
-            if (mode == InferenceMode.LIGHT_ONNX) {
-                "已切换至轻量离线模式：省电流畅，内存占用低"
-            } else {
-                "已切换至增强精准模式：复杂多人对白启用深度语义推理"
+            when (mode) {
+                InferenceMode.LIGHT_ONNX ->
+                    "已切换至轻量离线模式：网文专精 NER + 轻量双向 ONNX 对白归属，省电零卡顿"
+                InferenceMode.SMART_HYBRID ->
+                    "已切换至智能切换模式：音效与有归属对话走轻量，无归属/心理/路人自动切精准（ONNX+GGUF 协同常驻）"
+                InferenceMode.ENHANCED_LOCAL_LLM ->
+                    "已切换至增强精准模式：复杂多人对白启用端侧 0.5B 专项小模型 + 滑动预读"
             }
         )
     }
@@ -384,7 +387,11 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         val nativeMb = (Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).toInt().coerceAtLeast(0)
         val total = jvmUsedMb + nativeMb
         val mode = settings.value.inferenceMode
-        val budget = if (mode == InferenceMode.LIGHT_ONNX) 320 else 960
+        val budget = when (mode) {
+            InferenceMode.LIGHT_ONNX -> 360
+            InferenceMode.SMART_HYBRID -> 1080
+            InferenceMode.ENHANCED_LOCAL_LLM -> 960
+        }
         return MemoryStats(
             totalMb = total,
             appJvmMb = jvmUsedMb,

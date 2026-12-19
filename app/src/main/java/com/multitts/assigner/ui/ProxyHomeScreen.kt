@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BedtimeOff
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
@@ -525,17 +526,28 @@ fun ProxyHomeScreen(
             }
         }
 
-        // 推理档位分段条：轻量离线 vs 增强精准
+        // 推理档位三段式切换条：轻量离线 | 智能切换（推荐） | 增强精准
         BentoIconSegmentedBar(
             options = listOf(
                 "轻量离线" to Icons.Default.Bolt,
+                "智能切换" to Icons.Default.Tune,
                 "增强精准" to Icons.Default.AutoAwesome
             ),
-            selectedIndex = if (settings.inferenceMode == InferenceMode.LIGHT_ONNX) 0 else 1,
+            selectedIndex = when (settings.inferenceMode) {
+                InferenceMode.LIGHT_ONNX -> 0
+                InferenceMode.SMART_HYBRID -> 1
+                InferenceMode.ENHANCED_LOCAL_LLM -> 2
+            },
             onSelect = { idx ->
-                val targetMode = if (idx == 0) InferenceMode.LIGHT_ONNX else InferenceMode.ENHANCED_LOCAL_LLM
+                val targetMode = when (idx) {
+                    0 -> InferenceMode.LIGHT_ONNX
+                    1 -> InferenceMode.SMART_HYBRID
+                    else -> InferenceMode.ENHANCED_LOCAL_LLM
+                }
                 viewModel.switchInferenceMode(targetMode)
-                if (targetMode == InferenceMode.ENHANCED_LOCAL_LLM && settings.ggufModelName.isBlank()) {
+                if ((targetMode == InferenceMode.ENHANCED_LOCAL_LLM || targetMode == InferenceMode.SMART_HYBRID) &&
+                    settings.ggufModelName.isBlank()
+                ) {
                     onOpenLlmSettings()
                 }
             }
