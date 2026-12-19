@@ -16,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "7.6.0"
+        versionCode = 16
+        versionName = "7.6.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -77,6 +77,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            pickFirsts += listOf("**/libc++_shared.so")
+        }
     }
 }
 
@@ -112,10 +115,11 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
-    // 协程、JSON 序列化、ONNX 深度学习推理与网络客户端
+    // 协程、JSON 序列化、ONNX 深度学习推理、端侧 GGUF(llama.cpp) 推理与网络客户端
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
+    implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 单元测试（含桌面端 ONNX Runtime 真模型实测）

@@ -1,7 +1,13 @@
 package com.multitts.assigner.proxy.inference
 
+import dev.ffmpegkit.llama.Llama
+import dev.ffmpegkit.llama.LlamaConfig
+import dev.ffmpegkit.llama.LlamaModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -58,6 +64,7 @@ interface LocalLlmBackend {
     ): String? = null
 
     suspend fun probeReady(): Boolean
+    fun isModelLoadedInMemory(): Boolean = false
     fun release()
 }
 
@@ -134,31 +141,10 @@ object GgufHeaderInspector {
 }
 
 /**
- * 可选本地 JNI llama.cpp 反射挂点：若外部包入了 libllama_jni.so 则自动优先进程内调用，
- * 否则无缝走本机 127.0.0.1 llama-server 离线回环端点（带 GBNF 语法约束）。
- */
-object LlamaNativeBridge {
-    private var loaded = false
-
-    fun tryLoadLibrary(): Boolean {
-        if (loaded) return true
-        loaded = runCatching {
-            System.loadLibrary("llama_jni")
-            true
-        }.getOrDefault(false)
-        return loaded
-    }
-
-    external fun nativeInitModel(modelPath: String, nCtx: Int, threads: Int): Long
-    external fun nativeCompleteConstrained(ctxPtr: Long, prompt: String, grammar: String, maxTokens: Int): String
-    external fun nativeFreeModel(ctxPtr: Long)
-}
-
-/**
  * 纯离线端侧小 LLM 后端：
- *   1. 支持连接本机 127.0.0.1:8080 (如 Termux / 本地 llama-server)；
- *   2. 强制使用 GBNF 语法 `root ::= [0-9]` 限制只输出 1 位候选编号，杜绝小模型发散废话并将单次耗时压到极限；
- *   3. 配合外层硬超时（默认 1000ms）保证任何情况下听书绝不卡音。
+ *   1. 优先使用 App 内置的 llama.cpp 原生引擎（dev.ffmpegkit.llama）进程内直跑已导入的 .gguf 模型，零外部依赖无需 Termux；
+ *   2. 若未导入 .gguf 文件，则回落连接本机 127.0.0.1:8080 (如 Termux / 本地 llama-server，支持 GBNF 语法约束)；
+ *   3. 配合外层硬超时保证实时听书绝不卡音，离线人名复核/称谓归并则给予充足推理时间。
  */
 class LocalLlamaServerBackend(
     private val endpointBaseUrl: String,
@@ -166,18 +152,24 @@ class LocalLlamaServerBackend(
     timeoutMs: Long = 1000L
 ) : LocalLlmBackend {
 
+    private val requestTimeoutMs = timeoutMs.coerceIn(300L, 5000L)
+    private val inferenceMutex = Mutex()
+    @Volatile
+    private var embeddedModel: LlamaModel? = null
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(350, TimeUnit.MILLISECONDS)
-        .readTimeout(timeoutMs.coerceIn(300L, 5000L), TimeUnit.MILLISECONDS)
+        .readTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(500, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
-    private var nativeHandle: Long = 0L
+
+    override fun isModelLoadedInMemory(): Boolean = embeddedModel?.isLoaded == true
 
     override suspend fun probeReady(): Boolean = withContext(Dispatchers.IO) {
-        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary()) {
-            return@withContext ensureNativeInit()
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            if (ensureEmbeddedModelLoaded() != null) return@withContext true
         }
         val base = endpointBaseUrl.trimEnd('/')
         if (!isLoopbackUrl(base)) return@withContext false
@@ -198,13 +190,16 @@ class LocalLlamaServerBackend(
         val maxIdx = minOf(candidates.size, 9)
         val grammar = "root ::= [0-$maxIdx]"
 
-        // 1. 优先尝试进程内 JNI (若打包了 libllama_jni.so)
-        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
-            val out = runCatching {
-                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, grammar, 3)
-            }.getOrNull()
+        // 1. 优先使用内置 llama.cpp 进程内直跑已导入的 GGUF 模型
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val out = completeEmbedded(
+                systemPrompt = "你是中文小说对白角色裁判，只输出一位数字编号。",
+                userPrompt = prompt,
+                maxTokens = 4,
+                callTimeoutMs = maxOf(requestTimeoutMs, 2500L)
+            )
             val parsed = parseChoiceIndex(out, candidates)
-            if (parsed != null) return@withContext parsed to "JNI端侧单选"
+            if (parsed != null) return@withContext parsed to "内置llama.cpp单选"
         }
 
         // 2. 回落本机离线 llama-server 回环端口（/completion 支持 GBNF grammar）
@@ -247,11 +242,14 @@ class LocalLlamaServerBackend(
         if (cleanName.isEmpty()) return@withContext null
         val prompt = buildNameVerificationPrompt(cleanName, contexts, knownRoster)
 
-        // 1. 优先进程内 JNI
-        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
-            val out = runCatching {
-                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, "", 16)
-            }.getOrNull()
+        // 1. 优先内置 llama.cpp 进程内推理
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val out = completeEmbedded(
+                systemPrompt = "你是中文小说人名校对器，只输出 KEEP、DROP 或 FIX:真实人名，不要解释。",
+                userPrompt = prompt,
+                maxTokens = 16,
+                callTimeoutMs = 15_000L
+            )
             val parsed = parseNameVerificationReply(out, cleanName)
             if (parsed != null) return@withContext parsed
         }
@@ -295,11 +293,14 @@ class LocalLlamaServerBackend(
         val candidateNames = candidates.map { it.first }
         val prompt = buildTitleAliasMatchPrompt(cleanAlias, aliasContexts, candidates)
 
-        // 1. 优先进程内 JNI
-        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
-            val out = runCatching {
-                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, "", 16)
-            }.getOrNull()
+        // 1. 优先内置 llama.cpp 进程内推理
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val out = completeEmbedded(
+                systemPrompt = "你是中文小说人物同指判定助手，只输出匹配的候选人名、编号或 NONE，不要解释。",
+                userPrompt = prompt,
+                maxTokens = 16,
+                callTimeoutMs = 15_000L
+            )
             val parsed = parseTitleAliasMatchReply(out, candidateNames)
             if (parsed != null) return@withContext parsed.takeIf { it != "NONE" }
         }
@@ -334,20 +335,67 @@ class LocalLlamaServerBackend(
     }
 
     override fun release() {
-        if (nativeHandle != 0L) {
-            runCatching { LlamaNativeBridge.nativeFreeModel(nativeHandle) }
-            nativeHandle = 0L
+        val model = embeddedModel
+        embeddedModel = null
+        if (model != null) {
+            try {
+                Llama.releaseModel(model)
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun ensureNativeInit(): Boolean {
-        if (nativeHandle != 0L) return true
+    private suspend fun ensureEmbeddedModelLoaded(): LlamaModel? {
+        embeddedModel?.takeIf { it.isLoaded }?.let { return it }
+        if (ggufModelPath.isBlank()) return null
         val file = File(ggufModelPath)
-        if (!file.exists()) return false
-        nativeHandle = runCatching {
-            LlamaNativeBridge.nativeInitModel(file.absolutePath, 1024, 4)
-        }.getOrDefault(0L)
-        return nativeHandle != 0L
+        if (!file.exists() || !file.isFile) return null
+        return inferenceMutex.withLock {
+            embeddedModel?.takeIf { it.isLoaded }?.let { return@withLock it }
+            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+            val loaded = try {
+                Llama.loadModel(
+                    modelPath = file.absolutePath,
+                    config = LlamaConfig(
+                        contextSize = 1024,
+                        threads = threads,
+                        temperature = 0.0f
+                    )
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (loaded != null && loaded.isLoaded) {
+                embeddedModel = loaded
+                loaded
+            } else {
+                null
+            }
+        }
+    }
+
+    private suspend fun completeEmbedded(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        callTimeoutMs: Long
+    ): String? {
+        ensureEmbeddedModelLoaded() ?: return null
+        return inferenceMutex.withLock {
+            val active = embeddedModel?.takeIf { it.isLoaded } ?: return@withLock null
+            withTimeoutOrNull(callTimeoutMs) {
+                try {
+                    Llama.complete(
+                        model = active,
+                        prompt = userPrompt,
+                        systemPrompt = systemPrompt,
+                        maxTokens = maxTokens
+                    ).text
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
     }
 
     companion object {

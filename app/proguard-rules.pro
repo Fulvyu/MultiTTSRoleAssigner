@@ -26,6 +26,7 @@
 -keep class com.multitts.assigner.data.db.** { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
 
-# 本地 JNI 推理挂点与 ONNX Runtime
+# 本地 JNI 推理挂点、端侧 llama.cpp AAR 与 ONNX Runtime
 -keep class com.multitts.assigner.proxy.inference.LlamaNativeBridge { *; }
+-keep class dev.ffmpegkit.llama.** { *; }
 -keep class ai.onnxruntime.** { *; }

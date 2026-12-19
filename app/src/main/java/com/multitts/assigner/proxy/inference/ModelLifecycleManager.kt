@@ -166,7 +166,8 @@ class ModelLifecycleManager(
 
     fun activeEngineSummary(): String = when {
         onnxNer != null -> "ONNX BERT 已加载 (~100MB)"
-        localLlm != null -> "增强档端侧 LLM 已就绪"
+        localLlm?.isModelLoadedInMemory() == true -> "内置 llama.cpp 已加载 GGUF"
+        localLlm != null -> "端侧 LLM 已配置（按需自动加载）"
         else -> "当前按需待命 (0MB 模型驻留)"
     }
 

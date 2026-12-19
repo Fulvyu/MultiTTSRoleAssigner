@@ -438,7 +438,11 @@ fun LocalLlmSubScreen(
                 Text("外置 GGUF 模型管理", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = if (settings.ggufModelName.isNotBlank()) "已导入：${settings.ggufModelName} (${settings.ggufModelSizeMb} MB)" else "未导入外置模型（仅在切到“增强精准”且多人歧义时使用）",
+                    text = if (settings.ggufModelName.isNotBlank()) {
+                        "已导入：${settings.ggufModelName} (${settings.ggufModelSizeMb} MB) · 已内置 llama.cpp 引擎，离线直跑无需 Termux"
+                    } else {
+                        "未导入外置模型（已内置 llama.cpp 推理引擎，导入 .gguf 即可纯离线运行）"
+                    },
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
