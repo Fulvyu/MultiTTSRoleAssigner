@@ -96,8 +96,23 @@ interface VoiceDao {
     @Query("UPDATE voices SET isPinned = :pinned, isBlacklisted = CASE WHEN :pinned THEN 0 ELSE isBlacklisted END WHERE id = :id")
     suspend fun setPinned(id: String, pinned: Boolean)
 
-    @Query("UPDATE voices SET isBlacklisted = :blacklisted, isPinned = CASE WHEN :blacklisted THEN 0 ELSE isPinned END WHERE id = :id")
+    @Query("UPDATE voices SET isBlacklisted = :blacklisted, isPinned = CASE WHEN :blacklisted THEN 0 ELSE isPinned END, isPendingReview = 0 WHERE id = :id")
     suspend fun setBlacklisted(id: String, blacklisted: Boolean)
+
+    @Query("UPDATE voices SET isPendingReview = 0, isBlacklisted = 0 WHERE id = :id")
+    suspend fun approveNewVoice(id: String)
+
+    @Query("UPDATE voices SET isPendingReview = 0 WHERE isPendingReview = 1")
+    suspend fun approveAllNewVoices()
+
+    @Query("UPDATE voices SET pool = :pool, gender = :gender, isNarrator = :isNarrator, isUserRegrouped = 1, isPendingReview = 0 WHERE id = :id")
+    suspend fun updateVoiceGrouping(id: String, pool: String, gender: String, isNarrator: Boolean)
+
+    @Query("DELETE FROM voices WHERE id = :id")
+    suspend fun deleteVoiceById(id: String): Int
+
+    @Query("DELETE FROM voices WHERE id IN (:ids)")
+    suspend fun deleteVoicesByIds(ids: List<String>): Int
 
     @Query("UPDATE voices SET isNarratorExcluded = :excluded WHERE id = :id")
     suspend fun setNarratorExcluded(id: String, excluded: Boolean)
@@ -163,7 +178,7 @@ interface BlacklistDao {
         EngineStateEntity::class,
         BlacklistWordEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -202,6 +217,15 @@ abstract class AppDatabase : RoomDatabase() {
                         "word TEXT NOT NULL, " +
                         "PRIMARY KEY(word))"
                 )
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voices ADD COLUMN isPendingReview INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE voices ADD COLUMN isUserRegrouped INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE voices ADD COLUMN sourceRelativePath TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE voices ADD COLUMN discoveredAtMs INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

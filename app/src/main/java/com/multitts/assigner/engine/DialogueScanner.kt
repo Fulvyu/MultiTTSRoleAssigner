@@ -56,11 +56,13 @@ class DialogueScanner(
     fun scanParagraphs(
         paragraphs: List<String>,
         scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        threadCount: Int = 1,
         isCancelled: () -> Boolean = { false },
         onProgress: ((ScanProgress) -> Unit)? = null
     ): List<RoleCandidate> {
         return runPipeline(
             scanMode = scanMode,
+            threadCount = threadCount,
             isCancelled = isCancelled,
             onProgress = onProgress
         ) { consumer ->
@@ -72,11 +74,13 @@ class DialogueScanner(
         tempParagraphFile: File,
         totalParagraphs: Int,
         scanMode: ScanMode = ScanMode.DIALOGUE_WINDOW,
+        threadCount: Int = 1,
         isCancelled: () -> Boolean = { false },
         onProgress: ((ScanProgress) -> Unit)? = null
     ): List<RoleCandidate> {
         return runPipeline(
             scanMode = scanMode,
+            threadCount = threadCount,
             isCancelled = isCancelled,
             onProgress = onProgress
         ) { consumer ->
@@ -88,10 +92,25 @@ class DialogueScanner(
 
     private fun runPipeline(
         scanMode: ScanMode,
+        threadCount: Int,
         isCancelled: () -> Boolean,
         onProgress: ((ScanProgress) -> Unit)?,
         streamParagraphs: ((String) -> Unit) -> Unit
     ): List<RoleCandidate> {
+        // 降低扫描线程优先级，避免后台全书扫描抢占前台应用 CPU 导致卡顿
+        runCatching {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        }
+
+        val safeThreads = threadCount.coerceIn(1, 4)
+        val throttleMs = if (bertNer != null) {
+            when (safeThreads) {
+                1 -> 35L
+                2 -> 18L
+                else -> 6L
+            }
+        } else 0L
+
         onProgress?.invoke(
             ScanProgress(
                 stage = "提取小说对话窗口",
@@ -104,6 +123,7 @@ class DialogueScanner(
 
         val slots = ArrayList<DialogueSlot>(1024)
         val extraFullTextParagraphs = ArrayList<Pair<String, Long>>()
+        val maxExtraFullTextParagraphs = 6000
         var charBudget = 0L
         val fastSampleLimit = 150_000L
 
@@ -129,8 +149,9 @@ class DialogueScanner(
                         slots.add(DialogueSlot(beforeW, afterW, charOffset = paraStart + q.openIdx))
                     }
                 }
-            } else if (scanMode == ScanMode.FULL_TEXT) {
-                extraFullTextParagraphs.add(para to paraStart)
+            } else if (scanMode == ScanMode.FULL_TEXT && para.length >= 8 && extraFullTextParagraphs.size < maxExtraFullTextParagraphs) {
+                // 限制长书非对话段缓存上限，避免百万字小说后台扫描占用过高内存
+                extraFullTextParagraphs.add(para.take(260) to paraStart)
             }
         }
 
@@ -143,9 +164,15 @@ class DialogueScanner(
         val windowList = uniqueWindows.toList()
         val windowEntities = HashMap<String, List<NerEntity>>(windowList.size)
 
-        // 批量推理所有对话窗口（支持协作式中断保留已算完结果）
+        // 批量推理所有对话窗口（支持协作式中断保留已算完结果，按线程档位控制批大小与让出间隔）
         val totalWin = windowList.size.coerceAtLeast(1)
-        val batchSize = if (bertNer != null) 12 else 64
+        val batchSize = if (bertNer != null) {
+            when (safeThreads) {
+                1 -> 4
+                2 -> 6
+                else -> 10
+            }
+        } else 64
         var processedWin = 0
         val previewRoles = HashSet<String>()
 
@@ -176,6 +203,12 @@ class DialogueScanner(
                     canStopEarly = true
                 )
             )
+            if (throttleMs > 0L && offset < windowList.size && !isCancelled()) {
+                try {
+                    Thread.sleep(throttleMs)
+                } catch (_: InterruptedException) {
+                }
+            }
         }
 
         // 对已完成推理的对话槽位归因说话人
@@ -253,13 +286,17 @@ class DialogueScanner(
         if (scanMode == ScanMode.FULL_TEXT && bertNer != null && extraFullTextParagraphs.isNotEmpty() && !isCancelled()) {
             val nonDialogueMentions = HashMap<String, NonDialogueMentionStats>()
             val totalExtra = extraFullTextParagraphs.size
-            val paraBatch = 8
+            val paraBatch = when (safeThreads) {
+                1 -> 3
+                2 -> 5
+                else -> 8
+            }
             var pOff = 0
             while (pOff < totalExtra && !isCancelled()) {
                 val pEnd = minOf(totalExtra, pOff + paraBatch)
                 val subItems = extraFullTextParagraphs.subList(pOff, pEnd)
                 val subParas = subItems.map { it.first }
-                val res = bertNer.extractLongTextsBatch(subParas, batchSize = 8, maxSeqLen = 128)
+                val res = bertNer.extractLongTextsBatch(subParas, batchSize = paraBatch, maxSeqLen = 128)
                 for (k in res.indices) {
                     val (paraText, paraStart) = subItems[k]
                     for (ent in res[k]) {
@@ -284,6 +321,12 @@ class DialogueScanner(
                         canStopEarly = true
                     )
                 )
+                if (throttleMs > 0L && pOff < totalExtra && !isCancelled()) {
+                    try {
+                        Thread.sleep(throttleMs)
+                    } catch (_: InterruptedException) {
+                    }
+                }
             }
             for ((name, mStats) in nonDialogueMentions) {
                 if (mStats.count >= 2 && !statsMap.containsKey(name)) {

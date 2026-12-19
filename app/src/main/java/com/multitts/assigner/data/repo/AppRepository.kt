@@ -19,6 +19,7 @@ import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.SortMetric
+import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
@@ -27,6 +28,7 @@ import com.multitts.assigner.engine.LegadoBookshelfResponse
 import com.multitts.assigner.engine.LegadoClient
 import com.multitts.assigner.engine.LegadoConfig
 import com.multitts.assigner.engine.LlmRefiner
+import com.multitts.assigner.engine.MultiTtsDirectorySync
 import com.multitts.assigner.engine.MultiTtsExporter
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.engine.OnnxBertNer
@@ -108,8 +110,11 @@ class AppRepository(
      * 经由全应用统一的 ModelLifecycleManager 获取单份 12 层中文 RoBERTa-base ONNX 模型，
      * 避免扫描与听书代理各自缓存占用双倍原生内存。
      */
-    private fun getOrInitOnnxNer(onProgress: (ScanProgress) -> Unit): OnnxBertNer {
-        return modelLifecycleManager.acquireOnnxNerOrNull(onProgress)
+    private fun getOrInitOnnxNer(
+        onProgress: (ScanProgress) -> Unit,
+        preferredThreads: Int? = null
+    ): OnnxBertNer {
+        return modelLifecycleManager.acquireOnnxNerOrNull(onProgress, preferredThreads)
             ?: throw IllegalStateException("无法初始化 12 层中文 NER 模型，请确认内置 model.int8.onnx 完整")
     }
 
@@ -133,7 +138,8 @@ class AppRepository(
                 .trim()
                 .ifEmpty { "未命名小说" }
 
-            val bertNer = getOrInitOnnxNer(onProgress)
+            val scanThreads = settingsStore.settings.value.scanThreadCount.coerceIn(1, 4)
+            val bertNer = getOrInitOnnxNer(onProgress, preferredThreads = scanThreads)
             onProgress(ScanProgress("读取文本文件", 0.07f, "正在解析 $fileName"))
 
             val tmpFile = File.createTempFile("scan_para_", ".txt", context.cacheDir)
@@ -158,6 +164,7 @@ class AppRepository(
                     tempParagraphFile = tmpFile,
                     totalParagraphs = paragraphCount,
                     scanMode = scanMode,
+                    threadCount = scanThreads,
                     isCancelled = isCancelled
                 ) { p ->
                     onProgress(
@@ -274,6 +281,7 @@ class AppRepository(
                 bookId
             } finally {
                 tmpFile.delete()
+                modelLifecycleManager.releaseOnnxNerNow()
             }
         }
     }
@@ -315,7 +323,8 @@ class AppRepository(
                 httpBaseUrl = settings.legadoHttpBaseUrl
             )
 
-            val bertNer = getOrInitOnnxNer(onProgress)
+            val scanThreads = settings.scanThreadCount.coerceIn(1, 4)
+            val bertNer = getOrInitOnnxNer(onProgress, preferredThreads = scanThreads)
             onProgress(ScanProgress("读取阅读目录", 0.04f, "正在获取《${legadoBook.name}》目录..."))
 
             val existingBook = db.bookDao().getByLegadoUrl(legadoBook.bookUrl)
@@ -422,6 +431,7 @@ class AppRepository(
                     tempParagraphFile = tmpFile,
                     totalParagraphs = paragraphCount,
                     scanMode = scanMode,
+                    threadCount = scanThreads,
                     isCancelled = isCancelled
                 ) { p ->
                     onProgress(
@@ -575,6 +585,7 @@ class AppRepository(
                 bookId
             } finally {
                 tmpFile.delete()
+                modelLifecycleManager.releaseOnnxNerNow()
             }
         }
     }
@@ -772,6 +783,128 @@ class AppRepository(
         db.voiceDao().setBlacklisted(voiceId, blacklisted)
     }
 
+    suspend fun approveNewVoice(voiceId: String) = withContext(Dispatchers.IO) {
+        db.voiceDao().approveNewVoice(voiceId)
+    }
+
+    suspend fun approveAllNewVoices() = withContext(Dispatchers.IO) {
+        db.voiceDao().approveAllNewVoices()
+    }
+
+    suspend fun updateVoiceGrouping(
+        voiceId: String,
+        pool: VoicePool,
+        gender: Gender,
+        isNarrator: Boolean
+    ) = withContext(Dispatchers.IO) {
+        db.voiceDao().updateVoiceGrouping(voiceId, pool.name, gender.name, isNarrator)
+    }
+
+    /**
+     * 排除音色，并尝试同步删除已授权 MultiTTS 目录中对应的 config.yaml 条目与独立文件。
+     */
+    suspend fun excludeAndDeleteVoiceFromMultiTts(voiceId: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val all = db.voiceDao().getAll()
+            val target = all.firstOrNull { it.id == voiceId }
+                ?: throw IllegalArgumentException("未找到该音色")
+            val dirUriStr = settingsStore.settings.value.multiTtsDirUri
+            if (dirUriStr.isBlank()) {
+                db.voiceDao().setBlacklisted(voiceId, true)
+                return@runCatching "尚未链接 MultiTTS 目录，已将「${target.displayName}」在本地排除"
+            }
+            val treeUri = Uri.parse(dirUriStr)
+            val delRes = MultiTtsDirectorySync.deleteVoiceFromMultiTtsDir(context, treeUri, target)
+            if (delRes.success) {
+                db.voiceDao().deleteVoiceById(voiceId)
+                refreshEngineCounters()
+            } else {
+                db.voiceDao().setBlacklisted(voiceId, true)
+            }
+            delRes.message
+        }
+    }
+
+    /**
+     * 同步用户授权的 MultiTTS 语音目录（支持启动自动同步与手动刷新）：
+     *   - 已有音色保留用户排除/置顶/排序与手动重新分组；
+     *   - 新增音色自动进入 NEW 栏（首次初始化空库时直接入库避免堆积）。
+     */
+    suspend fun syncMultiTtsDirectory(
+        treeUri: Uri,
+        dirDisplayName: String? = null
+    ): Result<MultiTtsDirectorySync.MultiTtsSyncSummary> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resolvedName = dirDisplayName?.takeIf { it.isNotBlank() }
+                ?: MultiTtsDirectorySync.resolveTreeDisplayName(context, treeUri)
+            val scanRes = MultiTtsDirectorySync.scanDirectory(context, treeUri)
+            if (scanRes.scannedVoices.isEmpty()) {
+                throw IllegalStateException("在「$resolvedName」中未找到有效的 config.yaml、voice_pool.yaml 或 .zip 语音包")
+            }
+
+            val existing = db.voiceDao().getAll()
+            val markNewAsPending = existing.isNotEmpty()
+            val nowMs = System.currentTimeMillis()
+            val diff = MultiTtsDirectorySync.diffAndMergeVoices(
+                scannedVoices = scanRes.scannedVoices,
+                existingVoices = existing,
+                markNewAsPending = markNewAsPending,
+                nowMs = nowMs
+            )
+
+            db.voiceDao().insertAll(diff.mergedEntities)
+            if (diff.removedVoiceIds.isNotEmpty()) {
+                db.voiceDao().deleteVoicesByIds(diff.removedVoiceIds)
+            }
+
+            val onlineIds = scanRes.scannedVoices.filter { it.profile.isOnline }.map { it.profile.id }.toSet()
+            val offlineIds = scanRes.scannedVoices.filter { !it.profile.isOnline }.map { it.profile.id }.toSet()
+            onlineEngineConfigStore.mergeImported(
+                engines = scanRes.engines,
+                onlineIds = onlineIds,
+                offlineIds = offlineIds,
+                voiceParams = scanRes.voiceParams
+            )
+
+            refreshEngineCounters()
+            settingsStore.update {
+                it.copy(
+                    multiTtsDirUri = treeUri.toString(),
+                    multiTtsDirName = resolvedName,
+                    lastMultiTtsSyncMs = nowMs
+                )
+            }
+
+            MultiTtsDirectorySync.MultiTtsSyncSummary(
+                totalVoices = diff.mergedEntities.size,
+                newCount = if (markNewAsPending) diff.newVoiceIds.size else 0,
+                removedCount = diff.removedVoiceIds.size,
+                scannedFiles = scanRes.scannedFileCount,
+                dirName = resolvedName
+            )
+        }
+    }
+
+    private suspend fun refreshEngineCounters() {
+        val allAfter = db.voiceDao().getAll()
+        val existingEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
+        val activeCodes = allAfter.map { it.engineCode }.toSet()
+        for (oldCode in existingEngines.keys) {
+            if (oldCode !in activeCodes) {
+                db.voiceDao().deleteEngine(oldCode)
+            }
+        }
+        val refreshedEngines = allAfter.groupBy { it.engineCode }.map { (code, list) ->
+            EngineStateEntity(
+                engineCode = code,
+                engineName = list.first().engineName,
+                isEnabled = existingEngines[code]?.isEnabled ?: true,
+                voiceCount = list.size
+            )
+        }
+        db.voiceDao().insertEngines(refreshedEngines)
+    }
+
     suspend fun setVoiceNarratorExcluded(voiceId: String, excluded: Boolean) = withContext(Dispatchers.IO) {
         db.voiceDao().setNarratorExcluded(voiceId, excluded)
     }
@@ -888,10 +1021,20 @@ class AppRepository(
             } ?: throw IllegalStateException("无法读取所选语音包文件")
 
             val imported = pack.voices
-            val existingMap = db.voiceDao().getAll().associateBy { it.id }
+            val existingList = db.voiceDao().getAll()
+            val existingMap = existingList.associateBy { it.id }
+            val markNewAsPending = existingList.isNotEmpty()
+            val nowMs = System.currentTimeMillis()
             val merged = imported.map { profile ->
                 val old = existingMap[profile.id]
-                VoiceProfileEntity.fromProfile(profile, old?.toPreference())
+                VoiceProfileEntity.fromProfile(
+                    profile = profile,
+                    pref = old?.toPreference(),
+                    existing = old,
+                    isPendingReviewOverride = old?.isPendingReview ?: markNewAsPending,
+                    sourceRelativePathOverride = if (old?.sourceRelativePath.isNullOrBlank()) fileName else old?.sourceRelativePath,
+                    discoveredAtMsOverride = old?.discoveredAtMs?.takeIf { it > 0L } ?: nowMs
+                )
             }
             db.voiceDao().insertAll(merged)
 

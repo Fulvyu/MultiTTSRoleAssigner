@@ -16,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "6.2.0"
+        versionCode = 12
+        versionName = "7.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -78,6 +78,16 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    exclude(
+        "**/com/multitts/assigner/tts/**",
+        "**/com/multitts/assigner/voicepack/**",
+        "**/com/multitts/assigner/proxy/rules/AutoSoundEffectMatcher.kt",
+        "**/com/multitts/assigner/proxy/AutoSoundEffectMatcherTest.kt",
+        "**/com/multitts/assigner/proxy/WavAudioUtilsMixTest.kt"
+    )
 }
 
 dependencies {

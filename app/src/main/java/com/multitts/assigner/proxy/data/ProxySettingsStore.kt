@@ -32,18 +32,21 @@ class ProxySettingsStore(context: Context) {
     }
 
     private fun loadInitial(): ProxySettings {
-        val raw = prefs.getString(KEY_JSON, null) ?: return ProxySettings(markupModeMigratedV62 = true)
+        val raw = prefs.getString(KEY_JSON, null)
+            ?: return ProxySettings(markupModeMigratedV62 = true, directModeMigratedV72 = true)
         val parsed = runCatching { json.decodeFromString<ProxySettings>(raw) }
-            .getOrDefault(ProxySettings(markupModeMigratedV62 = true))
-        if (!parsed.markupModeMigratedV62) {
-            val migratedMode = if (parsed.downstreamMode == DownstreamMode.DIRECT_ANDROID_TTS) {
-                DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH
+            .getOrDefault(ProxySettings(markupModeMigratedV62 = true, directModeMigratedV72 = true))
+        if (!parsed.directModeMigratedV72) {
+            val migratedMode = if (parsed.downstreamMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH) {
+                DownstreamMode.DIRECT_ANDROID_TTS
             } else {
                 parsed.downstreamMode
             }
             val updated = parsed.copy(
                 downstreamMode = migratedMode,
-                markupModeMigratedV62 = true
+                useDownstreamForwarder = true,
+                markupModeMigratedV62 = true,
+                directModeMigratedV72 = true
             )
             prefs.edit().putString(KEY_JSON, json.encodeToString(updated)).apply()
             return updated

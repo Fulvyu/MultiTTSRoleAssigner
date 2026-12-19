@@ -351,15 +351,16 @@ class HybridRoutingAndMarkupTest {
             tierUsed = InferenceTier.STATE_MACHINE,
             reason = "显式"
         )
+        val markupSettings = ProxySettings(downstreamMode = DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH)
         assertEquals(
             MultiTtsDownstreamClient.BatchRoutingPlan.WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH,
-            client.inspectBatchRoutingPlan(listOf(offlineDec), ProxySettings(), null, "“你好”")
+            client.inspectBatchRoutingPlan(listOf(offlineDec), markupSettings, null, "“你好”")
         )
 
         val mixedDec = offlineDec.copy(assignedVoiceId = "mstrans_zh-CN-YunxiNeural", assignedVoiceCode = "zh-CN-YunxiNeural")
         assertEquals(
             MultiTtsDownstreamClient.BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING,
-            client.inspectBatchRoutingPlan(listOf(offlineDec, mixedDec), ProxySettings(), null, "“你好”“我来了”")
+            client.inspectBatchRoutingPlan(listOf(offlineDec, mixedDec), markupSettings, null, "“你好”“我来了”")
         )
     }
 

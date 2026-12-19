@@ -159,14 +159,15 @@ class RoleRegistry(
         return out
     }
 
-    /** 解析角色对应的音色 ID 与显示名，若未分配则按性别/年龄从可用语音池自动稳定分配并触发持久化回调 */
+    /** 解析角色对应的音色 ID 与显示名，若未分配则按性别/年龄从用户已审核音色库自动稳定分配并避开近场撞音 */
     @Synchronized
     fun resolveOrAssignVoice(
         bookGroup: String,
         speakerKey: String,
         settings: ProxySettings,
         hintContext: String = "",
-        genderHint: Gender = Gender.UNKNOWN
+        genderHint: Gender = Gender.UNKNOWN,
+        nearbyUsedVoiceIds: Set<String> = emptySet()
     ): ResolvedVoice {
         when (speakerKey) {
             SpecialRoles.NARRATOR_KEY -> {
@@ -235,13 +236,33 @@ class RoleRegistry(
         }
         val inferredAge = existing?.ageGroup?.takeIf { it != AgeGroup.UNKNOWN } ?: inferAge(canonical, hintContext)
 
-        // 若外部 roles.zip 或书库已配置对应性别×年龄的通用路人桶（如 青年男/青年女），优先复用
-        val bucketSpeaker = findImportedPasserbyBucket(groupMap, inferredGender, inferredAge)
-        val chosenVoice = if (bucketSpeaker != null) {
-            findVoice(bucketSpeaker.speakerId)
+        // 优先从用户已审核/手工分组的音色库中挑选同池未占用音色，避免把所有新角色一股脑塞进单个路人桶；
+        // 仅当目标池已全部用完时，再回落复用通用路人桶或避开近场 5000 字已用音色进行复用。
+        val unusedCuratedVoice = pickVoiceForCharacter(
+            bookGroup = bookGroup,
+            name = canonical,
+            gender = inferredGender,
+            age = inferredAge,
+            settings = settings,
+            nearbyUsedVoiceIds = nearbyUsedVoiceIds,
+            requireUnused = true
+        )
+        val bucketSpeaker = if (unusedCuratedVoice == null) {
+            findImportedPasserbyBucket(groupMap, inferredGender, inferredAge)
         } else {
-            pickVoiceForCharacter(bookGroup, canonical, inferredGender, inferredAge, settings)
+            null
         }
+        val chosenVoice = unusedCuratedVoice
+            ?: bucketSpeaker?.let { findVoice(it.speakerId) }
+            ?: pickVoiceForCharacter(
+                bookGroup = bookGroup,
+                name = canonical,
+                gender = inferredGender,
+                age = inferredAge,
+                settings = settings,
+                nearbyUsedVoiceIds = nearbyUsedVoiceIds,
+                requireUnused = false
+            )
 
         val resolvedSpeakerId = chosenVoice?.id
             ?: bucketSpeaker?.speakerId
@@ -412,7 +433,9 @@ class RoleRegistry(
         name: String,
         gender: Gender,
         age: AgeGroup,
-        settings: ProxySettings
+        settings: ProxySettings,
+        nearbyUsedVoiceIds: Set<String> = emptySet(),
+        requireUnused: Boolean = false
     ): VoiceSpeaker? {
         val usedIds = bookRoles[bookGroup]?.values?.map { it.speakerId }?.toHashSet().orEmpty()
         val reservedIds = setOf(
@@ -463,15 +486,34 @@ class RoleRegistry(
                 return unusedInPool.first()
             }
         }
+        if (requireUnused) return null
 
-        // 若音色已用满，按姓名哈希在同性别池稳定分配
+        // 若音色已用满，优先在同池/同性别中避开近 5000 字活跃角色的音色，防止同场对话撞音
+        for (pool in targetPools) {
+            val nonCollidingInPool = all.filter {
+                it.pool == pool &&
+                    it.effectiveVoiceKey() !in reservedIds &&
+                    it.id !in reservedIds &&
+                    it.effectiveVoiceKey() !in nearbyUsedVoiceIds &&
+                    it.id !in nearbyUsedVoiceIds
+            }.sortedByDescending { it.naturalnessScore }
+            if (nonCollidingInPool.isNotEmpty()) {
+                val idx = (name.hashCode() and 0x7FFFFFFF) % minOf(nonCollidingInPool.size, 6)
+                return nonCollidingInPool[idx]
+            }
+        }
+
         val sameGender = all.filter {
             it.gender == (if (gender == Gender.UNKNOWN) Gender.MALE else gender) &&
-                it.effectiveVoiceKey() !in reservedIds
+                it.effectiveVoiceKey() !in reservedIds &&
+                it.id !in reservedIds
         }.sortedByDescending { it.naturalnessScore }
-        if (sameGender.isNotEmpty()) {
-            val idx = (name.hashCode() and 0x7FFFFFFF) % minOf(sameGender.size, 8)
-            return sameGender[idx]
+        val nonCollidingGender = sameGender.filter {
+            it.effectiveVoiceKey() !in nearbyUsedVoiceIds && it.id !in nearbyUsedVoiceIds
+        }.ifEmpty { sameGender }
+        if (nonCollidingGender.isNotEmpty()) {
+            val idx = (name.hashCode() and 0x7FFFFFFF) % minOf(nonCollidingGender.size, 8)
+            return nonCollidingGender[idx]
         }
         return pickFallbackVoice(gender)
     }
@@ -532,14 +574,33 @@ class RoleRegistry(
     }
 
     private fun inferAge(name: String, context: String): AgeGroup {
-        val combined = "$name $context"
+        // 剔除引号内台词，避免年轻人喊“爷爷/前辈”被误判为老年
+        val narrationOnly = stripQuotedDialogue(context)
+        val nameIdx = if (name.isNotBlank()) narrationOnly.indexOf(name) else -1
+        val localSlice = if (nameIdx >= 0) {
+            val start = maxOf(0, nameIdx - 12)
+            val end = minOf(narrationOnly.length, nameIdx + name.length + 22)
+            narrationOnly.substring(start, end)
+        } else {
+            narrationOnly.take(60)
+        }
+        val combined = "$name $localSlice"
+        val oldCues = listOf(
+            "老头", "老者", "老夫", "爷爷", "奶奶", "婆婆", "老太太", "老爷子", "老妪",
+            "老伯", "老丈", "老汉", "老翁", "老祖", "太上", "师祖", "前辈", "长老", "白发苍苍", "鹤发"
+        )
+        val childCues = listOf(
+            "小女孩", "小男孩", "男童", "女童", "婴儿", "孩童", "幼童", "小童",
+            "娃娃", "小丫头", "小家伙", "稚子", "童子", "奶声奶气"
+        )
+        val middleCues = listOf(
+            "中年", "大叔", "大婶", "阿姨", "教授", "主任", "掌柜", "管事", "老板",
+            "将军", "县令", "宗主", "掌门", "夫人", "伯父", "伯母", "叔父", "师叔", "大汉"
+        )
         return when {
-            combined.contains("老头") || combined.contains("老者") || combined.contains("爷爷") ||
-                combined.contains("奶奶") || combined.contains("婆婆") || combined.contains("老太太") -> AgeGroup.OLD
-            combined.contains("小女孩") || combined.contains("小男孩") || combined.contains("男童") ||
-                combined.contains("女童") || combined.contains("婴儿") || combined.contains("孩童") -> AgeGroup.CHILD
-            combined.contains("中年") || combined.contains("大叔") || combined.contains("阿姨") ||
-                combined.contains("教授") || combined.contains("主任") -> AgeGroup.MIDDLE
+            oldCues.any { combined.contains(it) } -> AgeGroup.OLD
+            childCues.any { combined.contains(it) } -> AgeGroup.CHILD
+            middleCues.any { combined.contains(it) } -> AgeGroup.MIDDLE
             else -> AgeGroup.YOUTH
         }
     }

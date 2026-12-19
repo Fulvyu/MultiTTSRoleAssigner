@@ -55,9 +55,17 @@ import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.LegadoBookInfo
+import com.multitts.assigner.data.model.LegadoBridgeState
+import com.multitts.assigner.data.model.LegadoConnectionMode
+import com.multitts.assigner.data.model.LegadoRangeMode
+import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
+import com.multitts.assigner.data.model.VoiceSourceScope
+import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoNestedTile
+import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.BentoStatusHeroCard
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.theme.LocalBentoPalette
@@ -76,10 +84,31 @@ fun BooksScreen(
     onOpenBook: (Long) -> Unit,
     onExportBookZip: (Long) -> Unit,
     onShareBookZip: (Long) -> Unit,
-    onDeleteBook: (Long) -> Unit
+    onDeleteBook: (Long) -> Unit,
+    // 合并「阅读」书架联动
+    legadoState: LegadoBridgeState = LegadoBridgeState(),
+    appSettings: AppSettings = AppSettings(),
+    onRefreshLegado: () -> Unit = {},
+    onUpdateLegadoConnection: (LegadoConnectionMode, String, String) -> Unit = { _, _, _ -> },
+    onStartLegadoExtract: (LegadoBookInfo, LegadoRangeMode, Int, Int, ScanMode, VoiceSourceScope) -> Unit = { _, _, _, _, _, _ -> },
+    // 后台扫描进行中横幅
+    backgroundScanProgress: ScanProgress? = null,
+    onRestoreScanDialog: () -> Unit = {},
+    onStopBackgroundScan: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     var pendingDeleteBook by remember { mutableStateOf<BookProjectEntity?>(null) }
+    var booksSubTab by remember { mutableStateOf(0) } // 0 = 我的书库, 1 = 阅读书架
+
+    androidx.compose.runtime.LaunchedEffect(booksSubTab) {
+        if (booksSubTab == 1 &&
+            legadoState.books.isEmpty() &&
+            !legadoState.isLoading &&
+            legadoState.errorMessage == null
+        ) {
+            onRefreshLegado()
+        }
+    }
 
     val enabledEngineCodes = remember(engines) {
         engines.filter { it.isEnabled }.map { it.engineCode }.toSet()
@@ -95,39 +124,113 @@ fun BooksScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.canvas)
-            .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(14.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "配角仪表盘",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
-            Surface(
-                shape = CircleShape,
-                color = palette.statusGreenBg
+        Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.CheckCircle,
-                    contentDescription = "状态正常",
-                    tint = palette.statusGreen,
-                    modifier = Modifier
-                        .padding(6.dp)
-                        .size(18.dp)
+                Text(
+                    text = "书库",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
                 )
+                Surface(
+                    shape = CircleShape,
+                    color = palette.statusGreenBg
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "状态正常",
+                        tint = palette.statusGreen,
+                        modifier = Modifier
+                            .padding(6.dp)
+                            .size(18.dp)
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            BentoSegmentedBar(
+                items = listOf(0, 1),
+                selected = booksSubTab,
+                labelProvider = { idx -> if (idx == 0) "我的书库 (${books.size})" else "阅读书架" },
+                onSelect = { booksSubTab = it }
+            )
+
+            backgroundScanProgress?.let { prog ->
+                Spacer(modifier = Modifier.height(10.dp))
+                BentoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 16.dp,
+                    borderColor = palette.accent,
+                    onClick = onRestoreScanDialog,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "后台低占用扫描中：${prog.stage} ${(prog.progress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = prog.detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(onClick = onStopBackgroundScan, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("停止", color = palette.danger, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { prog.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = palette.accent,
+                        trackColor = palette.nestedTile
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
+        if (booksSubTab == 1) {
+            Box(modifier = Modifier.weight(1f)) {
+                LegadoBridgeScreen(
+                    state = legadoState,
+                    localProjects = books,
+                    settings = appSettings,
+                    activeBookId = activeBookId,
+                    onSetActiveBook = onSetActiveBook,
+                    onRefresh = onRefreshLegado,
+                    onUpdateConnection = onUpdateLegadoConnection,
+                    onStartExtract = onStartLegadoExtract,
+                    onOpenLinkedProject = onOpenBook
+                )
+            }
+        } else {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -301,6 +404,7 @@ fun BooksScreen(
                 }
             }
         }
+        }
     }
 
     pendingDeleteBook?.let { target ->
@@ -367,7 +471,7 @@ private fun BentoBookCard(
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
                         text = book.title,
@@ -377,6 +481,13 @@ private fun BentoBookCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
+                    )
+                    val isOnlineLegado = book.legadoBookUrl.isNotBlank() ||
+                        book.format.equals("LEGADO", ignoreCase = true)
+                    StatusTagChip(
+                        text = if (isOnlineLegado) "在线" else "离线",
+                        containerColor = if (isOnlineLegado) palette.accentSoft else palette.nestedTile,
+                        textColor = if (isOnlineLegado) palette.accent else palette.textSecondary
                     )
                     if (isActiveListening) {
                         StatusTagChip(
@@ -479,11 +590,12 @@ private fun BentoBookCard(
 @Composable
 fun ScanProgressDialog(
     scanProgress: ScanProgress,
+    onMinimizeToBackground: () -> Unit = {},
     onStopScan: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     AlertDialog(
-        onDismissRequest = {},
+        onDismissRequest = { onMinimizeToBackground() },
         containerColor = palette.card,
         shape = RoundedCornerShape(24.dp),
         title = {
@@ -524,13 +636,24 @@ fun ScanProgressDialog(
                         textColor = palette.accent
                     )
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "已开启低优先级低占用扫描，可切至后台并在通知栏查看实时进度",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textSecondary
+                )
             }
         },
         confirmButton = {
             if (scanProgress.canStopEarly) {
                 TextButton(onClick = onStopScan) {
-                    Text("停止并保留已扫结果", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                    Text("停止并保留结果", color = palette.danger, fontWeight = FontWeight.SemiBold)
                 }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onMinimizeToBackground) {
+                Text("后台运行", color = palette.accent, fontWeight = FontWeight.SemiBold)
             }
         }
     )

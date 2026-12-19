@@ -144,6 +144,7 @@ class ProxyBridgeSync(
                         v.engineCode in enabledEngineCodes &&
                         v.isEnabled &&
                         !v.isBlacklisted &&
+                        !v.isPendingReview &&
                         !v.isNarratorExcluded &&
                         !(appSettings.excludeAllNarrators && v.isNarrator)
                 }.map { it.id }.toHashSet()

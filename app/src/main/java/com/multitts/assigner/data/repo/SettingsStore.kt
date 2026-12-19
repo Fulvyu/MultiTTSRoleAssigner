@@ -28,7 +28,11 @@ data class AppSettings(
     val legadoMode: LegadoConnectionMode = LegadoConnectionMode.PROVIDER,
     val legadoCustomPackage: String = "",
     val legadoHttpBaseUrl: String = "http://127.0.0.1:1122",
-    val defaultVoiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL
+    val defaultVoiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL,
+    val multiTtsDirUri: String = "",
+    val multiTtsDirName: String = "",
+    val lastMultiTtsSyncMs: Long = 0L,
+    val scanThreadCount: Int = 1
 )
 
 /**
@@ -77,7 +81,11 @@ class SettingsStore(context: Context) {
             legadoMode = legadoMode,
             legadoCustomPackage = prefs.getString("legadoCustomPackage", "") ?: "",
             legadoHttpBaseUrl = prefs.getString("legadoHttpBaseUrl", "http://127.0.0.1:1122") ?: "http://127.0.0.1:1122",
-            defaultVoiceSourceScope = sourceScope
+            defaultVoiceSourceScope = sourceScope,
+            multiTtsDirUri = prefs.getString("multiTtsDirUri", "") ?: "",
+            multiTtsDirName = prefs.getString("multiTtsDirName", "") ?: "",
+            lastMultiTtsSyncMs = prefs.getLong("lastMultiTtsSyncMs", 0L),
+            scanThreadCount = prefs.getInt("scanThreadCount", 1).coerceIn(1, 4)
         )
     }
 
@@ -92,7 +100,8 @@ class SettingsStore(context: Context) {
             llmApiKey = raw.llmApiKey.trim(),
             llmModel = raw.llmModel.trim(),
             legadoCustomPackage = raw.legadoCustomPackage.trim(),
-            legadoHttpBaseUrl = raw.legadoHttpBaseUrl.trim().trimEnd('/').ifEmpty { "http://127.0.0.1:1122" }
+            legadoHttpBaseUrl = raw.legadoHttpBaseUrl.trim().trimEnd('/').ifEmpty { "http://127.0.0.1:1122" },
+            scanThreadCount = raw.scanThreadCount.coerceIn(1, 4)
         )
         prefs.edit()
             .putString("defaultSortMetric", next.defaultSortMetric.name)
@@ -114,6 +123,10 @@ class SettingsStore(context: Context) {
             .putString("legadoCustomPackage", next.legadoCustomPackage)
             .putString("legadoHttpBaseUrl", next.legadoHttpBaseUrl)
             .putString("defaultVoiceSourceScope", next.defaultVoiceSourceScope.name)
+            .putString("multiTtsDirUri", next.multiTtsDirUri)
+            .putString("multiTtsDirName", next.multiTtsDirName)
+            .putLong("lastMultiTtsSyncMs", next.lastMultiTtsSyncMs)
+            .putInt("scanThreadCount", next.scanThreadCount)
             .apply()
         _settings.value = next
     }

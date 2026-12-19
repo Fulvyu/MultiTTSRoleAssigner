@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -30,10 +31,22 @@ class AttributionCoordinator(
     var bookGroupResolver: ((String) -> String)? = null,
     private val soundAndRuleEngine: SoundAndRuleEngine? = null
 ) {
+    private data class ParagraphContextRecord(
+        val startOffset: Long,
+        val endOffset: Long,
+        val speakers: Set<String>,
+        val voiceIds: Set<String>
+    )
+
     private val logIdGen = AtomicLong(1L)
     private val logDeque = ArrayDeque<AttributionLogItem>(52)
     private val _liveLogs = MutableStateFlow<List<AttributionLogItem>>(emptyList())
     val liveLogs: StateFlow<List<AttributionLogItem>> = _liveLogs.asStateFlow()
+
+    /** 每本书最近 ~30000 字的段落与角色出场偏移流（支撑前后 5000 字疑难纠偏候选与近场防撞音） */
+    private val bookOffsets = ConcurrentHashMap<String, Long>()
+    private val bookContextStream = ConcurrentHashMap<String, ArrayDeque<ParagraphContextRecord>>()
+    private val maxRetainedStreamChars = 30_000L
 
     /**
      * 对单段文本执行完整切分 + 归属推理 + 音色分配。
@@ -97,6 +110,21 @@ class AttributionCoordinator(
 
         val t0 = System.currentTimeMillis()
         val cleanSpeechParagraph = workingParagraph.replace(Regex("""\([^()\r\n]{1,22}(?:音效|单元)\)"""), "")
+        val paraStartOffset = if (recordToLiveLog) {
+            synchronized(bookContextStream) {
+                val cur = bookOffsets[safeBook] ?: 0L
+                val nextEnd = cur + cleanSpeechParagraph.length.coerceAtLeast(1)
+                bookOffsets[safeBook] = nextEnd
+                cur
+            }
+        } else {
+            0L
+        }
+        val nearbyUsedVoiceIds = if (recordToLiveLog) {
+            getNearbyUsedVoiceIds(safeBook, paraStartOffset, windowChars = 5000)
+        } else {
+            emptySet()
+        }
         val smResults = if (speechSegments.isNotEmpty()) {
             stateMachine.processParagraph(
                 bookKey = safeBook,
@@ -169,7 +197,8 @@ class AttributionCoordinator(
                 speakerKey = finalSpeakerKey,
                 settings = settings,
                 hintContext = cleanSpeechParagraph,
-                genderHint = smRes.gender
+                genderHint = smRes.gender,
+                nearbyUsedVoiceIds = nearbyUsedVoiceIds
             )
 
             // 第二阶段朗读修正仅作用于提取音效后的人声片段，确保多音词绝不破坏音效咒语
@@ -216,10 +245,20 @@ class AttributionCoordinator(
                         reason = finalReason,
                         isAmbiguous = isAmbiguous,
                         latencyMs = cost,
-                        isDifficultCase = isDifficult
+                        isDifficultCase = isDifficult,
+                        charOffset = paraStartOffset
                     )
                 )
             }
+        }
+        if (recordToLiveLog) {
+            recordParagraphContext(
+                bookKey = safeBook,
+                startOffset = paraStartOffset,
+                endOffset = paraStartOffset + cleanSpeechParagraph.length.coerceAtLeast(1),
+                paragraphText = cleanSpeechParagraph,
+                decisions = decisions
+            )
         }
         return decisions
     }
@@ -292,6 +331,111 @@ class AttributionCoordinator(
                 logDeque.clear()
                 logDeque.addAll(list)
                 _liveLogs.value = logDeque.reversed()
+            }
+        }
+    }
+
+    /**
+     * 查询某条疑难判定日志前后 ±windowChars 字（默认前后 5000 字）内出现过的所有角色，
+     * 按距该句的字距由近到远排序；若实时流较短则补充当前书籍已有角色。
+     */
+    fun getNearbySpeakersForLog(logItem: AttributionLogItem, windowChars: Int = 5000): List<String> {
+        val bookKey = logItem.bookName
+        val targetOffset = logItem.charOffset
+        val minOffset = targetOffset - windowChars
+        val maxOffset = targetOffset + windowChars
+
+        val distBySpeaker = LinkedHashMap<String, Long>()
+        synchronized(bookContextStream) {
+            val deque = bookContextStream[bookKey]
+            if (deque != null) {
+                for (rec in deque) {
+                    if (rec.endOffset < minOffset || rec.startOffset > maxOffset) continue
+                    val dist = when {
+                        targetOffset in rec.startOffset..rec.endOffset -> 0L
+                        targetOffset < rec.startOffset -> rec.startOffset - targetOffset
+                        else -> targetOffset - rec.endOffset
+                    }
+                    for (sp in rec.speakers) {
+                        val prev = distBySpeaker[sp]
+                        if (prev == null || dist < prev) {
+                            distBySpeaker[sp] = dist
+                        }
+                    }
+                }
+            }
+        }
+
+        val ordered = distBySpeaker.entries
+            .sortedBy { it.value }
+            .map { it.key }
+            .toMutableList()
+
+        // 若实时流中角色很少，补充该书已知角色（非旁白/非路人桶）方便选择
+        val existingSet = ordered.toHashSet()
+        for (role in roleRegistry.getRolesForBook(bookKey)) {
+            if (role.name.isNotBlank() &&
+                !role.name.startsWith("__") &&
+                role.name != "旁白" &&
+                role.name !in existingSet &&
+                ordered.size < 20
+            ) {
+                ordered.add(role.name)
+                existingSet.add(role.name)
+            }
+        }
+        return ordered
+    }
+
+    private fun getNearbyUsedVoiceIds(bookKey: String, currentOffset: Long, windowChars: Int): Set<String> {
+        val minOffset = currentOffset - windowChars
+        val result = HashSet<String>()
+        synchronized(bookContextStream) {
+            val deque = bookContextStream[bookKey] ?: return emptySet()
+            for (rec in deque) {
+                if (rec.endOffset >= minOffset) {
+                    result.addAll(rec.voiceIds)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun recordParagraphContext(
+        bookKey: String,
+        startOffset: Long,
+        endOffset: Long,
+        paragraphText: String,
+        decisions: List<AttributionDecision>
+    ) {
+        val speakers = LinkedHashSet<String>()
+        val voiceIds = LinkedHashSet<String>()
+        for (d in decisions) {
+            if (d.speakerKey != "__NARRATOR__" &&
+                d.speakerKey != "__SOUND_EFFECT__" &&
+                d.speakerDisplayName.isNotBlank() &&
+                d.speakerDisplayName != "旁白"
+            ) {
+                speakers.add(d.speakerDisplayName)
+                if (d.assignedVoiceId.isNotBlank()) voiceIds.add(d.assignedVoiceId)
+                if (d.assignedVoiceCode.isNotBlank()) voiceIds.add(d.assignedVoiceCode)
+            }
+        }
+        // 同时扫描本段旁白/文本中明确提及的本书角色（即使本段未发言，也属于前后 5000 字出场角色）
+        for (role in roleRegistry.getRolesForBook(bookKey)) {
+            if (role.name.length >= 2 && !role.name.startsWith("__") && role.name != "旁白") {
+                if (paragraphText.contains(role.name) || role.aliases.any { it.length >= 2 && paragraphText.contains(it) }) {
+                    speakers.add(role.name)
+                    if (role.speakerId.isNotBlank()) voiceIds.add(role.speakerId)
+                }
+            }
+        }
+        synchronized(bookContextStream) {
+            val deque = bookContextStream.getOrPut(bookKey) { ArrayDeque(128) }
+            deque.addLast(ParagraphContextRecord(startOffset, endOffset, speakers, voiceIds))
+            val cutoff = endOffset - maxRetainedStreamChars
+            while (deque.size > 1 && deque.first().endOffset < cutoff) {
+                deque.removeFirst()
             }
         }
     }

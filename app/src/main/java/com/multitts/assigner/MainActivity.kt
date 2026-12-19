@@ -78,6 +78,7 @@ import com.multitts.assigner.ui.SandboxScreen
 import com.multitts.assigner.ui.ScanProgressDialog
 import com.multitts.assigner.ui.SettingsScreen
 import com.multitts.assigner.ui.SoundEffectsAndRulesScreen
+import com.multitts.assigner.ui.SoundEffectsLibraryScreen
 import com.multitts.assigner.ui.TextRulesSubScreen
 import com.multitts.assigner.ui.VoicesScreen
 import com.multitts.assigner.ui.components.BentoNestedTile
@@ -94,6 +95,7 @@ private enum class ProxySubPage {
     LOCAL_LLM,
     ADVANCED,
     SOUND_RULES,
+    SOUND_EFFECTS,
     ASSIGNER_SETTINGS
 }
 
@@ -126,10 +128,15 @@ class MainActivity : ComponentActivity() {
                 val engines by viewModel.engines.collectAsState()
                 val onlineVoiceIds by viewModel.onlineVoiceIds.collectAsState()
                 val scanProgress by viewModel.scanProgress.collectAsState()
+                val scanMinimizedToBackground by viewModel.scanMinimizedToBackground.collectAsState()
                 val llmProgress by viewModel.llmProgress.collectAsState()
                 val legadoState by viewModel.legadoState.collectAsState()
+                val isSyncingMultiTtsDir by viewModel.isSyncingMultiTtsDir.collectAsState()
                 val proxySettings by proxyViewModel.settings.collectAsState()
                 val auditioningVoiceId by proxyViewModel.auditioningVoiceId.collectAsState()
+                val userSoundEffects by proxyViewModel.userSoundEffects.collectAsState()
+                val packAudioAssets by proxyViewModel.packAudioAssets.collectAsState()
+                val pendingNewVoiceCount = remember(voices) { voices.count { it.isPendingReview } }
 
                 val activeBookId = remember(books, proxySettings.activeBookId) {
                     books.firstOrNull { it.id == proxySettings.activeBookId }?.id
@@ -157,17 +164,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 首次切到「阅读」Tab 时自动刷新书架
-                LaunchedEffect(selectedTab) {
-                    if (selectedTab == 2 &&
-                        legadoState.books.isEmpty() &&
-                        !legadoState.isLoading &&
-                        legadoState.errorMessage == null
-                    ) {
-                        viewModel.refreshLegadoBookshelf()
-                    }
-                }
-
                 // 导入小说 (TXT / EPUB) -> 弹出扫描模式选择框
                 val openBookLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocument()
@@ -187,6 +183,26 @@ class MainActivity : ComponentActivity() {
                 ) { uri ->
                     if (uri != null) {
                         viewModel.importVoicePack(uri)
+                    }
+                }
+
+                // 自由导入音效文件（MP3/WAV/OGG/M4A）或 MultiTTS 音效包（ZIP/YAML）
+                val openSoundEffectsLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        proxyViewModel.importSoundEffectFiles(uris)
+                    }
+                }
+
+                // 授权并链接 MultiTTS 语音目录（持久读写权限，启动自动同步）
+                val openMultiTtsDirLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocumentTree()
+                ) { treeUri ->
+                    if (treeUri != null) {
+                        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        runCatching { contentResolver.takePersistableUriPermission(treeUri, flags) }
+                        viewModel.linkAndSyncMultiTtsDirectory(treeUri)
                     }
                 }
 
@@ -330,18 +346,10 @@ class MainActivity : ComponentActivity() {
                                 )
                                 ProxySubPage.SOUND_RULES -> SoundEffectsAndRulesScreen(
                                     viewModel = proxyViewModel,
-                                    voiceCount = voices.size,
-                                    onlineVoiceCount = onlineVoiceIds.size,
-                                    onImportVoicePack = {
-                                        openVoicePackLauncher.launch(
-                                            arrayOf("application/zip", "text/yaml", "application/x-yaml", "*/*")
-                                        )
-                                    },
-                                    onGoVoicesTab = {
-                                        subPage = ProxySubPage.NONE
-                                        selectedTab = 3
-                                    },
-                                    onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
+                                ProxySubPage.SOUND_EFFECTS -> SoundEffectsLibraryScreen(
+                                    viewModel = proxyViewModel,
                                     onBack = { subPage = ProxySubPage.NONE }
                                 )
                                 ProxySubPage.ASSIGNER_SETTINGS -> SettingsScreen(
@@ -369,6 +377,7 @@ class MainActivity : ComponentActivity() {
                             bottomBar = {
                                 BentoBottomBar(
                                     selectedTab = selectedTab,
+                                    pendingNewVoiceCount = pendingNewVoiceCount,
                                     onSelectTab = { selectedTab = it }
                                 )
                             }
@@ -407,28 +416,22 @@ class MainActivity : ComponentActivity() {
                                         onOpenBook = { id -> viewModel.selectBook(id) },
                                         onExportBookZip = { id -> launchExportZip(id) },
                                         onShareBookZip = { id -> launchShareZip(id) },
-                                        onDeleteBook = { id -> viewModel.deleteBook(id) }
-                                    )
-
-                                    2 -> LegadoBridgeScreen(
-                                        state = legadoState,
-                                        localProjects = books,
-                                        settings = settings,
-                                        activeBookId = activeBookId,
-                                        onSetActiveBook = { id -> proxyViewModel.setActiveListeningBook(id) },
-                                        onRefresh = { viewModel.refreshLegadoBookshelf() },
-                                        onUpdateConnection = { mode, customPkg, httpUrl ->
+                                        onDeleteBook = { id -> viewModel.deleteBook(id) },
+                                        legadoState = legadoState,
+                                        appSettings = settings,
+                                        onRefreshLegado = { viewModel.refreshLegadoBookshelf() },
+                                        onUpdateLegadoConnection = { mode, customPkg, httpUrl ->
                                             viewModel.updateLegadoConnection(mode, customPkg, httpUrl)
                                         },
-                                        onStartExtract = { lBook, rMode, start1, end1, sMode, vScope ->
+                                        onStartLegadoExtract = { lBook, rMode, start1, end1, sMode, vScope ->
                                             viewModel.importFromLegado(lBook, rMode, start1, end1, sMode, vScope)
                                         },
-                                        onOpenLinkedProject = { bookId ->
-                                            viewModel.selectBook(bookId)
-                                        }
+                                        backgroundScanProgress = if (scanMinimizedToBackground) scanProgress else null,
+                                        onRestoreScanDialog = { viewModel.restoreScanDialog() },
+                                        onStopBackgroundScan = { viewModel.stopBookScan() }
                                     )
 
-                                    3 -> VoicesScreen(
+                                    2 -> VoicesScreen(
                                         voices = voices,
                                         engines = engines,
                                         onlineVoiceIds = onlineVoiceIds,
@@ -436,6 +439,41 @@ class MainActivity : ComponentActivity() {
                                         tierCutoffs = settings.tierCutoffs,
                                         auditioningVoiceId = auditioningVoiceId,
                                         proxySettings = proxySettings,
+                                        linkedMultiTtsDirName = settings.multiTtsDirName,
+                                        isSyncingMultiTtsDir = isSyncingMultiTtsDir,
+                                        userSoundEffects = userSoundEffects,
+                                        packAudioAssets = packAudioAssets,
+                                        soundEffectsEnabled = proxySettings.enableSoundEffects,
+                                        onToggleSoundEffectsEnabled = { enabled ->
+                                            proxyViewModel.updateSettings { it.copy(enableSoundEffects = enabled) }
+                                        },
+                                        onImportSoundEffects = {
+                                            openSoundEffectsLauncher.launch(
+                                                arrayOf("audio/*", "application/zip", "text/yaml", "*/*")
+                                            )
+                                        },
+                                        onAuditionSoundEffect = { mp3, name ->
+                                            proxyViewModel.auditionSoundEffect(mp3, name)
+                                        },
+                                        onUpdateUserSoundEffect = { id, name, keywords, enabled ->
+                                            proxyViewModel.updateUserSoundEffect(id, name, keywords, enabled)
+                                        },
+                                        onDeleteUserSoundEffect = { id, name ->
+                                            proxyViewModel.deleteUserSoundEffect(id, name)
+                                        },
+                                        onClearImportedSoundPack = {
+                                            proxyViewModel.clearImportedSoundPack()
+                                        },
+                                        onLinkMultiTtsDir = { openMultiTtsDirLauncher.launch(null) },
+                                        onRefreshMultiTtsDir = { viewModel.refreshLinkedMultiTtsDirectory() },
+                                        onApproveNewVoice = { id, name -> viewModel.approveNewVoice(id, name) },
+                                        onApproveAllNewVoices = { viewModel.approveAllNewVoices() },
+                                        onUpdateVoiceGrouping = { id, name, pool, gender, isNarr ->
+                                            viewModel.updateVoiceGrouping(id, name, pool, gender, isNarr)
+                                        },
+                                        onExcludeAndDeleteMultiTtsFile = { id ->
+                                            viewModel.excludeAndDeleteVoiceFromMultiTts(id)
+                                        },
                                         onAuditionVoice = { vp -> proxyViewModel.auditionSingleVoice(vp) },
                                         onStopAudition = { proxyViewModel.stopAudition() },
                                         onSyncForwarderVoices = { proxyViewModel.syncVoicesFromForwarder() },
@@ -480,7 +518,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     )
 
-                                    4 -> MoreHubScreen(
+                                    3 -> MoreHubScreen(
                                         viewModel = proxyViewModel,
                                         appSettings = settings,
                                         voiceCount = voices.size,
@@ -491,9 +529,11 @@ class MainActivity : ComponentActivity() {
                                         onOpenSandbox = { subPage = ProxySubPage.SANDBOX },
                                         onOpenTextRules = { subPage = ProxySubPage.TEXT_RULES },
                                         onOpenSoundRules = { subPage = ProxySubPage.SOUND_RULES },
+                                        onOpenSoundEffects = { subPage = ProxySubPage.SOUND_EFFECTS },
                                         onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM },
                                         onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
                                         onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS },
+                                        onUpdateScanThreadCount = { count -> viewModel.setScanThreadCount(count) },
                                         onClearAllVoices = { viewModel.clearAllVoices() }
                                     )
                                 }
@@ -502,10 +542,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 全局扫描进度弹窗（覆盖新书导入与书页内追更增量扫描）
-                scanProgress?.let { progress ->
+                // 全局扫描进度弹窗（支持点击“后台运行”切入通知栏继续扫描）
+                val activeScanProgress = scanProgress
+                if (activeScanProgress != null && !scanMinimizedToBackground) {
                     ScanProgressDialog(
-                        scanProgress = progress,
+                        scanProgress = activeScanProgress,
+                        onMinimizeToBackground = { viewModel.minimizeScanToBackground() },
                         onStopScan = { viewModel.stopBookScan() }
                     )
                 }
@@ -626,15 +668,15 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BentoBottomBar(
     selectedTab: Int,
+    pendingNewVoiceCount: Int = 0,
     onSelectTab: (Int) -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val tabs = listOf(
         Triple(0, "听书", Icons.Default.Headphones),
         Triple(1, "书库", Icons.AutoMirrored.Filled.MenuBook),
-        Triple(2, "阅读", Icons.Default.Sync),
-        Triple(3, "音色库", Icons.Default.RecordVoiceOver),
-        Triple(4, "更多", Icons.Default.Apps)
+        Triple(2, "音色库", Icons.Default.RecordVoiceOver),
+        Triple(3, "更多", Icons.Default.Apps)
     )
     Surface(color = palette.card) {
         Column {
@@ -652,6 +694,7 @@ private fun BentoBottomBar(
                         icon = icon,
                         label = title,
                         active = active,
+                        badgeCount = if (idx == 2) pendingNewVoiceCount else 0,
                         onClick = { onSelectTab(idx) },
                         modifier = Modifier.weight(1f)
                     )
@@ -666,6 +709,7 @@ private fun BentoNavPill(
     icon: ImageVector,
     label: String,
     active: Boolean,
+    badgeCount: Int = 0,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -679,11 +723,27 @@ private fun BentoNavPill(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (active) palette.accent else palette.textSecondary
-        )
+        Box(contentAlignment = Alignment.TopEnd) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) palette.accent else palette.textSecondary
+            )
+            if (badgeCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFFE67E22)
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 0.5.dp)
+                    )
+                }
+            }
+        }
         Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,

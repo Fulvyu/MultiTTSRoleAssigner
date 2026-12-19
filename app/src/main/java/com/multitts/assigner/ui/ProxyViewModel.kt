@@ -38,10 +38,13 @@ import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.toVoiceSpeaker
 import com.multitts.assigner.proxy.inference.GgufHeaderInspector
 import com.multitts.assigner.proxy.inference.GgufInspection
+import com.multitts.assigner.proxy.rules.AudioEffectAssetEntry
 import com.multitts.assigner.proxy.rules.CustomReadingRule
+import com.multitts.assigner.proxy.rules.EditableReadingRule
 import com.multitts.assigner.proxy.rules.ImportedPackKind
 import com.multitts.assigner.proxy.rules.SoundAndRuleStats
 import com.multitts.assigner.proxy.rules.TextPipelinePreview
+import com.multitts.assigner.proxy.rules.UserSoundEffectItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -79,6 +82,9 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
     val soundRuleStats: StateFlow<SoundAndRuleStats> = app.soundAndRuleRepository.stats
     val customReadingRules: StateFlow<List<CustomReadingRule>> = app.soundAndRuleRepository.customRules
+    val readingRules: StateFlow<List<EditableReadingRule>> = app.soundAndRuleRepository.readingRules
+    val userSoundEffects: StateFlow<List<UserSoundEffectItem>> = app.soundAndRuleRepository.userSoundEffects
+    val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = app.soundAndRuleRepository.packAudioAssets
 
     private val _rulePreview = MutableStateFlow<TextPipelinePreview?>(null)
     val rulePreview: StateFlow<TextPipelinePreview?> = _rulePreview.asStateFlow()
@@ -256,14 +262,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         app.proxySettingsStore.update {
             it.copy(
                 downstreamMode = mode,
-                useDownstreamForwarder = (mode == DownstreamMode.HTTP_FORWARDER)
+                useDownstreamForwarder = (mode == DownstreamMode.HTTP_FORWARDER || mode == DownstreamMode.DIRECT_ANDROID_TTS)
             )
         }
         probeDownstream(silent = true)
         val desc = when (mode) {
-            DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH -> "已切为 MultiTTS <<角色名>> 标注整段直通（推荐）"
-            DownstreamMode.DIRECT_ANDROID_TTS -> "已切为直控原版 MultiTTS (逐句 setVoice)"
-            DownstreamMode.HTTP_FORWARDER -> "已切为本地 HTTP 转发器模式"
+            DownstreamMode.DIRECT_ANDROID_TTS -> "已切为逐句直控切音（推荐 · 请关闭 MultiTTS 合成对话）"
+            DownstreamMode.HTTP_FORWARDER -> "已切为纯本地 HTTP 转发器模式"
+            DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH -> "已切为 MultiTTS <<角色名>> 标注直通（需开启合成对话）"
             DownstreamMode.ANCHOR_COMPAT -> "已切为老版隐形锚点兼容模式"
         }
         postNotice(desc, showToast = true)
@@ -461,24 +467,22 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     voiceDisplayName = voice.displayName,
                     isNarration = false,
                     speed = 50,
-                    settings = settings.value
+                    settings = settings.value,
+                    allowDefaultFallback = false
                 )
             }
-            if (outcome.wavBytes.size <= 120) {
+            if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK || outcome.wavBytes.size <= 120) {
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
-                postNotice(
-                    if (resolvedOnline) "在线引擎暂无响应，请检查网络连接或引擎配置"
-                    else "未收到音频响应，请先打开一次原版 MultiTTS 确认已安装语音包",
-                    showToast = true
-                )
+                val reason = when {
+                    resolvedOnline -> "在线引擎暂无响应，请检查网络连接或引擎配置"
+                    outcome.detail.isNotBlank() -> "「${voice.displayName}」试听失败：${outcome.detail}"
+                    else -> "未收到音频响应，请先打开一次原版 MultiTTS 确认已安装该语音包"
+                }
+                postNotice(reason, showToast = true)
                 return@launch
             }
-            if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
-                postNotice("注意：${outcome.detail}（原版 MultiTTS 忽略外部 setVoice，建议听书使用 <<标注>>直通）", showToast = true)
-            } else {
-                postNotice("「${voice.displayName}」${outcome.detail}，正在播放...")
-            }
+            postNotice("「${voice.displayName}」${outcome.detail}，正在播放...")
             AuditionPlayer.playWavBytes(app, outcome.wavBytes) { ok, err ->
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
@@ -771,6 +775,11 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 查询某条疑难对话前后 5000 字内出现的所有候选角色（按字距由近到远） */
+    fun getNearbySpeakersForLog(logItem: AttributionLogItem, windowChars: Int = 5000): List<String> {
+        return app.coordinator.getNearbySpeakersForLog(logItem, windowChars)
+    }
+
     /** 实时日志一键纠偏：指定正确说话人与音色，自动双向回写书库 */
     fun correctLogSpeaker(logItem: AttributionLogItem, targetSpeakerName: String, voice: VoiceSpeaker?) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -996,6 +1005,101 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 音色库 -> 音效库：自由导入任意音频文件 (.mp3/.wav/.ogg/.m4a) 或 MultiTTS 音效包 (.zip/.yaml) */
+    fun importSoundEffectFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _importingRules.value = true
+            var singleCount = 0
+            val packSummaries = ArrayList<String>()
+            val errors = ArrayList<String>()
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val fileName = queryFileName(uri) ?: "sound.mp3"
+                    val lower = fileName.lowercase()
+                    val isAudioFile = lower.endsWith(".mp3") || lower.endsWith(".wav") ||
+                        lower.endsWith(".ogg") || lower.endsWith(".m4a")
+                    val res = runCatching {
+                        app.contentResolver.openInputStream(uri)?.use { stream ->
+                            if (isAudioFile) {
+                                app.soundAndRuleRepository.importSingleSoundEffect(fileName, stream)
+                                singleCount++
+                            } else {
+                                val r = app.soundAndRuleRepository.importZipOrYaml(fileName, stream)
+                                packSummaries.add(r.message)
+                            }
+                        } ?: error("无法读取文件")
+                    }
+                    res.onFailure { errors.add("$fileName: ${errMsg(it)}") }
+                }
+            }
+            if (singleCount > 0 || packSummaries.isNotEmpty()) {
+                updateSettings { it.copy(enableSoundEffects = true) }
+            }
+            app.audioEffectDecoder.clearCache()
+            _importingRules.value = false
+            val msg = buildString {
+                if (singleCount > 0) append("已导入 $singleCount 个独立音效")
+                if (packSummaries.isNotEmpty()) {
+                    if (isNotEmpty()) append("；")
+                    append(packSummaries.joinToString("；"))
+                }
+                if (errors.isNotEmpty()) {
+                    if (isNotEmpty()) append(" | 失败：")
+                    append(errors.joinToString("；"))
+                }
+            }.ifBlank { "未导入任何音效" }
+            postNotice(msg, showToast = true)
+        }
+    }
+
+    fun updateUserSoundEffect(id: String, displayName: String, triggerKeywords: String, enabled: Boolean) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.updateUserSoundEffect(id, displayName, triggerKeywords, enabled)
+            postNotice("已更新音效「$displayName」配置")
+        }
+    }
+
+    fun deleteUserSoundEffect(id: String, displayName: String) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.deleteUserSoundEffect(id)
+            app.audioEffectDecoder.clearCache()
+            postNotice("已删除音效「$displayName」", showToast = true)
+        }
+    }
+
+    fun clearImportedSoundPack() {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.clearImportedSoundPack()
+            app.audioEffectDecoder.clearCache()
+            postNotice("已清空导入的 MultiTTS 音效包", showToast = true)
+        }
+    }
+
+    fun auditionSoundEffect(mp3FileName: String, displayName: String) {
+        viewModelScope.launch {
+            _isAuditioning.value = true
+            _auditioningVoiceId.value = "sfx:$mp3FileName"
+            val wav = withContext(Dispatchers.IO) {
+                val raw = app.soundAndRuleRepository.readAudioEffectMp3Bytes(mp3FileName) ?: return@withContext null
+                app.audioEffectDecoder.decodeAudioBytesToWav(mp3FileName, raw, settings.value.soundEffectVolume)
+            }
+            if (wav == null || wav.size <= 44) {
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                postNotice("音效「$displayName」解码失败或音频文件损坏", showToast = true)
+                return@launch
+            }
+            AuditionPlayer.playWavBytes(app, wav) { ok, err ->
+                _isAuditioning.value = false
+                _auditioningVoiceId.value = null
+                if (!ok && err != null) {
+                    postNotice("音效播放失败：$err", showToast = true)
+                }
+            }
+        }
+    }
+
     fun addCustomReadingRule(name: String, source: String, target: String, isRegex: Boolean) {
         viewModelScope.launch {
             app.soundAndRuleRepository.addCustomRule(name, source, target, isRegex)
@@ -1012,6 +1116,44 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteCustomReadingRule(id: String) {
         viewModelScope.launch {
             app.soundAndRuleRepository.deleteCustomRule(id)
+        }
+    }
+
+    fun toggleReadingRule(rule: EditableReadingRule) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.toggleReadingRule(rule)
+        }
+    }
+
+    fun updateReadingRule(
+        rule: EditableReadingRule,
+        name: String,
+        group: String,
+        source: String,
+        target: String,
+        isRegex: Boolean,
+        activate: Boolean
+    ) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.updateReadingRule(rule, name, group, source, target, isRegex, activate)
+            postNotice("已更新规则「$name」", showToast = true)
+        }
+    }
+
+    fun deleteReadingRule(rule: EditableReadingRule) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.deleteReadingRule(rule)
+            postNotice("已删除规则「${rule.name}」", showToast = true)
+        }
+    }
+
+    fun clearAllReadingRules() {
+        viewModelScope.launch {
+            _importingRules.value = true
+            app.soundAndRuleRepository.clearAllReadingRules()
+            updateSettings { it.copy(enableReadingRules = false) }
+            _importingRules.value = false
+            postNotice("已清空全部朗读修正与多音词规则", showToast = true)
         }
     }
 

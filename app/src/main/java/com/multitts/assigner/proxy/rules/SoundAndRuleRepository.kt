@@ -33,6 +33,9 @@ class SoundAndRuleRepository(
     private val baseDir: File by lazy {
         File(context.filesDir, "sound_rules").apply { mkdirs() }
     }
+    private val customSfxDir: File by lazy {
+        File(baseDir, "custom_sfx").apply { mkdirs() }
+    }
 
     val engine: SoundAndRuleEngine = SoundAndRuleEngine()
 
@@ -41,6 +44,15 @@ class SoundAndRuleRepository(
 
     private val _customRules = MutableStateFlow<List<CustomReadingRule>>(emptyList())
     val customRules: StateFlow<List<CustomReadingRule>> = _customRules.asStateFlow()
+
+    private val _readingRules = MutableStateFlow<List<EditableReadingRule>>(emptyList())
+    val readingRules: StateFlow<List<EditableReadingRule>> = _readingRules.asStateFlow()
+
+    private val _userSoundEffects = MutableStateFlow<List<UserSoundEffectItem>>(emptyList())
+    val userSoundEffects: StateFlow<List<UserSoundEffectItem>> = _userSoundEffects.asStateFlow()
+
+    private val _packAudioAssets = MutableStateFlow<List<AudioEffectAssetEntry>>(emptyList())
+    val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = _packAudioAssets.asStateFlow()
 
     @Volatile
     private var currentSources = SoundAndRuleEngine.RuleSourceBundle()
@@ -64,10 +76,15 @@ class SoundAndRuleRepository(
         }
     }
 
-    /** 读取指定音效 MP3 原始字节（例如 `audio-04.mp3`） */
+    /** 读取指定音效音频原始字节（优先自由音效库独立文件，其次 Audios 压缩包） */
     fun readAudioEffectMp3Bytes(mp3FileName: String): ByteArray? {
         if (mp3FileName.isBlank()) return null
-        val baseLower = mp3FileName.substringAfterLast('/').lowercase()
+        val baseName = mp3FileName.substringAfterLast('/')
+        val directFile = File(customSfxDir, baseName)
+        if (directFile.exists() && directFile.isFile) {
+            return runCatching { directFile.readBytes() }.getOrNull()
+        }
+        val baseLower = baseName.lowercase()
         synchronized(zipReadLock) {
             val zf = ensureOpenedAudioZip() ?: return null
             val entry = zipEntryByBaseName[baseLower] ?: return null
@@ -75,6 +92,87 @@ class SoundAndRuleRepository(
                 zf.getInputStream(entry).use { it.readBytes() }
             }.getOrNull()
         }
+    }
+
+    /** 自由导入单个音效音频文件（mp3/wav/ogg/m4a），无需任何固定坑位 */
+    suspend fun importSingleSoundEffect(
+        originalFileName: String,
+        inputStream: InputStream,
+        triggerKeywords: String = ""
+    ): UserSoundEffectItem = withContext(Dispatchers.IO) {
+        val rawBytes = inputStream.readBytes()
+        if (rawBytes.isEmpty()) error("音频文件为空")
+        val cleanBase = originalFileName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val ext = cleanBase.substringAfterLast('.', "mp3").lowercase()
+        val stem = cleanBase.substringBeforeLast('.').ifBlank { "音效_${System.currentTimeMillis() % 10000}" }
+        val id = "sfx_${System.currentTimeMillis()}_${_userSoundEffects.value.size}"
+        val storedName = "${id}.${ext}"
+        File(customSfxDir, storedName).writeBytes(rawBytes)
+        val item = UserSoundEffectItem(
+            id = id,
+            displayName = stem,
+            fileName = storedName,
+            triggerKeywords = triggerKeywords.ifBlank { stem },
+            enabled = true,
+            addedAtMs = System.currentTimeMillis()
+        )
+        val next = listOf(item) + _userSoundEffects.value
+        persistUserSoundEffects(next)
+        reloadAllInternal()
+        item
+    }
+
+    suspend fun updateUserSoundEffect(
+        id: String,
+        displayName: String,
+        triggerKeywords: String,
+        enabled: Boolean
+    ) = withContext(Dispatchers.IO) {
+        val next = _userSoundEffects.value.map { item ->
+            if (item.id == id) {
+                item.copy(
+                    displayName = displayName.trim().ifBlank { item.displayName },
+                    triggerKeywords = triggerKeywords.trim(),
+                    enabled = enabled
+                )
+            } else {
+                item
+            }
+        }
+        persistUserSoundEffects(next)
+        reloadAllInternal()
+    }
+
+    suspend fun deleteUserSoundEffect(id: String) = withContext(Dispatchers.IO) {
+        val target = _userSoundEffects.value.firstOrNull { it.id == id }
+        if (target != null) {
+            runCatching { File(customSfxDir, target.fileName).delete() }
+        }
+        val next = _userSoundEffects.value.filterNot { it.id == id }
+        persistUserSoundEffects(next)
+        reloadAllInternal()
+    }
+
+    suspend fun clearImportedSoundPack() = withContext(Dispatchers.IO) {
+        closeOpenedZip()
+        activeAudioZipFile = null
+        listOf(CUSTOM_ENGINE_ZIP, CUSTOM_ROLES_YAML, CUSTOM_AUDIOS_REPLACES_YAML)
+            .forEach { File(baseDir, it).delete() }
+        reloadAllInternal()
+    }
+
+    private fun persistUserSoundEffects(list: List<UserSoundEffectItem>) {
+        File(baseDir, CUSTOM_SFX_INDEX_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+        _userSoundEffects.value = list
+    }
+
+    private fun loadUserSoundEffectsFromDisk(): List<UserSoundEffectItem> {
+        val f = File(baseDir, CUSTOM_SFX_INDEX_JSON)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<UserSoundEffectItem>>(f.readText(StandardCharsets.UTF_8))
+                .filter { File(customSfxDir, it.fileName).exists() }
+        }.getOrDefault(emptyList())
     }
 
     /** 按用户选中的明确槽位导入对应配置包 */
@@ -154,6 +252,7 @@ class SoundAndRuleRepository(
             ImportedPackKind.READING_DATETIME -> {
                 val yaml = yamls["replaces.yaml"] ?: error("未在文件内找到 replaces.yaml")
                 File(baseDir, CUSTOM_DATETIME_YAML).writeText(yaml, StandardCharsets.UTF_8)
+                File(baseDir, CUSTOM_DATETIME_JSON).delete()
                 reloadAllInternal()
                 val count = _stats.value.datetimeActiveCount
                 ImportPackResult(kind, count, "已导入日期/时间/金额朗读规则（$count 条主规则）")
@@ -162,6 +261,7 @@ class SoundAndRuleRepository(
             ImportedPackKind.READING_POLYPHONE -> {
                 val yaml = yamls["replaces.yaml"] ?: error("未在文件内找到 replaces.yaml")
                 File(baseDir, CUSTOM_POLYPHONE_YAML).writeText(yaml, StandardCharsets.UTF_8)
+                File(baseDir, CUSTOM_POLYPHONE_JSON).delete()
                 reloadAllInternal()
                 val counts = engine.getCurrentRuleCounts()
                 ImportPackResult(
@@ -183,9 +283,27 @@ class SoundAndRuleRepository(
             }
             ImportedPackKind.AUDIOS_ROLES -> File(baseDir, CUSTOM_ROLES_YAML).delete()
             ImportedPackKind.AUDIOS_REPLACES -> File(baseDir, CUSTOM_AUDIOS_REPLACES_YAML).delete()
-            ImportedPackKind.READING_DATETIME -> File(baseDir, CUSTOM_DATETIME_YAML).delete()
-            ImportedPackKind.READING_POLYPHONE -> File(baseDir, CUSTOM_POLYPHONE_YAML).delete()
+            ImportedPackKind.READING_DATETIME -> {
+                File(baseDir, CUSTOM_DATETIME_YAML).delete()
+                File(baseDir, CUSTOM_DATETIME_JSON).delete()
+            }
+            ImportedPackKind.READING_POLYPHONE -> {
+                File(baseDir, CUSTOM_POLYPHONE_YAML).delete()
+                File(baseDir, CUSTOM_POLYPHONE_JSON).delete()
+            }
         }
+        reloadAllInternal()
+    }
+
+    /** 清除全部朗读修正与多音词规则（不影响本地音效库） */
+    suspend fun clearAllReadingRules() = withContext(Dispatchers.IO) {
+        listOf(
+            CUSTOM_DATETIME_YAML,
+            CUSTOM_DATETIME_JSON,
+            CUSTOM_POLYPHONE_YAML,
+            CUSTOM_POLYPHONE_JSON,
+            CUSTOM_USER_RULES_JSON
+        ).forEach { File(baseDir, it).delete() }
         reloadAllInternal()
     }
 
@@ -198,9 +316,117 @@ class SoundAndRuleRepository(
             CUSTOM_ROLES_YAML,
             CUSTOM_AUDIOS_REPLACES_YAML,
             CUSTOM_DATETIME_YAML,
-            CUSTOM_POLYPHONE_YAML
+            CUSTOM_DATETIME_JSON,
+            CUSTOM_POLYPHONE_YAML,
+            CUSTOM_POLYPHONE_JSON
         ).forEach { File(baseDir, it).delete() }
         reloadAllInternal()
+    }
+
+    suspend fun toggleReadingRule(rule: EditableReadingRule) = withContext(Dispatchers.IO) {
+        updateReadingRule(
+            rule = rule,
+            name = rule.name,
+            group = rule.group,
+            source = rule.source,
+            target = rule.target,
+            isRegex = rule.isRegex,
+            activate = !rule.activate
+        )
+    }
+
+    suspend fun updateReadingRule(
+        rule: EditableReadingRule,
+        name: String,
+        group: String,
+        source: String,
+        target: String,
+        isRegex: Boolean,
+        activate: Boolean
+    ) = withContext(Dispatchers.IO) {
+        when (rule.bucket) {
+            ReadingRuleBucket.CUSTOM -> {
+                val rawId = rule.id.removePrefix("custom_")
+                val next = _customRules.value.map { item ->
+                    if (item.id == rawId) {
+                        item.copy(
+                            name = name.trim().ifBlank { "$source -> $target" },
+                            source = source,
+                            target = target,
+                            isRegex = isRegex,
+                            enabled = activate
+                        )
+                    } else item
+                }
+                persistAndApplyCustomRules(next)
+                rebuildReadingRulesSnapshot()
+            }
+
+            ReadingRuleBucket.DATETIME -> {
+                val list = currentSources.datetimeRules.toMutableList()
+                val idx = rule.indexInBucket
+                if (idx in list.indices) {
+                    list[idx] = list[idx].copy(
+                        name = name.trim().ifBlank { list[idx].name },
+                        group = group.trim().ifBlank { list[idx].group },
+                        source = source,
+                        target = target,
+                        regex = isRegex,
+                        activate = activate
+                    )
+                    File(baseDir, CUSTOM_DATETIME_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                    reloadAllInternal()
+                }
+            }
+
+            ReadingRuleBucket.POLYPHONE -> {
+                val list = currentSources.polyphoneRules.toMutableList()
+                val idx = rule.indexInBucket
+                if (idx in list.indices) {
+                    list[idx] = list[idx].copy(
+                        name = name.trim().ifBlank { list[idx].name },
+                        group = group.trim().ifBlank { list[idx].group },
+                        source = source,
+                        target = target,
+                        regex = isRegex,
+                        activate = activate
+                    )
+                    File(baseDir, CUSTOM_POLYPHONE_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                    reloadAllInternal()
+                }
+            }
+        }
+    }
+
+    suspend fun deleteReadingRule(rule: EditableReadingRule) = withContext(Dispatchers.IO) {
+        when (rule.bucket) {
+            ReadingRuleBucket.CUSTOM -> {
+                val rawId = rule.id.removePrefix("custom_")
+                val next = _customRules.value.filterNot { it.id == rawId }
+                persistAndApplyCustomRules(next)
+                rebuildReadingRulesSnapshot()
+            }
+
+            ReadingRuleBucket.DATETIME -> {
+                val list = currentSources.datetimeRules.toMutableList()
+                val idx = rule.indexInBucket
+                if (idx in list.indices) {
+                    list.removeAt(idx)
+                    File(baseDir, CUSTOM_DATETIME_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                    reloadAllInternal()
+                }
+            }
+
+            ReadingRuleBucket.POLYPHONE -> {
+                val list = currentSources.polyphoneRules.toMutableList()
+                val idx = rule.indexInBucket
+                if (idx in list.indices) {
+                    list.removeAt(idx)
+                    File(baseDir, CUSTOM_POLYPHONE_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                    reloadAllInternal()
+                }
+            }
+        }
     }
 
     fun hasAnySoundEffectsReady(): Boolean {
@@ -245,6 +471,76 @@ class SoundAndRuleRepository(
         _customRules.value = list
         currentSources = currentSources.copy(customRules = list)
         engine.updateCustomRules(list, currentSources)
+        rebuildReadingRulesSnapshot()
+    }
+
+    private fun rebuildReadingRulesSnapshot() {
+        val out = ArrayList<EditableReadingRule>(
+            currentSources.datetimeRules.size + currentSources.polyphoneRules.size + currentSources.customRules.size
+        )
+        currentSources.customRules.forEachIndexed { idx, r ->
+            out.add(
+                EditableReadingRule(
+                    id = "custom_${r.id}",
+                    bucket = ReadingRuleBucket.CUSTOM,
+                    indexInBucket = idx,
+                    name = r.name,
+                    group = "自定义",
+                    source = r.source,
+                    target = r.target,
+                    isRegex = r.isRegex,
+                    activate = r.enabled
+                )
+            )
+        }
+        currentSources.datetimeRules.forEachIndexed { idx, r ->
+            out.add(
+                EditableReadingRule(
+                    id = "dt_$idx",
+                    bucket = ReadingRuleBucket.DATETIME,
+                    indexInBucket = idx,
+                    name = r.name.ifBlank { "${r.source} -> ${r.target}" },
+                    group = r.group.ifBlank { "日期/金额" },
+                    source = r.source,
+                    target = r.target,
+                    isRegex = r.regex,
+                    activate = r.activate
+                )
+            )
+        }
+        currentSources.polyphoneRules.forEachIndexed { idx, r ->
+            out.add(
+                EditableReadingRule(
+                    id = "pp_$idx",
+                    bucket = ReadingRuleBucket.POLYPHONE,
+                    indexInBucket = idx,
+                    name = r.name.ifBlank { "${r.source} -> ${r.target}" },
+                    group = r.group.ifBlank { "多音词" },
+                    source = r.source,
+                    target = r.target,
+                    isRegex = r.regex,
+                    activate = r.activate
+                )
+            )
+        }
+        _readingRules.value = out
+    }
+
+    private fun loadReplaceRulesWithJsonOverride(jsonFileName: String, yamlFileName: String): Pair<List<ReplaceRuleItem>, String> {
+        val jf = File(baseDir, jsonFileName)
+        if (jf.exists() && jf.length() > 0L) {
+            val parsed = runCatching {
+                json.decodeFromString<List<ReplaceRuleItem>>(jf.readText(StandardCharsets.UTF_8))
+            }.getOrNull()
+            if (parsed != null) {
+                return parsed to if (parsed.isNotEmpty()) "已导入" else "未导入"
+            }
+        }
+        val (yamlText, src) = loadCustomTextOnly(yamlFileName)
+        val parsed = if (!yamlText.isNullOrBlank()) {
+            runCatching { MultiTtsRuleCodec.parseReplacesYaml(yamlText) }.getOrDefault(emptyList())
+        } else emptyList()
+        return parsed to src
     }
 
     @Synchronized
@@ -279,39 +575,91 @@ class SoundAndRuleRepository(
             runCatching { MultiTtsRuleCodec.parseReplacesYaml(audiosRepYaml) }.getOrDefault(emptyList())
         } else emptyList()
 
-        // 4. 时间/日期/金额朗读规则
-        val (dtYaml, dtSrc) = loadCustomTextOnly(CUSTOM_DATETIME_YAML)
-        val datetimeRules = if (!dtYaml.isNullOrBlank()) {
-            runCatching { MultiTtsRuleCodec.parseReplacesYaml(dtYaml) }.getOrDefault(emptyList())
-        } else emptyList()
+        // 4. 时间/日期/金额朗读规则（优先读取细则编辑后的 JSON 覆盖）
+        val (datetimeRules, dtSrc) = loadReplaceRulesWithJsonOverride(CUSTOM_DATETIME_JSON, CUSTOM_DATETIME_YAML)
 
-        // 5. 多音词替换规则
-        val (ppYaml, ppSrc) = loadCustomTextOnly(CUSTOM_POLYPHONE_YAML)
-        val polyphoneRules = if (!ppYaml.isNullOrBlank()) {
-            runCatching { MultiTtsRuleCodec.parseReplacesYaml(ppYaml) }.getOrDefault(emptyList())
-        } else emptyList()
+        // 5. 多音词替换规则（优先读取细则编辑后的 JSON 覆盖）
+        val (polyphoneRules, ppSrc) = loadReplaceRulesWithJsonOverride(CUSTOM_POLYPHONE_JSON, CUSTOM_POLYPHONE_YAML)
 
-        // 6. 用户自定义规则
+        // 6. 用户自定义规则与自由音效库
         val userRules = loadCustomRulesFromDisk()
         _customRules.value = userRules
+        val userSfx = loadUserSoundEffectsFromDisk()
+        _userSoundEffects.value = userSfx
+        _packAudioAssets.value = audioAssets
+
+        val mergedAudioAssets = ArrayList<AudioEffectAssetEntry>(audioAssets.size + userSfx.size).apply {
+            addAll(audioAssets)
+            userSfx.filter { it.enabled }.forEach { item ->
+                add(
+                    AudioEffectAssetEntry(
+                        speakerId = "usersfx_${item.id}",
+                        code = item.id,
+                        displayName = item.displayName,
+                        mp3FileName = item.fileName
+                    )
+                )
+            }
+        }
+        val mergedSoundRoles = ArrayList<SoundEffectRoleItem>(soundRoles.size + userSfx.size).apply {
+            addAll(soundRoles)
+            userSfx.filter { it.enabled }.forEach { item ->
+                add(
+                    SoundEffectRoleItem(
+                        name = item.displayName,
+                        group = "自由音效库",
+                        regex = "(${item.displayName}音效)",
+                        speakerId = "usersfx_${item.id}",
+                        speakerName = item.displayName,
+                        mode = 0,
+                        activate = true
+                    )
+                )
+            }
+        }
+        val mergedAudiosReplaces = ArrayList<ReplaceRuleItem>(audiosReplaces.size + userSfx.size).apply {
+            addAll(audiosReplaces)
+            userSfx.filter { it.enabled && it.triggerKeywords.isNotBlank() }.forEach { item ->
+                val keywords = item.triggerKeywords
+                    .split('|', ',', '，', '、', '\n')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                if (keywords.isNotEmpty()) {
+                    val pattern = keywords.joinToString("|") { Regex.escape(it) }
+                    add(
+                        ReplaceRuleItem(
+                            name = "自由音效:${item.displayName}",
+                            group = "自由音效库",
+                            regex = true,
+                            source = "($pattern)",
+                            target = "$1(${item.displayName}音效)",
+                            activate = true
+                        )
+                    )
+                }
+            }
+        }
 
         currentSources = SoundAndRuleEngine.RuleSourceBundle(
-            audiosReplaces = audiosReplaces,
-            soundRoles = soundRoles,
-            audioAssets = audioAssets,
+            audiosReplaces = mergedAudiosReplaces,
+            soundRoles = mergedSoundRoles,
+            audioAssets = mergedAudioAssets,
             datetimeRules = datetimeRules,
             polyphoneRules = polyphoneRules,
             customRules = userRules
         )
 
         engine.updateAll(
-            audiosReplaces = audiosReplaces,
-            soundRoles = soundRoles,
-            audioAssets = audioAssets,
+            audiosReplaces = mergedAudiosReplaces,
+            soundRoles = mergedSoundRoles,
+            audioAssets = mergedAudioAssets,
             datetimeRules = datetimeRules,
             polyphoneRules = polyphoneRules,
             customRules = userRules
         )
+
+        rebuildReadingRulesSnapshot()
 
         val counts = engine.getCurrentRuleCounts()
         _stats.value = SoundAndRuleStats(
@@ -403,7 +751,10 @@ class SoundAndRuleRepository(
         private const val CUSTOM_ROLES_YAML = "custom_audios_roles.yaml"
         private const val CUSTOM_AUDIOS_REPLACES_YAML = "custom_audios_replaces.yaml"
         private const val CUSTOM_DATETIME_YAML = "custom_reading_datetime.yaml"
+        private const val CUSTOM_DATETIME_JSON = "custom_reading_datetime_items.json"
         private const val CUSTOM_POLYPHONE_YAML = "custom_reading_polyphone.yaml"
+        private const val CUSTOM_POLYPHONE_JSON = "custom_reading_polyphone_items.json"
         private const val CUSTOM_USER_RULES_JSON = "custom_user_rules.json"
+        private const val CUSTOM_SFX_INDEX_JSON = "custom_sfx_index.json"
     }
 }

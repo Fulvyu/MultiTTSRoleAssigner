@@ -72,7 +72,7 @@ object VoiceAssigner {
                 VoiceSourceScope.OFFLINE_ONLY -> if (v.isOnline) return@mapNotNull null
                 VoiceSourceScope.ONLINE_ONLY -> if (!v.isOnline) return@mapNotNull null
             }
-            if (!pref.isEnabled || pref.isBlacklisted || pref.isNarratorExcluded) return@mapNotNull null
+            if (!pref.isEnabled || pref.isBlacklisted || pref.isNarratorExcluded || pref.isPendingReview) return@mapNotNull null
             if (options.excludeAllNarrators && v.isNarrator) return@mapNotNull null
 
             val score = v.naturalnessScore + (if (pref.isPinned) 200.0 else 0.0) + pref.customBoost

@@ -130,7 +130,11 @@ data class VoiceProfileEntity(
     val isBlacklisted: Boolean = false,
     val isNarratorExcluded: Boolean = false,
     val customBoost: Double = 0.0,
-    val customOrder: Int = -1
+    val customOrder: Int = -1,
+    val isPendingReview: Boolean = false,
+    val isUserRegrouped: Boolean = false,
+    val sourceRelativePath: String = "",
+    val discoveredAtMs: Long = 0L
 ) {
     fun toProfile(): VoiceProfile = VoiceProfile(
         id = id,
@@ -157,12 +161,21 @@ data class VoiceProfileEntity(
         isBlacklisted = isBlacklisted,
         isNarratorExcluded = isNarratorExcluded,
         customBoost = customBoost,
-        customOrder = customOrder
+        customOrder = customOrder,
+        isPendingReview = isPendingReview
     )
 
     companion object {
-        fun fromProfile(profile: VoiceProfile, pref: VoicePreference? = null): VoiceProfileEntity =
-            VoiceProfileEntity(
+        fun fromProfile(
+            profile: VoiceProfile,
+            pref: VoicePreference? = null,
+            existing: VoiceProfileEntity? = null,
+            isPendingReviewOverride: Boolean? = null,
+            sourceRelativePathOverride: String? = null,
+            discoveredAtMsOverride: Long? = null
+        ): VoiceProfileEntity {
+            val keepGrouping = existing?.isUserRegrouped == true
+            return VoiceProfileEntity(
                 id = profile.id,
                 engineCode = profile.engineCode,
                 engineName = profile.engineName,
@@ -171,20 +184,26 @@ data class VoiceProfileEntity(
                 speakerName = profile.speakerName,
                 desc = profile.desc,
                 sampleRate = profile.sampleRate,
-                gender = profile.gender.name,
-                pool = profile.pool.name,
-                isNarrator = profile.isNarrator,
+                gender = if (keepGrouping) existing!!.gender else profile.gender.name,
+                pool = if (keepGrouping) existing!!.pool else profile.pool.name,
+                isNarrator = if (keepGrouping) existing!!.isNarrator else profile.isNarrator,
                 isDuplicateLowQuality = profile.isDuplicateLowQuality,
                 tier = profile.tier.name,
                 naturalnessScore = profile.naturalnessScore,
                 isCustomImported = profile.isCustomImported,
-                isEnabled = pref?.isEnabled ?: true,
-                isPinned = pref?.isPinned ?: false,
-                isBlacklisted = pref?.isBlacklisted ?: false,
-                isNarratorExcluded = pref?.isNarratorExcluded ?: false,
-                customBoost = pref?.customBoost ?: 0.0,
-                customOrder = pref?.customOrder ?: -1
+                isEnabled = pref?.isEnabled ?: existing?.isEnabled ?: true,
+                isPinned = pref?.isPinned ?: existing?.isPinned ?: false,
+                isBlacklisted = pref?.isBlacklisted ?: existing?.isBlacklisted ?: false,
+                isNarratorExcluded = pref?.isNarratorExcluded ?: existing?.isNarratorExcluded ?: false,
+                customBoost = pref?.customBoost ?: existing?.customBoost ?: 0.0,
+                customOrder = pref?.customOrder ?: existing?.customOrder ?: -1,
+                isPendingReview = isPendingReviewOverride ?: pref?.isPendingReview ?: existing?.isPendingReview ?: false,
+                isUserRegrouped = keepGrouping,
+                sourceRelativePath = sourceRelativePathOverride?.ifBlank { existing?.sourceRelativePath.orEmpty() }
+                    ?: existing?.sourceRelativePath.orEmpty(),
+                discoveredAtMs = discoveredAtMsOverride ?: existing?.discoveredAtMs ?: 0L
             )
+        }
     }
 }
 

@@ -409,10 +409,10 @@ class SoundAndRuleEngineTest {
         assertEquals(sampleRate, parsed!!.sampleRate)
         assertEquals(9840, parsed.pcmBytes.size)
 
-        // v6.2.0 零内置默认状态兼容测试
+        // v7.2.0 默认状态兼容测试（默认逐句直控切音，零内置音效/规则）
         val legacyJson = """{"httpServerPort":18775,"activeBookTitle":"诡秘之主"}"""
         val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<ProxySettings>(legacyJson)
-        assertEquals(DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH, decoded.downstreamMode)
+        assertEquals(DownstreamMode.DIRECT_ANDROID_TTS, decoded.downstreamMode)
         assertFalse(decoded.enableSoundEffects)
         assertFalse(decoded.enableReadingRules)
         assertEquals(0.85f, decoded.soundEffectVolume, 0.01f)

@@ -182,7 +182,8 @@ data class VoicePreference(
     val isBlacklisted: Boolean = false,
     val isNarratorExcluded: Boolean = false,
     val customBoost: Double = 0.0,
-    val customOrder: Int = -1
+    val customOrder: Int = -1,
+    val isPendingReview: Boolean = false
 )
 
 /**

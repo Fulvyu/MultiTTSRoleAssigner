@@ -19,17 +19,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,7 +48,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,9 +60,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.SoundEffectPosition
-import com.multitts.assigner.proxy.rules.ImportedPackKind
+import com.multitts.assigner.proxy.rules.EditableReadingRule
+import com.multitts.assigner.proxy.rules.ReadingRuleBucket
+import com.multitts.assigner.proxy.rules.UserSoundEffectItem
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoMiniTag
 import com.multitts.assigner.ui.components.BentoNestedTile
@@ -70,47 +73,46 @@ import com.multitts.assigner.ui.components.BentoSwitchRow
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import kotlin.math.roundToInt
 
+private enum class RuleFilterMode(val label: String) {
+    ALL("全部"),
+    ENABLED("已启用"),
+    POLYPHONE("多音词"),
+    DATETIME("日期/金额"),
+    CUSTOM("自定义")
+}
+
 /**
- * 二级页：配置导入中心（6 项独立分项按需外部导入 + 开关/清空 + 实时诊断预演）。
+ * 二级页（更多 -> 朗读修正与多音词规则）：
+ * 按需导入 .zip / .yaml 规则或新建自定义纠偏，支持按分组/关键词搜索并逐条查看、开关、编辑和删除细则。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SoundEffectsAndRulesScreen(
     viewModel: ProxyViewModel,
-    voiceCount: Int = 0,
-    onlineVoiceCount: Int = 0,
-    onImportVoicePack: () -> Unit = {},
-    onGoVoicesTab: () -> Unit = {},
-    onOpenAdvanced: () -> Unit,
     onBack: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val settings by viewModel.settings.collectAsState()
     val stats by viewModel.soundRuleStats.collectAsState()
-    val customRules by viewModel.customReadingRules.collectAsState()
+    val allRules by viewModel.readingRules.collectAsState()
     val preview by viewModel.rulePreview.collectAsState()
     val importing by viewModel.importingRules.collectAsState()
     val isAuditioning by viewModel.isAuditioning.collectAsState()
 
-    var pendingImportKind by remember { mutableStateOf<ImportedPackKind?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var filterMode by remember { mutableStateOf(RuleFilterMode.ALL) }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
     var showAddRuleDialog by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<EditableReadingRule?>(null) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    var showPreviewPanel by remember { mutableStateOf(false) }
     var sampleText by remember {
         mutableStateOf(
-            "第12章 午夜异变\n【叮！系统检测到走廊上的“摄像头”正在工作，请务必在2026-12-16 3:30pm前完成检查！】\n他轻轻推开沉重的木门，轻手轻脚地走了进去，门外突然传来一阵急促的脚步声，窗外雷声轰鸣，口袋里还剩￥500。“谁在门口？”刘小雨低声问道。"
+            "请务必在2026-12-16 3:30pm前检查走廊上的摄像头，口袋里还剩￥500，他不禁叹了口气，转身走进了银行。"
         )
     }
 
-    val singleKindLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        val kind = pendingImportKind
-        pendingImportKind = null
-        if (uri != null && kind != null) {
-            viewModel.importRulePackForKind(kind, uri)
-        }
-    }
-
-    val multiImportLauncher = rememberLauncherForActivityResult(
+    val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
@@ -118,578 +120,791 @@ fun SoundEffectsAndRulesScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.runRulePreview(sampleText)
+    val distinctGroups = remember(allRules) {
+        allRules.map { it.group.trim() }.filter { it.isNotEmpty() }.distinct().take(24)
     }
 
-    BentoSubPageScaffold(title = "配置导入中心", onBack = onBack) { inner ->
-        Column(
+    val filteredRules = remember(allRules, searchQuery, filterMode, selectedGroup) {
+        val q = searchQuery.trim()
+        allRules.filter { r ->
+            val matchFilter = when (filterMode) {
+                RuleFilterMode.ALL -> true
+                RuleFilterMode.ENABLED -> r.activate
+                RuleFilterMode.POLYPHONE -> r.bucket == ReadingRuleBucket.POLYPHONE
+                RuleFilterMode.DATETIME -> r.bucket == ReadingRuleBucket.DATETIME
+                RuleFilterMode.CUSTOM -> r.bucket == ReadingRuleBucket.CUSTOM
+            }
+            val matchGroup = selectedGroup == null || r.group.trim() == selectedGroup
+            val matchQuery = q.isEmpty() ||
+                r.name.contains(q, ignoreCase = true) ||
+                r.group.contains(q, ignoreCase = true) ||
+                r.source.contains(q, ignoreCase = true) ||
+                r.target.contains(q, ignoreCase = true)
+            matchFilter && matchGroup && matchQuery
+        }
+    }
+
+    val enabledCount = remember(allRules) { allRules.count { it.activate } }
+
+    BentoSubPageScaffold(
+        title = "朗读修正与多音词规则",
+        onBack = onBack
+    ) {
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.canvas)
-                .padding(inner)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. 零内置说明与防冲突提示
-            BentoCard(contentPadding = PaddingValues(14.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Default.Shield, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                        Text("零内置 · 全部按需外部导入", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    }
-                    TextButton(onClick = onOpenAdvanced) {
-                        Text("驱动设置", fontSize = 12.sp)
-                    }
-                }
-                Text(
-                    text = "应用自身不内置任何音效包、朗读规则或语音引擎。未导入前默认全部不干预，保留原版 MultiTTS 自带规则；下面 6 个按钮可按需单独导入、开关或清空。",
-                    fontSize = 12.sp,
-                    color = palette.textSecondary,
-                    lineHeight = 17.sp
-                )
-            }
-
-            // 2. 6 个独立分项导入卡片
-            BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("独立分项导入 (6 项)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    OutlinedButton(
-                        onClick = {
-                            multiImportLauncher.launch(arrayOf("application/zip", "text/yaml", "application/x-yaml", "*/*"))
+            item {
+                BentoCard {
+                    BentoSwitchRow(
+                        title = "启用朗读修正与多音词规则",
+                        subtitle = if (allRules.isEmpty()) {
+                            "当前暂无规则，可导入 replaces.yaml / .zip 或手动新增"
+                        } else {
+                            "共 ${allRules.size} 条细则 · 已启用 $enabledCount 条（拦截高危空格 ${stats.polyphoneBlockedSpaceCount} 条）"
                         },
-                        enabled = !importing,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(if (importing) "处理中..." else "多选自动识别", fontSize = 11.sp)
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // 1) Audios 音效引擎包
-                    IndependentImportItemCard(
-                        title = "1. 导入音效引擎包",
-                        desc = "对应 Audios引擎音效*.zip（含 config.yaml 与 MP3 音频）",
-                        countBadge = if (stats.audioAssetsCount > 0) "已导 ${stats.audioAssetsCount} 个音效" else "未导入",
-                        isLoaded = stats.audioAssetsCount > 0,
-                        enabled = settings.enableSoundEffects,
-                        onToggleEnabled = { v -> viewModel.updateSettings { it.copy(enableSoundEffects = v) } },
-                        onImportClick = {
-                            pendingImportKind = ImportedPackKind.AUDIOS_ENGINE
-                            singleKindLauncher.launch(arrayOf("application/zip", "text/yaml", "*/*"))
-                        },
-                        onClearClick = { viewModel.clearRulePack(ImportedPackKind.AUDIOS_ENGINE) },
-                        importing = importing
-                    )
-
-                    // 2) Audios 配套音效角色
-                    IndependentImportItemCard(
-                        title = "2. 导入音效角色",
-                        desc = "对应 Audios配套角色*.zip / roles.yaml（咒语与音频映射）",
-                        countBadge = if (stats.soundRolesCount > 0) "已导 ${stats.soundRolesCount} 条角色" else "未导入",
-                        isLoaded = stats.soundRolesCount > 0,
-                        enabled = settings.enableSoundEffects,
-                        onToggleEnabled = { v -> viewModel.updateSettings { it.copy(enableSoundEffects = v) } },
-                        onImportClick = {
-                            pendingImportKind = ImportedPackKind.AUDIOS_ROLES
-                            singleKindLauncher.launch(arrayOf("application/zip", "text/yaml", "*/*"))
-                        },
-                        onClearClick = { viewModel.clearRulePack(ImportedPackKind.AUDIOS_ROLES) },
-                        importing = importing
-                    )
-
-                    // 3) Audios 配套替换规则
-                    IndependentImportItemCard(
-                        title = "3. 导入音效替换规则",
-                        desc = "对应 Audios配套替换*.zip / replaces.yaml（识别正文音效场景）",
-                        countBadge = if (stats.soundReplaceActiveCount > 0) "已导 ${stats.soundReplaceActiveCount} 条规则" else "未导入",
-                        isLoaded = stats.soundReplaceActiveCount > 0,
-                        enabled = settings.enableSoundEffects,
-                        onToggleEnabled = { v -> viewModel.updateSettings { it.copy(enableSoundEffects = v) } },
-                        onImportClick = {
-                            pendingImportKind = ImportedPackKind.AUDIOS_REPLACES
-                            singleKindLauncher.launch(arrayOf("application/zip", "text/yaml", "*/*"))
-                        },
-                        onClearClick = { viewModel.clearRulePack(ImportedPackKind.AUDIOS_REPLACES) },
-                        importing = importing
-                    )
-
-                    // 4) 时间/日期/金额朗读规则
-                    IndependentImportItemCard(
-                        title = "4. 导入时间/日期/金额规则",
-                        desc = "规范 2026-12-16、3:30pm、￥500、百分比等朗读",
-                        countBadge = if (stats.datetimeActiveCount > 0) "已导 ${stats.datetimeActiveCount} 条主规则" else "未导入",
-                        isLoaded = stats.datetimeActiveCount > 0,
-                        enabled = settings.enableReadingRules && settings.enableDatetimeRules,
-                        onToggleEnabled = { v ->
-                            viewModel.updateSettings {
-                                it.copy(
-                                    enableReadingRules = if (v) true else it.enableReadingRules,
-                                    enableDatetimeRules = v
-                                )
-                            }
-                        },
-                        onImportClick = {
-                            pendingImportKind = ImportedPackKind.READING_DATETIME
-                            singleKindLauncher.launch(arrayOf("application/zip", "text/yaml", "*/*"))
-                        },
-                        onClearClick = { viewModel.clearRulePack(ImportedPackKind.READING_DATETIME) },
-                        importing = importing
-                    )
-
-                    // 5) 多音词替换规则
-                    val polyTotal = stats.polyphoneSafeCount + stats.polyphonePinyinCount
-                    IndependentImportItemCard(
-                        title = "5. 导入多音词替换规则",
-                        desc = "内置防“摄像头”拆词停顿与 <<角色名>> 保护",
-                        countBadge = if (polyTotal > 0) "已导 $polyTotal 条" else "未导入",
-                        isLoaded = polyTotal > 0,
-                        enabled = settings.enableReadingRules && settings.enablePolyphoneRules,
-                        onToggleEnabled = { v ->
-                            viewModel.updateSettings {
-                                it.copy(
-                                    enableReadingRules = if (v) true else it.enableReadingRules,
-                                    enablePolyphoneRules = v
-                                )
-                            }
-                        },
-                        onImportClick = {
-                            pendingImportKind = ImportedPackKind.READING_POLYPHONE
-                            singleKindLauncher.launch(arrayOf("application/zip", "text/yaml", "*/*"))
-                        },
-                        onClearClick = { viewModel.clearRulePack(ImportedPackKind.READING_POLYPHONE) },
-                        importing = importing
-                    )
-
-                    // 6) MultiTTS 语音包 / 声音池（离线 + 在线）
-                    BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "6. 导入语音包 / 声音池",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.textPrimary
-                                    )
-                                    Text(
-                                        text = "支持 MultiTTS 离线/在线 .zip、config.yaml、voice_pool.yaml",
-                                        fontSize = 11.sp,
-                                        color = palette.textSecondary
-                                    )
-                                }
-                                BentoMiniTag(
-                                    text = if (voiceCount > 0) "共 $voiceCount（在线 $onlineVoiceCount）" else "0 音色",
-                                    bgColor = if (voiceCount > 0) palette.statusGreenBg else palette.card,
-                                    textColor = if (voiceCount > 0) palette.statusGreen else palette.textSecondary
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilledTonalButton(
-                                    onClick = onImportVoicePack,
-                                    modifier = Modifier.weight(1.3f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("导入语音包", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = onGoVoicesTab,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("管理音色池", fontSize = 12.sp)
-                                }
-                            }
+                        checked = settings.enableReadingRules,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateSettings { it.copy(enableReadingRules = enabled) }
                         }
-                    }
-                }
-            }
-
-            // 3. Audios 音效行为细节控制卡
-            BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.GraphicEq, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                    Text("音效触发与音量调节", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                }
-                Spacer(Modifier.height(8.dp))
-                BentoSwitchRow(
-                    title = "总开关：启用本地导入音效植入",
-                    subtitle = "关闭或未导入时直接整段直通原版 MultiTTS，不破坏原版内置音效",
-                    checked = settings.enableSoundEffects,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableSoundEffects = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("音效音量", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                    Text("${(settings.soundEffectVolume * 100).roundToInt()}%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.accent)
-                }
-                Slider(
-                    value = settings.soundEffectVolume.coerceIn(0.3f, 1.2f),
-                    onValueChange = { v -> viewModel.updateSettings { it.copy(soundEffectVolume = v) } },
-                    valueRange = 0.3f..1.2f,
-                    enabled = settings.enableSoundEffects
-                )
-
-                Text("音效触发位置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                Spacer(Modifier.height(6.dp))
-                BentoSegmentedBar(
-                    items = listOf(SoundEffectPosition.SENTENCE_START, SoundEffectPosition.SENTENCE_END),
-                    selected = settings.soundEffectPosition,
-                    labelProvider = {
-                        when (it) {
-                            SoundEffectPosition.SENTENCE_START -> "句首触发（默认）"
-                            SoundEffectPosition.SENTENCE_END -> "句末触发"
-                        }
-                    },
-                    onSelect = { pos -> viewModel.updateSettings { it.copy(soundEffectPosition = pos) } }
-                )
-
-                Spacer(Modifier.height(10.dp))
-                Text("单段最大音效数量", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                Spacer(Modifier.height(6.dp))
-                BentoSegmentedBar(
-                    items = listOf(0, 2, 3),
-                    selected = settings.maxSoundEffectsPerParagraph,
-                    labelProvider = { if (it == 0) "不限制" else "最多 $it 个" },
-                    onSelect = { cap -> viewModel.updateSettings { it.copy(maxSoundEffectsPerParagraph = cap) } }
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = palette.border)
-                BentoSwitchRow(
-                    title = "章节转场与标题衔接音效",
-                    subtitle = "第X章自动触发转场音效并剥离 <<标题>> 标记",
-                    checked = settings.enableChapterTransitionEffects,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableChapterTransitionEffects = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.border)
-                BentoSwitchRow(
-                    title = "系统文提示音效与专属音色衔接",
-                    subtitle = "【任务：…】自动配系统音效并切为系统提示音色",
-                    checked = settings.enableSystemPromptEffects,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableSystemPromptEffects = v) } }
-                )
-            }
-
-            // 4. 朗读修正与断句保护卡
-            BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("朗读修正与断句保护", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Spacer(Modifier.height(8.dp))
-                BentoSwitchRow(
-                    title = "安全断句保护（防“摄像头”拆词停顿）",
-                    subtitle = "屏蔽头/tóu 等带尾随空格拆词规则，保护短引号与 <<角色名>>",
-                    checked = settings.enableProsodyProtection,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableProsodyProtection = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.border)
-                BentoSwitchRow(
-                    title = "启用外部导入朗读替换规则",
-                    subtitle = "仅在你导入时间/多音词规则后生效，且自动保护 <<角色名>> 标签",
-                    checked = settings.enableReadingRules,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(enableReadingRules = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.border)
-                BentoSwitchRow(
-                    title = "允许拉丁拼音多音词（${stats.polyphonePinyinCount} 条）",
-                    subtitle = "关闭可防非微软音色遇 dōu/fà 异常停顿；若纯用微软离线可按需开启",
-                    checked = settings.allowLatinPinyinRules,
-                    onCheckedChange = { v -> viewModel.updateSettings { it.copy(allowLatinPinyinRules = v) } }
-                )
-            }
-
-            // 5. 自定义断句 / 读音纠偏词表
-            BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("自定义断句 / 读音纠偏", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        Text("最高优先级执行，专治个别顽固断句或读音", fontSize = 11.sp, color = palette.textSecondary)
-                    }
-                    FilledTonalButton(
-                        onClick = { showAddRuleDialog = true },
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("添加", fontSize = 12.sp)
-                    }
-                }
-                if (customRules.isEmpty()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("暂无自定义纠偏规则。", fontSize = 12.sp, color = palette.textMuted)
-                } else {
-                    Spacer(Modifier.height(8.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        customRules.forEach { r ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(palette.nestedTile)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${r.name}${if (r.isRegex) " [正则]" else ""}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                                    Text("${r.source}  →  ${r.target}", fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                Switch(checked = r.enabled, onCheckedChange = { viewModel.toggleCustomReadingRule(r.id) })
-                                IconButton(onClick = { viewModel.deleteCustomReadingRule(r.id) }) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "删除", tint = palette.danger, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 6. 单句实时预演诊断 + <<角色名>> 标注输出验证
-            BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("单句实时预演与 <<角色名>> 标注验证", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(
-                    value = sampleText,
-                    onValueChange = { sampleText = it },
-                    label = { Text("输入测试文本（验证角色标注、音效、摄像头断句、日期金额）") },
-                    minLines = 3,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        onClick = { viewModel.runRulePreview(sampleText) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("解析诊断")
-                    }
-                    Button(
-                        onClick = {
-                            if (isAuditioning) viewModel.stopAudition() else viewModel.auditionCustomNovel(sampleText)
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isAuditioning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (isAuditioning) "停止试听" else "真声试听")
-                    }
-                }
-
-                preview?.let { p ->
+                    )
                     Spacer(Modifier.height(10.dp))
-                    Text("诊断耗时 ${p.elapsedMs} ms · 命中本地音效 ${p.extractedEffects.size} 个", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-                    if (p.markupAnnotatedText.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("直通 MultiTTS 的原生标注预览：", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                        Spacer(Modifier.height(4.dp))
-                        Box(
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { importLauncher.launch(arrayOf("*/*")) },
+                            enabled = !importing,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (importing) "导入中..." else "导入规则",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showAddRuleDialog = true },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("新增规则", maxLines = 1)
+                        }
+                        if (allRules.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { showClearConfirm = true },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text("清空", color = palette.danger, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+                    Spacer(Modifier.height(6.dp))
+                    BentoSwitchRow(
+                        title = "启用带声调拼音多音词",
+                        subtitle = "关闭可避免部分 TTS 引擎将拼音字母逐个拼读",
+                        checked = settings.allowLatinPinyinRules,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateSettings { it.copy(allowLatinPinyinRules = enabled) }
+                        }
+                    )
+                }
+            }
+
+            // 可折叠：单句实时预演诊断
+            item {
+                BentoCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showPreviewPanel = !showPreviewPanel },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "单句规则预演与试听",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "输入包含多音词/日期/金额的句子，即时核对替换结果",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showPreviewPanel) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = palette.textSecondary
+                        )
+                    }
+
+                    if (showPreviewPanel) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = sampleText,
+                            onValueChange = { sampleText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                            maxLines = 4,
+                            label = { Text("测试文本") },
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.runRulePreview(sampleText) },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("运行预演")
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    if (isAuditioning) {
+                                        viewModel.stopAudition()
+                                    } else {
+                                        val speakText = preview?.readingSegments
+                                            ?.joinToString("") { it.second }
+                                            ?.ifBlank { sampleText }
+                                            ?: sampleText
+                                        viewModel.auditionCustomNovel(speakText)
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isAuditioning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isAuditioning) "停止" else "试听")
+                            }
+                        }
+
+                        preview?.let { p ->
+                            Spacer(Modifier.height(8.dp))
+                            BentoNestedTile {
+                                Text(
+                                    text = "命中 ${p.traces.size} 条规则（耗时 ${p.elapsedMs}ms）",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = p.readingSegments.joinToString("") { it.second }.ifBlank { p.cleanedText },
+                                    fontSize = 12.sp,
+                                    color = palette.textPrimary
+                                )
+                                if (p.traces.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    p.traces.take(8).forEach { tr ->
+                                        Text(
+                                            text = "· [${tr.stage}] ${tr.ruleName}: ${tr.beforeSnippet} → ${tr.afterSnippet}",
+                                            fontSize = 11.sp,
+                                            color = palette.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 搜索框 + 分类与分组筛选
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        placeholder = { Text("搜索规则名、原词、替换词或分组...", fontSize = 13.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "清空搜索", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    )
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(RuleFilterMode.entries) { mode ->
+                            val selected = filterMode == mode && selectedGroup == null
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        filterMode = mode
+                                        selectedGroup = null
+                                    },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) palette.accent else palette.card,
+                                border = BorderStroke(1.dp, if (selected) palette.accent else palette.border)
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) androidx.compose.ui.graphics.Color.White else palette.textSecondary
+                                )
+                            }
+                        }
+                        if (distinctGroups.size > 1) {
+                            items(distinctGroups) { grp ->
+                                val selected = selectedGroup == grp
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            selectedGroup = if (selected) null else grp
+                                            if (!selected) filterMode = RuleFilterMode.ALL
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) palette.statusGreen else palette.card,
+                                    border = BorderStroke(1.dp, if (selected) palette.statusGreen else palette.border)
+                                ) {
+                                    Text(
+                                        text = grp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        color = if (selected) androidx.compose.ui.graphics.Color.White else palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (allRules.isNotEmpty()) {
+                        Text(
+                            text = "显示 ${filteredRules.size} / ${allRules.size} 条细则 · 点击任意规则可修改",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.padding(start = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            if (filteredRules.isEmpty()) {
+                item {
+                    BentoCard {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.accentSoft)
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = p.markupAnnotatedText,
+                                text = if (allRules.isEmpty()) "暂无朗读修正与多音词规则" else "没有匹配的规则细则",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (allRules.isEmpty()) {
+                                    "支持导入 MultiTTS 的多音词 / 时间日期金额规则包（.zip 或 replaces.yaml），导入后可在此逐条查看与修改。"
+                                } else {
+                                    "请尝试更换搜索关键词或切换筛选分组。"
+                                },
                                 fontSize = 12.sp,
-                                color = palette.textPrimary,
-                                lineHeight = 18.sp
+                                color = palette.textSecondary
                             )
                         }
                     }
-                    if (p.extractedEffects.isNotEmpty()) {
-                        Spacer(Modifier.height(6.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            p.extractedEffects.forEach { ef ->
-                                BentoMiniTag("${ef.displayName} (${ef.mp3FileName})", palette.statusGreenBg, palette.statusGreen)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text("逐片角色拆分明细：", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                    Spacer(Modifier.height(4.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        p.readingSegments.forEachIndexed { idx, (type, segText) ->
-                            val tag = when (type) {
-                                SegmentType.SOUND_EFFECT -> "音效"
-                                SegmentType.NARRATION -> "旁白"
-                                SegmentType.DIALOGUE -> "对白"
-                                SegmentType.SYSTEM -> "系统"
-                                SegmentType.THOUGHT -> "独白"
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(palette.nestedTile)
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = "${idx + 1}. [$tag] $segText",
-                                    fontSize = 11.sp,
-                                    color = if (type == SegmentType.SOUND_EFFECT) palette.statusGreen else palette.textPrimary
-                                )
-                            }
-                        }
-                    }
+                }
+            } else {
+                items(filteredRules, key = { it.id }) { rule ->
+                    ReadingRuleDetailRow(
+                        rule = rule,
+                        onToggle = { viewModel.toggleReadingRule(rule) },
+                        onEdit = { editingRule = rule },
+                        onDelete = { viewModel.deleteReadingRule(rule) }
+                    )
                 }
             }
         }
     }
 
     if (showAddRuleDialog) {
-        var rName by remember { mutableStateOf("") }
-        var rSource by remember { mutableStateOf("") }
-        var rTarget by remember { mutableStateOf("") }
-        var rRegex by remember { mutableStateOf(false) }
+        AddReadingRuleDialog(
+            onDismiss = { showAddRuleDialog = false },
+            onConfirm = { name, source, target, isRegex ->
+                viewModel.addCustomReadingRule(name, source, target, isRegex)
+                showAddRuleDialog = false
+            }
+        )
+    }
+
+    editingRule?.let { targetRule ->
+        EditReadingRuleDialog(
+            rule = targetRule,
+            onDismiss = { editingRule = null },
+            onSave = { name, group, source, target, isRegex, activate ->
+                viewModel.updateReadingRule(targetRule, name, group, source, target, isRegex, activate)
+                editingRule = null
+            },
+            onDelete = {
+                viewModel.deleteReadingRule(targetRule)
+                editingRule = null
+            }
+        )
+    }
+
+    if (showClearConfirm) {
         AlertDialog(
-            onDismissRequest = { showAddRuleDialog = false },
-            title = { Text("添加自定义断句/读音纠偏") },
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清空全部朗读规则？") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = rName, onValueChange = { rName = it }, label = { Text("规则备注（可选）") }, singleLine = true)
-                    OutlinedTextField(value = rSource, onValueChange = { rSource = it }, label = { Text("原文本 / 正则表达式") }, singleLine = true)
-                    OutlinedTextField(value = rTarget, onValueChange = { rTarget = it }, label = { Text("替换为（可留空消音）") }, singleLine = true)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { rRegex = !rRegex }) {
-                        Switch(checked = rRegex, onCheckedChange = { rRegex = it })
-                        Spacer(Modifier.width(8.dp))
-                        Text("使用正则表达式", fontSize = 13.sp)
-                    }
-                }
+                Text(
+                    "将删除所有已导入的多音词规则、日期金额规则和自定义纠偏规则（不影响本地音效库与音色库）。",
+                    fontSize = 13.sp,
+                    color = palette.textSecondary
+                )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (rSource.isNotEmpty()) {
-                            viewModel.addCustomReadingRule(rName, rSource, rTarget, rRegex)
-                            showAddRuleDialog = false
-                        }
+                        showClearConfirm = false
+                        viewModel.clearAllReadingRules()
                     }
-                ) { Text("保存") }
+                ) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
             },
             dismissButton = {
-                TextButton(onClick = { showAddRuleDialog = false }) { Text("取消") }
+                TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
             }
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun IndependentImportItemCard(
-    title: String,
-    desc: String,
-    countBadge: String,
-    isLoaded: Boolean,
-    enabled: Boolean,
-    onToggleEnabled: (Boolean) -> Unit,
-    onImportClick: () -> Unit,
-    onClearClick: () -> Unit,
-    importing: Boolean
+private fun ReadingRuleDetailRow(
+    rule: EditableReadingRule,
+    onToggle: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
-    BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onEdit() },
+        shape = RoundedCornerShape(16.dp),
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
+    ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(title, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Text(desc, fontSize = 11.sp, color = palette.textSecondary)
-                }
-                Spacer(Modifier.width(6.dp))
-                BentoMiniTag(
-                    text = countBadge,
-                    bgColor = if (isLoaded) palette.accentSoft else palette.card,
-                    textColor = if (isLoaded) palette.accent else palette.textSecondary
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(
-                    onClick = onImportClick,
-                    enabled = !importing,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (isLoaded) "替换导入" else "选择导入", fontSize = 12.sp)
-                }
-                if (isLoaded) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = palette.card,
-                        border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onClearClick)
+                    Text(
+                        text = rule.name.ifBlank { "${rule.source} → ${rule.target}" },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (rule.activate) palette.textPrimary else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = "清空",
-                            fontSize = 12.sp,
-                            color = palette.danger,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        BentoMiniTag(
+                            text = rule.bucket.label,
+                            bgColor = palette.accentSoft,
+                            textColor = palette.accent
                         )
+                        if (rule.group.isNotBlank() && rule.group != rule.bucket.label) {
+                            BentoMiniTag(
+                                text = rule.group,
+                                bgColor = palette.nestedTile,
+                                textColor = palette.textSecondary
+                            )
+                        }
+                        if (rule.isRegex) {
+                            BentoMiniTag(
+                                text = "正则",
+                                bgColor = palette.amberSoft,
+                                textColor = palette.amber
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = if (enabled) "启用" else "停用",
-                    fontSize = 11.sp,
-                    color = if (enabled) palette.accent else palette.textMuted
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "编辑",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = "删除",
+                            tint = palette.danger,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Switch(
+                        checked = rule.activate,
+                        onCheckedChange = { onToggle() }
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.nestedTile)
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "原文：${rule.source}",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "替换：${rule.target.ifEmpty { "(留空/删除)" }}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddReadingRuleDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, source: String, target: String, isRegex: Boolean) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var source by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf("") }
+    var isRegex by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新增朗读修正规则") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("规则名称（选填）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
-                Switch(
-                    checked = enabled,
-                    onCheckedChange = onToggleEnabled
+                OutlinedTextField(
+                    value = source,
+                    onValueChange = { source = it },
+                    label = { Text("匹配原文 / 正则") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = target,
+                    onValueChange = { target = it },
+                    label = { Text("替换为（读音或同音字）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("使用正则表达式", fontSize = 13.sp)
+                    Switch(checked = isRegex, onCheckedChange = { isRegex = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = source.isNotEmpty(),
+                onClick = { onConfirm(name.trim(), source, target, isRegex) }
+            ) {
+                Text("添加", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun EditReadingRuleDialog(
+    rule: EditableReadingRule,
+    onDismiss: () -> Unit,
+    onSave: (name: String, group: String, source: String, target: String, isRegex: Boolean, activate: Boolean) -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var name by remember(rule.id) { mutableStateOf(rule.name) }
+    var group by remember(rule.id) { mutableStateOf(rule.group) }
+    var source by remember(rule.id) { mutableStateOf(rule.source) }
+    var target by remember(rule.id) { mutableStateOf(rule.target) }
+    var isRegex by remember(rule.id) { mutableStateOf(rule.isRegex) }
+    var activate by remember(rule.id) { mutableStateOf(rule.activate) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑规则细则") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("规则名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (rule.bucket != ReadingRuleBucket.CUSTOM) {
+                    OutlinedTextField(
+                        value = group,
+                        onValueChange = { group = it },
+                        label = { Text("分组") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = source,
+                    onValueChange = { source = it },
+                    label = { Text("匹配原文 / 正则") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = target,
+                    onValueChange = { target = it },
+                    label = { Text("替换为") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("正则表达式", fontSize = 13.sp)
+                    Switch(checked = isRegex, onCheckedChange = { isRegex = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("启用此规则", fontSize = 13.sp)
+                    Switch(checked = activate, onCheckedChange = { activate = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = source.isNotEmpty(),
+                onClick = { onSave(name.trim(), group.trim(), source, target, isRegex, activate) }
+            ) {
+                Text("保存", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onDelete) {
+                    Text("删除", color = palette.danger)
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
+}
+
+/**
+ * 二级页（更多 -> 音效库）：
+ * 统一管理独立导入的音效文件与导入的 MultiTTS 音效包，支持试听、关键词编辑与音量调节。
+ */
+@Composable
+fun SoundEffectsLibraryScreen(
+    viewModel: ProxyViewModel,
+    onBack: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    val settings by viewModel.settings.collectAsState()
+    val userSoundEffects by viewModel.userSoundEffects.collectAsState()
+    val packAudioAssets by viewModel.packAudioAssets.collectAsState()
+    val auditioningVoiceId by viewModel.auditioningVoiceId.collectAsState()
+
+    var searchQuery by remember { mutableStateOf("") }
+    var editTarget by remember { mutableStateOf<UserSoundEffectItem?>(null) }
+
+    val importSfxLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importSoundEffectFiles(uris)
+        }
+    }
+
+    BentoSubPageScaffold(
+        title = "音效库",
+        onBack = onBack
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.canvas)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                placeholder = { Text("搜索音效名称、触发词或文件名...", fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "清空", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            )
+
+            BentoCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "音效相对音量 ${(settings.soundEffectVolume * 100).roundToInt()}%",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = if (settings.soundEffectPosition == SoundEffectPosition.SENTENCE_START) "句首触发" else "句末触发",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                }
+                Slider(
+                    value = settings.soundEffectVolume,
+                    onValueChange = { v ->
+                        viewModel.updateSettings { it.copy(soundEffectVolume = v.coerceIn(0.2f, 1.5f)) }
+                    },
+                    valueRange = 0.2f..1.5f
+                )
+                BentoSegmentedBar(
+                    items = SoundEffectPosition.entries,
+                    selected = settings.soundEffectPosition,
+                    labelProvider = { pos ->
+                        if (pos == SoundEffectPosition.SENTENCE_START) "句首触发" else "句末触发"
+                    },
+                    onSelect = { pos ->
+                        viewModel.updateSettings { it.copy(soundEffectPosition = pos) }
+                    }
+                )
+            }
+
+            Box(modifier = Modifier.weight(1f)) {
+                SoundEffectsLibrarySection(
+                    userSoundEffects = userSoundEffects,
+                    packAudioAssets = packAudioAssets,
+                    searchQuery = searchQuery,
+                    soundEffectsEnabled = settings.enableSoundEffects,
+                    auditioningVoiceId = auditioningVoiceId,
+                    onToggleSoundEffectsEnabled = { enabled ->
+                        viewModel.updateSettings { it.copy(enableSoundEffects = enabled) }
+                    },
+                    onImportSoundEffects = { importSfxLauncher.launch(arrayOf("*/*")) },
+                    onAuditionSoundEffect = { mp3, name -> viewModel.auditionSoundEffect(mp3, name) },
+                    onStopAudition = { viewModel.stopAudition() },
+                    onEditUserSoundEffect = { item -> editTarget = item },
+                    onToggleUserSoundEffect = { item ->
+                        viewModel.updateUserSoundEffect(
+                            id = item.id,
+                            displayName = item.displayName,
+                            triggerKeywords = item.triggerKeywords,
+                            enabled = !item.enabled
+                        )
+                    },
+                    onDeleteUserSoundEffect = { id, name -> viewModel.deleteUserSoundEffect(id, name) },
+                    onClearImportedSoundPack = { viewModel.clearImportedSoundPack() }
                 )
             }
         }
+    }
+
+    editTarget?.let { target ->
+        EditSoundEffectDialog(
+            item = target,
+            onDismiss = { editTarget = null },
+            onConfirm = { name, keywords ->
+                viewModel.updateUserSoundEffect(target.id, name, keywords, target.enabled)
+                editTarget = null
+            }
+        )
     }
 }

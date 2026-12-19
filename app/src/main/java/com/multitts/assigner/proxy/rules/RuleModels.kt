@@ -47,6 +47,38 @@ data class CustomReadingRule(
     val enabled: Boolean = true
 )
 
+/** 朗读修正与多音词规则来源分类 */
+enum class ReadingRuleBucket(val label: String) {
+    DATETIME("日期/金额"),
+    POLYPHONE("多音词"),
+    CUSTOM("自定义")
+}
+
+/** 统一可查看/编辑的朗读规则细则条目 */
+@Serializable
+data class EditableReadingRule(
+    val id: String,
+    val bucket: ReadingRuleBucket,
+    val indexInBucket: Int,
+    val name: String,
+    val group: String,
+    val source: String,
+    val target: String,
+    val isRegex: Boolean,
+    val activate: Boolean
+)
+
+/** 自由音效库条目（用户直接导入的单个音频文件，无需固定文件坑位） */
+@Serializable
+data class UserSoundEffectItem(
+    val id: String,
+    val displayName: String,
+    val fileName: String,
+    val triggerKeywords: String = "",
+    val enabled: Boolean = true,
+    val addedAtMs: Long = 0L
+)
+
 /** 可导入/热更新的 5 类配置包类型 */
 enum class ImportedPackKind(val label: String) {
     AUDIOS_ENGINE("Audios 音效引擎音频包"),

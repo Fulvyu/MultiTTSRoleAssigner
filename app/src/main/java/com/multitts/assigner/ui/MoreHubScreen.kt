@@ -64,6 +64,7 @@ import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoMenuItemRow
+import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.BentoSubPageScaffold
 import com.multitts.assigner.ui.components.BentoSwitchRow
 import com.multitts.assigner.ui.theme.LocalBentoPalette
@@ -80,9 +81,11 @@ fun MoreHubScreen(
     onOpenSandbox: () -> Unit,
     onOpenTextRules: () -> Unit,
     onOpenSoundRules: () -> Unit,
+    onOpenSoundEffects: () -> Unit,
     onOpenLocalLlm: () -> Unit,
     onOpenAdvanced: () -> Unit,
     onOpenAssignerSettings: () -> Unit,
+    onUpdateScanThreadCount: (Int) -> Unit = {},
     onClearAllVoices: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -90,7 +93,9 @@ fun MoreHubScreen(
     val settings by viewModel.settings.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
-    val soundRuleStats by viewModel.soundRuleStats.collectAsState()
+    val readingRules by viewModel.readingRules.collectAsState()
+    val userSoundEffects by viewModel.userSoundEffects.collectAsState()
+    val packAudioAssets by viewModel.packAudioAssets.collectAsState()
     val blacklist by viewModel.blacklistWords.collectAsState()
     var showBlacklistDialog by remember { mutableStateOf(false) }
     var showClearVoicesDialog by remember { mutableStateOf(false) }
@@ -110,23 +115,34 @@ fun MoreHubScreen(
             color = palette.textPrimary
         )
 
-        val importedModulesCount = listOf(
-            soundRuleStats.audioAssetsCount > 0,
-            soundRuleStats.soundRolesCount > 0,
-            soundRuleStats.soundReplaceActiveCount > 0,
-            soundRuleStats.datetimeActiveCount > 0,
-            soundRuleStats.polyphoneSafeCount + soundRuleStats.polyphonePinyinCount > 0,
-            voiceCount > 0
-        ).count { it }
+        val enabledReadingRules = remember(readingRules) { readingRules.count { it.activate } }
+        val totalSoundEffects = userSoundEffects.size + packAudioAssets.size
 
         BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.RecordVoiceOver,
+                iconTint = palette.accent,
+                iconBg = palette.accentSoft,
+                title = "朗读修正与多音词规则",
+                subtitle = if (readingRules.isEmpty()) {
+                    "暂未导入规则 · 支持多音词/时间日期/自定义纠偏与细则编辑"
+                } else {
+                    "共 ${readingRules.size} 条细则 · 已启用 $enabledReadingRules 条（点击查看与修改）"
+                },
+                onClick = onOpenSoundRules
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
             BentoMenuItemRow(
                 icon = Icons.Default.GraphicEq,
                 iconTint = palette.statusGreen,
                 iconBg = palette.statusGreenBg,
-                title = "配置导入中心（6 项独立按需导入）",
-                subtitle = "已导入 $importedModulesCount/6 项（音效包/角色/替换 · 时间/多音 · 语音包 $voiceCount 个）",
-                onClick = onOpenSoundRules
+                title = "音效库",
+                subtitle = if (totalSoundEffects == 0) {
+                    "暂无音效 · 可导入独立音频或 MultiTTS 音效包"
+                } else {
+                    "已导入 $totalSoundEffects 个音效 · ${if (settings.enableSoundEffects) "已开启自动触发" else "当前已关闭"}"
+                },
+                onClick = onOpenSoundEffects
             )
             HorizontalDivider(color = palette.border, thickness = 0.8.dp)
             BentoMenuItemRow(
@@ -154,6 +170,37 @@ fun MoreHubScreen(
                 title = "特殊文体识别规则",
                 subtitle = "第一人称“我”、系统面板、心理独白与转述隔离",
                 onClick = onOpenTextRules
+            )
+        }
+
+        // 后台扫描资源占用控制（可调推理线程数）
+        BentoCard {
+            val threadOptions = listOf(1, 2, 4)
+            val currentThreads = if (appSettings.scanThreadCount in threadOptions) appSettings.scanThreadCount else 1
+            Text(
+                text = "全书后台扫描线程数",
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = palette.textPrimary
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "扫描默认以低优先级在后台运行并显示通知栏进度；设为 1 线程可大幅降低 CPU 与内存占用，切出用其他软件不卡顿。",
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            BentoSegmentedBar(
+                items = threadOptions,
+                selected = currentThreads,
+                labelProvider = { t ->
+                    when (t) {
+                        1 -> "1 线程 (低占)"
+                        2 -> "2 线程 (均衡)"
+                        else -> "4 线程 (高速)"
+                    }
+                },
+                onSelect = { t -> onUpdateScanThreadCount(t) }
             )
         }
 
@@ -629,19 +676,19 @@ fun AdvancedSubScreen(
                 Spacer(Modifier.height(6.dp))
                 val modeOptions = listOf(
                     Triple(
-                        DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
-                        "MultiTTS <<角色名>> 标注整段直通（推荐）",
-                        "保留原文引号注入 “<<角色名>>台词”，100% 触发原版切音、保留原版音效；含在线音色时自动分片混拼"
-                    ),
-                    Triple(
                         DownstreamMode.DIRECT_ANDROID_TTS,
-                        "逐句 setVoice 直控通道（兼容备选）",
-                        "通过 Android TTS 逐句调用 setVoice（仅当你的 MultiTTS 版本响应外部 setVoice 时选用）"
+                        "逐句直控切音（推荐 · 关闭 MultiTTS 合成对话）",
+                        "优先走 MultiTTS 本地 HTTP 转发，自动降级 setVoice 逐句切音；试听与听书完全一致，免导出 roles.zip"
                     ),
                     Triple(
                         DownstreamMode.HTTP_FORWARDER,
-                        "HTTP 转发服务 (8774)",
-                        "仅适用于支持 ?voice= 参数的外部/定制转发服务"
+                        "纯 HTTP 转发服务 (8774)",
+                        "强制仅通过 MultiTTS 本地 HTTP 转发接口按 ?voice= 参数切音"
+                    ),
+                    Triple(
+                        DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
+                        "MultiTTS <<角色名>> 标注整段直通（需开启合成对话）",
+                        "保留原文引号注入 “<<角色名>>台词”，需在 MultiTTS 开启「合成对话」并导出 roles.zip（开启后单音色 setVoice 试听会被拦截）"
                     ),
                     Triple(
                         DownstreamMode.ANCHOR_COMPAT,

@@ -69,15 +69,35 @@ class ModelLifecycleManager(
         }
     }
 
+    private var currentOnnxThreads: Int = -1
+
     @Synchronized
-    fun acquireOnnxNerOrNull(onProgress: ((ScanProgress) -> Unit)? = null): OnnxBertNer? {
+    fun releaseOnnxNerNow() {
+        runCatching { onnxNer?.close() }
+        onnxNer = null
+        currentOnnxThreads = -1
+    }
+
+    @Synchronized
+    fun acquireOnnxNerOrNull(
+        onProgress: ((ScanProgress) -> Unit)? = null,
+        preferredThreads: Int? = null
+    ): OnnxBertNer? {
         touchActivity()
         if (localLlm != null) {
             runCatching { localLlm?.release() }
             localLlm = null
             currentLlmKey = ""
         }
-        onnxNer?.let { return it }
+        val targetThreads = (preferredThreads ?: (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4))
+            .coerceIn(1, 4)
+        if (onnxNer != null && currentOnnxThreads == targetThreads) {
+            return onnxNer
+        }
+        if (onnxNer != null) {
+            runCatching { onnxNer?.close() }
+            onnxNer = null
+        }
         val ctx = context ?: return null
 
         return runCatching {
@@ -86,10 +106,9 @@ class ModelLifecycleManager(
                 ScanProgress(
                     stage = "加载 12 层中文 NER 引擎",
                     progress = 0.05f,
-                    detail = "正在构建推理会话..."
+                    detail = "正在构建 ${targetThreads} 线程低占用推理会话..."
                 )
             )
-            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
             ctx.assets.open("ner/vocab.txt").use { vocabStream ->
                 ctx.assets.open("ner/config.json").use { cfgStream ->
                     runCatching { ctx.assets.open("ner/common_bigrams.txt") }.getOrNull().use { bigramsStream ->
@@ -98,9 +117,12 @@ class ModelLifecycleManager(
                             vocabStream = vocabStream,
                             configStream = cfgStream,
                             auxModel = nerModelData,
-                            numThreads = threads,
+                            numThreads = targetThreads,
                             commonBigramsStream = bigramsStream
-                        ).also { onnxNer = it }
+                        ).also {
+                            onnxNer = it
+                            currentOnnxThreads = targetThreads
+                        }
                     }
                 }
             }

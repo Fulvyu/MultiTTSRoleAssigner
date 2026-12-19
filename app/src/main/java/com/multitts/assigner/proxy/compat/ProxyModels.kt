@@ -274,7 +274,8 @@ data class AttributionLogItem(
     val reason: String,
     val isAmbiguous: Boolean,
     val latencyMs: Long,
-    val isDifficultCase: Boolean = false
+    val isDifficultCase: Boolean = false,
+    val charOffset: Long = 0L
 )
 
 /** 代理全局设置 */
@@ -291,12 +292,13 @@ data class ProxySettings(
     val defaultMaleSpeakerId: String = "bytedance_BV119_24k",
     val defaultFemaleSpeakerId: String = "microsoft_zh-CN-XiaoxiaoNeural",
     val httpServerPort: Int = 18775,
-    val downstreamMode: DownstreamMode = DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
+    val downstreamMode: DownstreamMode = DownstreamMode.DIRECT_ANDROID_TTS,
     val fallbackDynamicRoleToGenericBucket: Boolean = true,
     val injectSystemMarkup: Boolean = false,
-    val markupModeMigratedV62: Boolean = false,
+    val markupModeMigratedV62: Boolean = true,
+    val directModeMigratedV72: Boolean = false,
     val narratorFollowsMultiTtsDefault: Boolean = true,
-    val useDownstreamForwarder: Boolean = false,
+    val useDownstreamForwarder: Boolean = true,
     val downstreamHost: String = "127.0.0.1",
     val downstreamPort: Int = 8774,
     val downstreamPathTemplate: String = "/forward?text={{text}}&speed={{speed}}&voice={{voice}}",
