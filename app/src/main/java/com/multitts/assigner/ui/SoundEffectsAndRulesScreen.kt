@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.multitts.assigner.proxy.compat.SoundEffectPosition
 import com.multitts.assigner.proxy.rules.EditableReadingRule
+import com.multitts.assigner.proxy.rules.EditableSoundTriggerRule
 import com.multitts.assigner.proxy.rules.ReadingRuleBucket
 import com.multitts.assigner.proxy.rules.UserSoundEffectItem
 import com.multitts.assigner.ui.components.BentoCard
@@ -775,9 +776,14 @@ private fun EditReadingRuleDialog(
     )
 }
 
+private enum class SoundLibraryTab(val label: String) {
+    AUDIO("音效音频"),
+    TRIGGER_RULES("触发规则")
+}
+
 /**
  * 二级页（更多 -> 音效库）：
- * 统一管理独立导入的音效文件与导入的 MultiTTS 音效包，支持试听、关键词编辑与音量调节。
+ * 统一管理独立导入的音效文件、音效包与触发规则（.zip / .yaml），支持逐条查看/编辑规则与按名称自动兜底匹配。
  */
 @Composable
 fun SoundEffectsLibraryScreen(
@@ -788,16 +794,43 @@ fun SoundEffectsLibraryScreen(
     val settings by viewModel.settings.collectAsState()
     val userSoundEffects by viewModel.userSoundEffects.collectAsState()
     val packAudioAssets by viewModel.packAudioAssets.collectAsState()
+    val soundTriggerRules by viewModel.soundTriggerRules.collectAsState()
     val auditioningVoiceId by viewModel.auditioningVoiceId.collectAsState()
+    val importing by viewModel.importingRules.collectAsState()
 
+    var activeTab by remember { mutableStateOf(SoundLibraryTab.AUDIO) }
     var searchQuery by remember { mutableStateOf("") }
     var editTarget by remember { mutableStateOf<UserSoundEffectItem?>(null) }
+    var onlyEnabledRules by remember { mutableStateOf(false) }
+    var selectedRuleGroup by remember { mutableStateOf<String?>(null) }
+    var showAddTriggerRuleDialog by remember { mutableStateOf(false) }
+    var editingTriggerRule by remember { mutableStateOf<EditableSoundTriggerRule?>(null) }
+    var showClearTriggerRulesConfirm by remember { mutableStateOf(false) }
 
     val importSfxLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.importSoundEffectFiles(uris)
+        }
+    }
+
+    val totalAudioCount = userSoundEffects.size + packAudioAssets.size
+    val enabledRuleCount = remember(soundTriggerRules) { soundTriggerRules.count { it.activate } }
+    val ruleGroups = remember(soundTriggerRules) {
+        soundTriggerRules.map { it.group.trim() }.filter { it.isNotEmpty() }.distinct().take(24)
+    }
+    val filteredTriggerRules = remember(soundTriggerRules, searchQuery, onlyEnabledRules, selectedRuleGroup) {
+        val q = searchQuery.trim()
+        soundTriggerRules.filter { r ->
+            val matchEnabled = !onlyEnabledRules || r.activate
+            val matchGroup = selectedRuleGroup == null || r.group.trim() == selectedRuleGroup
+            val matchQuery = q.isEmpty() ||
+                r.name.contains(q, ignoreCase = true) ||
+                r.group.contains(q, ignoreCase = true) ||
+                r.source.contains(q, ignoreCase = true) ||
+                r.target.contains(q, ignoreCase = true)
+            matchEnabled && matchGroup && matchQuery
         }
     }
 
@@ -812,13 +845,31 @@ fun SoundEffectsLibraryScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            BentoSegmentedBar(
+                items = SoundLibraryTab.entries,
+                selected = activeTab,
+                labelProvider = { tab ->
+                    when (tab) {
+                        SoundLibraryTab.AUDIO -> "${tab.label} ($totalAudioCount)"
+                        SoundLibraryTab.TRIGGER_RULES -> "${tab.label} (${soundTriggerRules.size})"
+                    }
+                },
+                onSelect = { activeTab = it }
+            )
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
-                placeholder = { Text("搜索音效名称、触发词或文件名...", fontSize = 13.sp) },
+                placeholder = {
+                    Text(
+                        if (activeTab == SoundLibraryTab.AUDIO) "搜索音效名称、触发词或文件名..."
+                        else "搜索触发规则名称、分组、原文或目标音效...",
+                        fontSize = 13.sp
+                    )
+                },
                 leadingIcon = {
                     Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                 },
@@ -866,33 +917,162 @@ fun SoundEffectsLibraryScreen(
                         viewModel.updateSettings { it.copy(soundEffectPosition = pos) }
                     }
                 )
+                Spacer(Modifier.height(8.dp))
+                BentoSwitchRow(
+                    title = "按音效名称自动匹配（兜底）",
+                    subtitle = "轻量与增强模式均生效：无显式触发规则命中时，按音效名称关键词自动触发",
+                    checked = settings.enableAutoSoundNameMatch,
+                    onCheckedChange = { enabled ->
+                        viewModel.updateSettings { it.copy(enableAutoSoundNameMatch = enabled) }
+                    }
+                )
             }
 
-            Box(modifier = Modifier.weight(1f)) {
-                SoundEffectsLibrarySection(
-                    userSoundEffects = userSoundEffects,
-                    packAudioAssets = packAudioAssets,
-                    searchQuery = searchQuery,
-                    soundEffectsEnabled = settings.enableSoundEffects,
-                    auditioningVoiceId = auditioningVoiceId,
-                    onToggleSoundEffectsEnabled = { enabled ->
-                        viewModel.updateSettings { it.copy(enableSoundEffects = enabled) }
-                    },
-                    onImportSoundEffects = { importSfxLauncher.launch(arrayOf("*/*")) },
-                    onAuditionSoundEffect = { mp3, name -> viewModel.auditionSoundEffect(mp3, name) },
-                    onStopAudition = { viewModel.stopAudition() },
-                    onEditUserSoundEffect = { item -> editTarget = item },
-                    onToggleUserSoundEffect = { item ->
-                        viewModel.updateUserSoundEffect(
-                            id = item.id,
-                            displayName = item.displayName,
-                            triggerKeywords = item.triggerKeywords,
-                            enabled = !item.enabled
-                        )
-                    },
-                    onDeleteUserSoundEffect = { id, name -> viewModel.deleteUserSoundEffect(id, name) },
-                    onClearImportedSoundPack = { viewModel.clearImportedSoundPack() }
-                )
+            if (activeTab == SoundLibraryTab.AUDIO) {
+                Box(modifier = Modifier.weight(1f)) {
+                    SoundEffectsLibrarySection(
+                        userSoundEffects = userSoundEffects,
+                        packAudioAssets = packAudioAssets,
+                        searchQuery = searchQuery,
+                        soundEffectsEnabled = settings.enableSoundEffects,
+                        auditioningVoiceId = auditioningVoiceId,
+                        onToggleSoundEffectsEnabled = { enabled ->
+                            viewModel.updateSettings { it.copy(enableSoundEffects = enabled) }
+                        },
+                        onImportSoundEffects = { importSfxLauncher.launch(arrayOf("*/*")) },
+                        onAuditionSoundEffect = { mp3, name -> viewModel.auditionSoundEffect(mp3, name) },
+                        onStopAudition = { viewModel.stopAudition() },
+                        onEditUserSoundEffect = { item -> editTarget = item },
+                        onToggleUserSoundEffect = { item ->
+                            viewModel.updateUserSoundEffect(
+                                id = item.id,
+                                displayName = item.displayName,
+                                triggerKeywords = item.triggerKeywords,
+                                enabled = !item.enabled
+                            )
+                        },
+                        onDeleteUserSoundEffect = { id, name -> viewModel.deleteUserSoundEffect(id, name) },
+                        onClearImportedSoundPack = { viewModel.clearImportedSoundPack() }
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        BentoCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                            Text(
+                                text = if (soundTriggerRules.isEmpty()) {
+                                    "当前未导入外部触发规则（仍可通过上方名称自动匹配或自由音效关键词触发）"
+                                } else {
+                                    "共 ${soundTriggerRules.size} 条触发规则 · 已启用 $enabledRuleCount 条"
+                                },
+                                fontSize = 12.sp,
+                                color = palette.textSecondary
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { importSfxLauncher.launch(arrayOf("*/*")) },
+                                    enabled = !importing,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = if (importing) "导入中..." else "导入触发规则",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { showAddTriggerRuleDialog = true },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("新增规则", maxLines = 1)
+                                }
+                                if (soundTriggerRules.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = { showClearTriggerRulesConfirm = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Text("清空", color = palette.danger, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (soundTriggerRules.isNotEmpty()) {
+                        item {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                item {
+                                    FilterPillChip(
+                                        label = "全部",
+                                        selected = !onlyEnabledRules && selectedRuleGroup == null,
+                                        onClick = {
+                                            onlyEnabledRules = false
+                                            selectedRuleGroup = null
+                                        }
+                                    )
+                                }
+                                item {
+                                    FilterPillChip(
+                                        label = "仅看已启用",
+                                        selected = onlyEnabledRules,
+                                        onClick = { onlyEnabledRules = !onlyEnabledRules }
+                                    )
+                                }
+                                items(ruleGroups, key = { it }) { grp ->
+                                    FilterPillChip(
+                                        label = grp,
+                                        selected = selectedRuleGroup == grp,
+                                        onClick = {
+                                            selectedRuleGroup = if (selectedRuleGroup == grp) null else grp
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (filteredTriggerRules.isEmpty()) {
+                        item {
+                            BentoCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                                Text(
+                                    text = if (soundTriggerRules.isEmpty()) {
+                                        "可点上方「导入触发规则」选择 .zip / .yaml 规则文件（支持同时导入音效角色表与替换规则），或点「新增规则」手动编写。"
+                                    } else {
+                                        "未搜索到匹配的触发规则"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    } else {
+                        items(filteredTriggerRules, key = { it.id }) { rule ->
+                            SoundTriggerRuleRow(
+                                rule = rule,
+                                onToggle = { viewModel.toggleSoundTriggerRule(rule) },
+                                onEdit = { editingTriggerRule = rule },
+                                onDelete = { viewModel.deleteSoundTriggerRule(rule) }
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -907,4 +1087,294 @@ fun SoundEffectsLibraryScreen(
             }
         )
     }
+
+    if (showAddTriggerRuleDialog) {
+        AddSoundTriggerRuleDialog(
+            onDismiss = { showAddTriggerRuleDialog = false },
+            onConfirm = { name, group, source, target, isRegex ->
+                viewModel.addSoundTriggerRule(name, group, source, target, isRegex)
+                showAddTriggerRuleDialog = false
+            }
+        )
+    }
+
+    editingTriggerRule?.let { target ->
+        EditSoundTriggerRuleDialog(
+            rule = target,
+            onDismiss = { editingTriggerRule = null },
+            onSave = { name, group, source, targetText, isRegex, activate ->
+                viewModel.updateSoundTriggerRule(target, name, group, source, targetText, isRegex, activate)
+                editingTriggerRule = null
+            },
+            onDelete = {
+                viewModel.deleteSoundTriggerRule(target)
+                editingTriggerRule = null
+            }
+        )
+    }
+
+    if (showClearTriggerRulesConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearTriggerRulesConfirm = false },
+            title = { Text("清空音效触发规则？") },
+            text = { Text("将删除所有已导入和自定义的音效触发替换规则（不会删除已导入的音效音频文件）。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearTriggerRulesConfirm = false
+                    viewModel.clearSoundTriggerRules()
+                }) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearTriggerRulesConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FilterPillChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) palette.accentSoft else palette.card,
+        border = BorderStroke(1.dp, if (selected) palette.accent else palette.border)
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) palette.accent else palette.textSecondary,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun SoundTriggerRuleRow(
+    rule: EditableSoundTriggerRule,
+    onToggle: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = rule.name,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (rule.activate) palette.textPrimary else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BentoMiniTag(text = rule.group)
+                        if (rule.isRegex) {
+                            BentoMiniTag(text = "正则", bgColor = palette.accentSoft, textColor = palette.accent)
+                        }
+                    }
+                }
+                IconButton(onClick = onEdit, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "编辑", modifier = Modifier.size(16.dp), tint = palette.accent)
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(16.dp), tint = palette.danger)
+                }
+                Switch(checked = rule.activate, onCheckedChange = { onToggle() })
+            }
+            Text(
+                text = "匹配：${rule.source}",
+                fontSize = 11.sp,
+                color = palette.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "目标：${rule.target}",
+                fontSize = 11.sp,
+                color = palette.statusGreen,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun AddSoundTriggerRuleDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, group: String, source: String, target: String, isRegex: Boolean) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf("自定义触发") }
+    var source by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf("") }
+    var isRegex by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新增音效触发规则") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("规则名称（如 雷声触发）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = group,
+                    onValueChange = { group = it },
+                    label = { Text("分组") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = source,
+                    onValueChange = { source = it },
+                    label = { Text("匹配文本 / 正则") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = target,
+                    onValueChange = { target = it },
+                    label = { Text("替换为（如 \$0(雷声音效)）") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("正则表达式", fontSize = 13.sp)
+                    Switch(checked = isRegex, onCheckedChange = { isRegex = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = source.isNotEmpty(),
+                onClick = { onConfirm(name.trim(), group.trim(), source, target, isRegex) }
+            ) {
+                Text("添加", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun EditSoundTriggerRuleDialog(
+    rule: EditableSoundTriggerRule,
+    onDismiss: () -> Unit,
+    onSave: (name: String, group: String, source: String, target: String, isRegex: Boolean, activate: Boolean) -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var name by remember(rule.id) { mutableStateOf(rule.name) }
+    var group by remember(rule.id) { mutableStateOf(rule.group) }
+    var source by remember(rule.id) { mutableStateOf(rule.source) }
+    var target by remember(rule.id) { mutableStateOf(rule.target) }
+    var isRegex by remember(rule.id) { mutableStateOf(rule.isRegex) }
+    var activate by remember(rule.id) { mutableStateOf(rule.activate) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑音效触发规则") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("规则名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = group,
+                    onValueChange = { group = it },
+                    label = { Text("分组") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = source,
+                    onValueChange = { source = it },
+                    label = { Text("匹配文本 / 正则") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = target,
+                    onValueChange = { target = it },
+                    label = { Text("替换为") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("正则表达式", fontSize = 13.sp)
+                    Switch(checked = isRegex, onCheckedChange = { isRegex = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("启用此规则", fontSize = 13.sp)
+                    Switch(checked = activate, onCheckedChange = { activate = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = source.isNotEmpty(),
+                onClick = { onSave(name.trim(), group.trim(), source, target, isRegex, activate) }
+            ) {
+                Text("保存", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onDelete) {
+                    Text("删除", color = palette.danger)
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
 }

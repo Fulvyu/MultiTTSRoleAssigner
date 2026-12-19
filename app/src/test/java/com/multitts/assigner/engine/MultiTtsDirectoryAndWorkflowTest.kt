@@ -93,11 +93,33 @@ class MultiTtsDirectoryAndWorkflowTest {
             scannedVoices = scanned,
             existingVoices = listOf(oldKept, oldExcluded, oldDeleted, manualUnlinked),
             markNewAsPending = true,
-            nowMs = 123456L
+            nowMs = 123456L,
+            strictSync = true
         )
 
         assertEquals(listOf("edge_v4"), diff.newVoiceIds)
-        assertEquals(listOf("edge_v3"), diff.removedVoiceIds)
+        assertEquals(listOf("edge_v3", "manual_v9"), diff.removedVoiceIds)
+
+        // 非严格模式仍保留无 sourceRelativePath 的独立条目
+        val nonStrictDiff = MultiTtsDirectorySync.diffAndMergeVoices(
+            scannedVoices = scanned,
+            existingVoices = listOf(oldKept, oldExcluded, oldDeleted, manualUnlinked),
+            markNewAsPending = true,
+            nowMs = 123456L,
+            strictSync = false
+        )
+        assertEquals(listOf("edge_v3"), nonStrictDiff.removedVoiceIds)
+
+        // 文件夹清空时，严格同步应清空所有旧音色
+        val emptyDirDiff = MultiTtsDirectorySync.diffAndMergeVoices(
+            scannedVoices = emptyList(),
+            existingVoices = listOf(oldKept, oldExcluded, manualUnlinked),
+            markNewAsPending = true,
+            nowMs = 123456L,
+            strictSync = true
+        )
+        assertTrue(emptyDirDiff.mergedEntities.isEmpty())
+        assertEquals(listOf("edge_v1", "edge_v2", "manual_v9"), emptyDirDiff.removedVoiceIds)
 
         val mergedV1 = diff.mergedEntities.first { it.id == "edge_v1" }
         assertEquals(VoicePool.ELDER_MALE.name, mergedV1.pool)

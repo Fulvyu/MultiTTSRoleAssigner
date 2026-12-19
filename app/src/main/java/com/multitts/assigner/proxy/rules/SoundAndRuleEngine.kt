@@ -51,6 +51,12 @@ class SoundAndRuleEngine(
         val isSingleCharTargetSpace: Boolean = false
     )
 
+    internal data class AutoNameFallbackEntry(
+        val keyword: String,
+        val cue: String,
+        val displayName: String
+    )
+
     private class EngineSnapshot(
         val compiledAudiosReplaces: List<CompiledReplaceRule>,
         val alwaysRunAudiosIndices: IntArray,
@@ -59,6 +65,9 @@ class SoundAndRuleEngine(
         val cueToRole: Map<String, SoundEffectRoleItem>,
         val speakerIdToAsset: Map<String, AudioEffectAssetEntry>,
         val extraTextRoles: List<Pair<Pattern, SoundEffectRoleItem>>,
+        val fallbackNameEntries: List<AutoNameFallbackEntry>,
+        val fallbackBigram2Buckets: Map<String, IntArray>,
+        val fallbackCueToRole: Map<String, SoundEffectRoleItem>,
         val compiledDatetimeRules: List<CompiledReplaceRule>,
         val compiledPolyphoneRules: List<CompiledReplaceRule>,
         val compiledCustomRules: List<CompiledReplaceRule>,
@@ -216,6 +225,48 @@ class SoundAndRuleEngine(
             }
         }
 
+        // 兜底：若已开启“按音效名称自动匹配”且本段未命中任何显式音效规则，则按音频素材名称关键词自动触发
+        if (settings.enableSoundEffects &&
+            settings.enableAutoSoundNameMatch &&
+            snap.fallbackNameEntries.isNotEmpty() &&
+            !cur.contains("音效)")
+        ) {
+            val candidateSet = BitSet(snap.fallbackNameEntries.size)
+            for (i in 0 until cur.length - 1) {
+                val bg = cur.substring(i, i + 2)
+                snap.fallbackBigram2Buckets[bg]?.let { arr ->
+                    for (idx in arr) candidateSet.set(idx)
+                }
+            }
+            var bestEntry: AutoNameFallbackEntry? = null
+            var candIdx = candidateSet.nextSetBit(0)
+            while (candIdx >= 0) {
+                val entry = snap.fallbackNameEntries[candIdx]
+                if (cur.contains(entry.keyword)) {
+                    if (bestEntry == null || entry.keyword.length > bestEntry.keyword.length) {
+                        bestEntry = entry
+                    }
+                }
+                candIdx = candidateSet.nextSetBit(candIdx + 1)
+            }
+            if (bestEntry != null) {
+                val before = cur
+                cur = if (settings.soundEffectPosition == SoundEffectPosition.SENTENCE_END) {
+                    "$cur${bestEntry.cue}"
+                } else {
+                    "${bestEntry.cue}$cur"
+                }
+                traces?.add(
+                    RuleHitTrace(
+                        stage = "音效名称兜底",
+                        ruleName = "自动匹配:${bestEntry.displayName}",
+                        beforeSnippet = before.take(120),
+                        afterSnippet = cur.take(120)
+                    )
+                )
+            }
+        }
+
         val bridged = bridgeSpecialMarkup(cur, traces)
         return PreprocessedParagraph(bridged, traces ?: emptyList())
     }
@@ -245,7 +296,7 @@ class SoundAndRuleEngine(
     fun resolveSoundEffect(cue: String): ResolvedSoundEffect? {
         val snap = snapshot
         val normalized = cue.trim()
-        val role = snap.cueToRole[normalized] ?: return null
+        val role = snap.cueToRole[normalized] ?: snap.fallbackCueToRole[normalized] ?: return null
         val asset = snap.speakerIdToAsset[role.speakerId]
         val display = role.name.ifBlank { asset?.displayName ?: normalized }
         return ResolvedSoundEffect(
@@ -504,8 +555,33 @@ class SoundAndRuleEngine(
             }
         }
         val assetMap = HashMap<String, AudioEffectAssetEntry>(audioAssets.size * 2)
+        val fallbackList = ArrayList<AutoNameFallbackEntry>()
+        val fallbackCueToRole = HashMap<String, SoundEffectRoleItem>()
+        val seenFallbackKeywords = HashSet<String>()
         for (a in audioAssets) {
             assetMap[a.speakerId] = a
+            val kw = extractAutoMatchKeyword(a.displayName)
+            if (kw != null && seenFallbackKeywords.add(kw)) {
+                val cue = "(${kw}音效)"
+                if (!cueToRole.containsKey(cue)) {
+                    fallbackCueToRole[cue] = SoundEffectRoleItem(
+                        name = a.displayName,
+                        group = "音效名称自动匹配",
+                        regex = cue,
+                        speakerId = a.speakerId,
+                        speakerName = a.displayName,
+                        mode = 0,
+                        activate = true
+                    )
+                }
+                fallbackList.add(AutoNameFallbackEntry(keyword = kw, cue = cue, displayName = a.displayName))
+            }
+        }
+        fallbackList.sortByDescending { it.keyword.length }
+        val fallbackB2Map = HashMap<String, MutableList<Int>>()
+        fallbackList.forEachIndexed { idx, entry ->
+            val prefix2 = entry.keyword.substring(0, 2)
+            fallbackB2Map.getOrPut(prefix2) { ArrayList() }.add(idx)
         }
 
         // 4. 时间/日期/金额规则（默认启用“主规则-推荐启用”与“忽略不可见字符”）
@@ -562,6 +638,9 @@ class SoundAndRuleEngine(
             cueToRole = cueToRole,
             speakerIdToAsset = assetMap,
             extraTextRoles = extraRoles,
+            fallbackNameEntries = fallbackList,
+            fallbackBigram2Buckets = fallbackB2Map.mapValues { it.value.distinct().toIntArray() },
+            fallbackCueToRole = fallbackCueToRole,
             compiledDatetimeRules = compiledDt,
             compiledPolyphoneRules = compiledPp,
             compiledCustomRules = compiledCustom,
@@ -569,6 +648,28 @@ class SoundAndRuleEngine(
             polyphoneBlockedSpaceCount = spaceCnt,
             polyphonePinyinCount = pinyinCnt
         )
+    }
+
+    private fun extractAutoMatchKeyword(rawName: String): String? {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return null
+        // 过滤分组标题/装饰性占位项（如 ⬇️天气环境⬇️、===说明===）
+        if (trimmed.contains('⬇') || trimmed.contains('↓') || trimmed.contains('⬆') || trimmed.contains('↑') ||
+            trimmed.contains("==") || trimmed.contains("--") ||
+            trimmed.contains("说明") || trimmed.contains("注意") || trimmed.contains("目录") ||
+            trimmed.contains("分组") || trimmed.contains("前言") || trimmed.contains("更新")
+        ) {
+            return null
+        }
+        // 去掉末尾序号与“音效”字样，提取有效中文/字母词干
+        val noSuffix = trimmed
+            .replace(Regex("""[（(].*?[)）]"""), "")
+            .replace(Regex("""音效\d*$"""), "")
+            .replace(Regex("""\d+$"""), "")
+            .replace(Regex("""[^\u4E00-\u9FFFa-zA-Z]"""), "")
+            .trim()
+        if (noSuffix.length < 2 || noSuffix.length > 10) return null
+        return noSuffix
     }
 
     private fun compileReplaceRule(

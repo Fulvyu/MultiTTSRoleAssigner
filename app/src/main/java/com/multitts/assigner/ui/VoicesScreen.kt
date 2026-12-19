@@ -139,6 +139,7 @@ fun VoicesScreen(
     onApproveNewVoice: (voiceId: String, displayName: String) -> Unit = { _, _ -> },
     onApproveAllNewVoices: () -> Unit = {},
     onUpdateVoiceGrouping: (voiceId: String, displayName: String, pool: VoicePool, gender: Gender, isNarrator: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onDeleteVoice: (voiceId: String, alsoDeleteSourceFile: Boolean) -> Unit = { _, _ -> },
     onExcludeAndDeleteMultiTtsFile: (voiceId: String) -> Unit = {},
     onAuditionVoice: (VoiceProfile) -> Unit = {},
     onStopAudition: () -> Unit = {},
@@ -1410,15 +1411,17 @@ fun VoicesScreen(
         )
     }
 
-    // 删除 MultiTTS 源文件二次确认弹窗
+    // 手动删除音色确认弹窗（默认仅删本软件本地记录，可选同步删除 MultiTTS 目录源文件）
     deleteSourceDialogTarget?.let { target ->
+        val hasLinkedDir = linkedMultiTtsDirName.isNotBlank()
+        var alsoDeleteSource by remember(target.id) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { deleteSourceDialogTarget = null },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    text = "确认删除 MultiTTS 源文件？",
+                    text = "删除音色「${target.displayName}」？",
                     fontWeight = FontWeight.Bold,
                     color = palette.danger
                 )
@@ -1426,7 +1429,7 @@ fun VoicesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "将从已链接的 MultiTTS 目录移除「${target.displayName}」的 config.yaml 配置条目，并尝试删除同名模型文件。",
+                        text = "确认后将立即从本软件音色库移除「${target.displayName}」。若它仍在已链接的 MultiTTS 目录中，下次刷新目录会重新发现。",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textPrimary
                     )
@@ -1437,19 +1440,39 @@ fun VoicesScreen(
                             color = palette.textSecondary
                         )
                     }
-                    Text(
-                        text = "此操作不可撤销。如只想在听书助手里屏蔽而不删 MultiTTS 原文件，请直接点「排除」。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.danger
-                    )
+                    if (hasLinkedDir) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { alsoDeleteSource = !alsoDeleteSource }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = alsoDeleteSource,
+                                onCheckedChange = { alsoDeleteSource = it }
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "同时删除 MultiTTS 目录中的源文件（不可撤销）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (alsoDeleteSource) palette.danger else palette.textSecondary
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    onExcludeAndDeleteMultiTtsFile(target.id)
+                    onDeleteVoice(target.id, alsoDeleteSource)
                     deleteSourceDialogTarget = null
                 }) {
-                    Text("确认删除源文件", color = palette.danger, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (alsoDeleteSource) "删除音色及源文件" else "确认删除",
+                        color = palette.danger,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
@@ -1676,6 +1699,14 @@ private fun VoiceRowCard(
                             else palette.textSecondary.copy(alpha = 0.45f)
                         )
                     }
+                    IconButton(onClick = onRequestDeleteSource, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "删除音色",
+                            modifier = Modifier.size(17.dp),
+                            tint = palette.danger.copy(alpha = 0.78f)
+                        )
+                    }
                 }
 
                 if (canReorder) {
@@ -1770,7 +1801,7 @@ internal fun SoundEffectsLibrarySection(
                     ) {
                         Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("导入音效", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("导入音效 / 触发规则", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (packAudioAssets.isNotEmpty()) {
                         OutlinedButton(

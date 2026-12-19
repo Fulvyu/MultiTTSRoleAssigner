@@ -315,6 +315,7 @@ data class ProxySettings(
     val activeBookId: Long? = null,
     val activeBookTitle: String = "",
     val enableSoundEffects: Boolean = false,
+    val enableAutoSoundNameMatch: Boolean = true,
     val soundEffectVolume: Float = 0.85f,
     val soundEffectPosition: SoundEffectPosition = SoundEffectPosition.SENTENCE_START,
     val maxSoundEffectsPerParagraph: Int = 0,

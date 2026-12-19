@@ -471,6 +471,9 @@ class MainActivity : ComponentActivity() {
                                         onUpdateVoiceGrouping = { id, name, pool, gender, isNarr ->
                                             viewModel.updateVoiceGrouping(id, name, pool, gender, isNarr)
                                         },
+                                        onDeleteVoice = { id, deleteSource ->
+                                            viewModel.deleteVoice(id, deleteSource)
+                                        },
                                         onExcludeAndDeleteMultiTtsFile = { id ->
                                             viewModel.excludeAndDeleteVoiceFromMultiTts(id)
                                         },

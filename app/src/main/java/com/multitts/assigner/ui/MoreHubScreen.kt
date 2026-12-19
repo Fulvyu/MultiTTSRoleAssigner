@@ -94,6 +94,7 @@ fun MoreHubScreen(
     val mem by viewModel.memoryStats.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
     val readingRules by viewModel.readingRules.collectAsState()
+    val soundTriggerRules by viewModel.soundTriggerRules.collectAsState()
     val userSoundEffects by viewModel.userSoundEffects.collectAsState()
     val packAudioAssets by viewModel.packAudioAssets.collectAsState()
     val blacklist by viewModel.blacklistWords.collectAsState()
@@ -137,10 +138,10 @@ fun MoreHubScreen(
                 iconTint = palette.statusGreen,
                 iconBg = palette.statusGreenBg,
                 title = "音效库",
-                subtitle = if (totalSoundEffects == 0) {
-                    "暂无音效 · 可导入独立音频或 MultiTTS 音效包"
+                subtitle = if (totalSoundEffects == 0 && soundTriggerRules.isEmpty()) {
+                    "暂无音效 · 可导入音频、音效包与触发规则"
                 } else {
-                    "已导入 $totalSoundEffects 个音效 · ${if (settings.enableSoundEffects) "已开启自动触发" else "当前已关闭"}"
+                    "音频 $totalSoundEffects 个 · 触发规则 ${soundTriggerRules.size} 条 · ${if (settings.enableSoundEffects) "已开启" else "已关闭"}"
                 },
                 onClick = onOpenSoundEffects
             )

@@ -480,15 +480,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun excludeAndDeleteVoiceFromMultiTts(voiceId: String) {
+    fun deleteVoice(voiceId: String, alsoDeleteSourceFile: Boolean) {
         viewModelScope.launch {
-            val res = repo.excludeAndDeleteVoiceFromMultiTts(voiceId)
+            val res = repo.deleteVoice(voiceId, alsoDeleteSourceFile)
             res.onSuccess { msg ->
                 _toastEvent.tryEmit(msg)
             }.onFailure { err ->
-                _toastEvent.tryEmit("删除源文件失败：${err.message ?: "权限不足"}")
+                _toastEvent.tryEmit("删除音色失败：${err.message ?: "未知错误"}")
             }
         }
+    }
+
+    fun excludeAndDeleteVoiceFromMultiTts(voiceId: String) {
+        deleteVoice(voiceId = voiceId, alsoDeleteSourceFile = true)
     }
 
     fun deleteCustomVoicePack(engineCode: String, engineName: String) {

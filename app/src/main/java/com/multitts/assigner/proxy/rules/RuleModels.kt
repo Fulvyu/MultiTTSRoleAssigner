@@ -68,6 +68,19 @@ data class EditableReadingRule(
     val activate: Boolean
 )
 
+/** 统一可查看/编辑的音效触发规则细则条目 */
+@Serializable
+data class EditableSoundTriggerRule(
+    val id: String,
+    val index: Int,
+    val name: String,
+    val group: String,
+    val source: String,
+    val target: String,
+    val isRegex: Boolean,
+    val activate: Boolean
+)
+
 /** 自由音效库条目（用户直接导入的单个音频文件，无需固定文件坑位） */
 @Serializable
 data class UserSoundEffectItem(

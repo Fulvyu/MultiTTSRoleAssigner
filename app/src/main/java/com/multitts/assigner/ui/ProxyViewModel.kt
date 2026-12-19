@@ -41,6 +41,7 @@ import com.multitts.assigner.proxy.inference.GgufInspection
 import com.multitts.assigner.proxy.rules.AudioEffectAssetEntry
 import com.multitts.assigner.proxy.rules.CustomReadingRule
 import com.multitts.assigner.proxy.rules.EditableReadingRule
+import com.multitts.assigner.proxy.rules.EditableSoundTriggerRule
 import com.multitts.assigner.proxy.rules.ImportedPackKind
 import com.multitts.assigner.proxy.rules.SoundAndRuleStats
 import com.multitts.assigner.proxy.rules.TextPipelinePreview
@@ -83,6 +84,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val soundRuleStats: StateFlow<SoundAndRuleStats> = app.soundAndRuleRepository.stats
     val customReadingRules: StateFlow<List<CustomReadingRule>> = app.soundAndRuleRepository.customRules
     val readingRules: StateFlow<List<EditableReadingRule>> = app.soundAndRuleRepository.readingRules
+    val soundTriggerRules: StateFlow<List<EditableSoundTriggerRule>> = app.soundAndRuleRepository.soundTriggerRules
     val userSoundEffects: StateFlow<List<UserSoundEffectItem>> = app.soundAndRuleRepository.userSoundEffects
     val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = app.soundAndRuleRepository.packAudioAssets
 
@@ -1073,6 +1075,50 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             app.soundAndRuleRepository.clearImportedSoundPack()
             app.audioEffectDecoder.clearCache()
             postNotice("已清空导入的 MultiTTS 音效包", showToast = true)
+        }
+    }
+
+    fun addSoundTriggerRule(name: String, group: String, source: String, target: String, isRegex: Boolean) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.addSoundTriggerRule(name, group, source, target, isRegex)
+            postNotice("已新增音效触发规则「${name.ifBlank { source }}」", showToast = true)
+        }
+    }
+
+    fun toggleSoundTriggerRule(rule: EditableSoundTriggerRule) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.toggleSoundTriggerRule(rule)
+        }
+    }
+
+    fun updateSoundTriggerRule(
+        rule: EditableSoundTriggerRule,
+        name: String,
+        group: String,
+        source: String,
+        target: String,
+        isRegex: Boolean,
+        activate: Boolean
+    ) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.updateSoundTriggerRule(rule, name, group, source, target, isRegex, activate)
+            postNotice("已更新触发规则「$name」", showToast = true)
+        }
+    }
+
+    fun deleteSoundTriggerRule(rule: EditableSoundTriggerRule) {
+        viewModelScope.launch {
+            app.soundAndRuleRepository.deleteSoundTriggerRule(rule)
+            postNotice("已删除触发规则「${rule.name}」", showToast = true)
+        }
+    }
+
+    fun clearSoundTriggerRules() {
+        viewModelScope.launch {
+            _importingRules.value = true
+            app.soundAndRuleRepository.clearSoundTriggerRules()
+            _importingRules.value = false
+            postNotice("已清空音效触发规则", showToast = true)
         }
     }
 

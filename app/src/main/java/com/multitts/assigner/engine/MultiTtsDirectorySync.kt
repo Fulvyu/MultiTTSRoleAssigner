@@ -198,7 +198,8 @@ object MultiTtsDirectorySync {
         scannedVoices: List<ScannedVoiceItem>,
         existingVoices: List<VoiceProfileEntity>,
         markNewAsPending: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        strictSync: Boolean = true
     ): DiffMergeResult {
         val existingById = existingVoices.associateBy { it.id }
         val existingByPathAndCode = existingVoices
@@ -243,10 +244,16 @@ object MultiTtsDirectorySync {
             }
         }
 
-        // 仅清理之前来自 MultiTTS 目录同步且此次扫描已消失的条目（保留无路径的独立手动导入音色）
-        val removedIds = existingVoices
-            .filter { it.sourceRelativePath.isNotBlank() && it.id !in scannedIds }
-            .map { it.id }
+        // 严格同步模式：文件夹内已消失的所有音色（包含旧导入无路径残留）都会被清理；非严格模式仅清理带来源路径的条目
+        val removedIds = if (strictSync) {
+            existingVoices
+                .filter { it.id !in scannedIds }
+                .map { it.id }
+        } else {
+            existingVoices
+                .filter { it.sourceRelativePath.isNotBlank() && it.id !in scannedIds }
+                .map { it.id }
+        }
 
         return DiffMergeResult(
             mergedEntities = merged,

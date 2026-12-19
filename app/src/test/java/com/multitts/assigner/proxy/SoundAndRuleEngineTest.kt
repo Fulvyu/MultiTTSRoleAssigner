@@ -417,7 +417,52 @@ class SoundAndRuleEngineTest {
         assertFalse(decoded.enableReadingRules)
         assertEquals(0.85f, decoded.soundEffectVolume, 0.01f)
         assertEquals(SoundEffectPosition.SENTENCE_START, decoded.soundEffectPosition)
+        assertTrue(decoded.enableAutoSoundNameMatch)
         assertTrue(decoded.enableProsodyProtection)
         assertFalse(decoded.allowLatinPinyinRules)
+    }
+
+    @Test
+    fun test_auto_sound_name_match_fallback_and_lightweight_mode() = runTest {
+        // 仅导入音频素材（无任何 replaces.yaml 与 roles.yaml），验证按音效名称兜底触发 & 跳过装饰性标题
+        val assets = listOf(
+            com.multitts.assigner.proxy.rules.AudioEffectAssetEntry(
+                speakerId = "audio_header",
+                code = "h1",
+                displayName = "⬇️天气环境⬇️",
+                mp3FileName = "header.mp3"
+            ),
+            com.multitts.assigner.proxy.rules.AudioEffectAssetEntry(
+                speakerId = "audio_thunder",
+                code = "t1",
+                displayName = "雷声",
+                mp3FileName = "thunder.mp3"
+            )
+        )
+        val engine = SoundAndRuleEngine(initialAudioAssets = assets)
+        val coordinator = newCoordinator(engine)
+
+        val lightSettings = ProxySettings(
+            inferenceMode = com.multitts.assigner.proxy.compat.InferenceMode.LIGHT_ONNX,
+            enableSoundEffects = true,
+            enableAutoSoundNameMatch = true,
+            soundEffectPosition = SoundEffectPosition.SENTENCE_START
+        )
+        val decs = coordinator.attributeParagraph(
+            bookName = "轻量音效兜底测试",
+            paragraph = "窗外突然响起一阵震耳欲聋的雷声，天气环境骤变。",
+            settings = lightSettings
+        )
+        val effects = decs.filter { it.segment.type == SegmentType.SOUND_EFFECT }
+        assertEquals("轻量模式下名称兜底应仅命中雷声音效，跳过⬇️天气环境⬇️标题", 1, effects.size)
+        assertEquals("audio_thunder", effects.first().assignedVoiceId)
+
+        // 关闭按音效名称自动匹配后不再兜底触发
+        val offDecs = coordinator.attributeParagraph(
+            bookName = "轻量音效兜底关闭测试",
+            paragraph = "窗外突然响起一阵震耳欲聋的雷声。",
+            settings = lightSettings.copy(enableAutoSoundNameMatch = false)
+        )
+        assertTrue(offDecs.none { it.segment.type == SegmentType.SOUND_EFFECT })
     }
 }

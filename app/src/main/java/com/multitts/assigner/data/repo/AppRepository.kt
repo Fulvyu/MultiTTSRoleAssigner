@@ -801,32 +801,47 @@ class AppRepository(
     }
 
     /**
-     * 排除音色，并尝试同步删除已授权 MultiTTS 目录中对应的 config.yaml 条目与独立文件。
+     * 手动删除单个音色（必删本地数据库条目，并可选同步删除已链接 MultiTTS 目录中的源文件）。
      */
-    suspend fun excludeAndDeleteVoiceFromMultiTts(voiceId: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun deleteVoice(
+        voiceId: String,
+        alsoDeleteSourceFile: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val all = db.voiceDao().getAll()
             val target = all.firstOrNull { it.id == voiceId }
                 ?: throw IllegalArgumentException("未找到该音色")
-            val dirUriStr = settingsStore.settings.value.multiTtsDirUri
-            if (dirUriStr.isBlank()) {
-                db.voiceDao().setBlacklisted(voiceId, true)
-                return@runCatching "尚未链接 MultiTTS 目录，已将「${target.displayName}」在本地排除"
+            var sourceNote = ""
+            if (alsoDeleteSourceFile) {
+                val dirUriStr = settingsStore.settings.value.multiTtsDirUri
+                if (dirUriStr.isNotBlank()) {
+                    val delRes = MultiTtsDirectorySync.deleteVoiceFromMultiTtsDir(
+                        context,
+                        Uri.parse(dirUriStr),
+                        target
+                    )
+                    sourceNote = if (delRes.success) {
+                        "（已同步移除 MultiTTS 目录源文件）"
+                    } else {
+                        "（源文件未删除：${delRes.message}）"
+                    }
+                }
             }
-            val treeUri = Uri.parse(dirUriStr)
-            val delRes = MultiTtsDirectorySync.deleteVoiceFromMultiTtsDir(context, treeUri, target)
-            if (delRes.success) {
-                db.voiceDao().deleteVoiceById(voiceId)
-                refreshEngineCounters()
-            } else {
-                db.voiceDao().setBlacklisted(voiceId, true)
-            }
-            delRes.message
+            db.voiceDao().deleteVoiceById(voiceId)
+            refreshEngineCounters()
+            "已删除音色「${target.displayName}」$sourceNote"
         }
     }
 
     /**
+     * 排除音色，并尝试同步删除已授权 MultiTTS 目录中对应的 config.yaml 条目与独立文件。
+     */
+    suspend fun excludeAndDeleteVoiceFromMultiTts(voiceId: String): Result<String> =
+        deleteVoice(voiceId = voiceId, alsoDeleteSourceFile = true)
+
+    /**
      * 同步用户授权的 MultiTTS 语音目录（支持启动自动同步与手动刷新）：
+     *   - 严格以文件夹当前内容为准：目录里已删除的音色（包括旧导入的无路径残留）会同步清理；
      *   - 已有音色保留用户排除/置顶/排序与手动重新分组；
      *   - 新增音色自动进入 NEW 栏（首次初始化空库时直接入库避免堆积）。
      */
@@ -837,8 +852,9 @@ class AppRepository(
         runCatching {
             val resolvedName = dirDisplayName?.takeIf { it.isNotBlank() }
                 ?: MultiTtsDirectorySync.resolveTreeDisplayName(context, treeUri)
+            val isSameLinkedDir = settingsStore.settings.value.multiTtsDirUri == treeUri.toString()
             val scanRes = MultiTtsDirectorySync.scanDirectory(context, treeUri)
-            if (scanRes.scannedVoices.isEmpty()) {
+            if (scanRes.scannedVoices.isEmpty() && !isSameLinkedDir) {
                 throw IllegalStateException("在「$resolvedName」中未找到有效的 config.yaml、voice_pool.yaml 或 .zip 语音包")
             }
 
@@ -849,10 +865,13 @@ class AppRepository(
                 scannedVoices = scanRes.scannedVoices,
                 existingVoices = existing,
                 markNewAsPending = markNewAsPending,
-                nowMs = nowMs
+                nowMs = nowMs,
+                strictSync = true
             )
 
-            db.voiceDao().insertAll(diff.mergedEntities)
+            if (diff.mergedEntities.isNotEmpty()) {
+                db.voiceDao().insertAll(diff.mergedEntities)
+            }
             if (diff.removedVoiceIds.isNotEmpty()) {
                 db.voiceDao().deleteVoicesByIds(diff.removedVoiceIds)
             }
