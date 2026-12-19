@@ -29,7 +29,8 @@ class AttributionCoordinator(
     val stateMachine: DialogueStateMachine,
     private val modelLifecycleManager: ModelLifecycleManager,
     var bookGroupResolver: ((String) -> String)? = null,
-    private val soundAndRuleEngine: SoundAndRuleEngine? = null
+    private val soundAndRuleEngine: SoundAndRuleEngine? = null,
+    var chapterPreloader: ChapterDialoguePreloader? = null
 ) {
     private data class ParagraphContextRecord(
         val startOffset: Long,
@@ -46,6 +47,7 @@ class AttributionCoordinator(
     /** 每本书最近 ~30000 字的段落与角色出场偏移流（支撑前后 5000 字疑难纠偏候选与近场防撞音） */
     private val bookOffsets = ConcurrentHashMap<String, Long>()
     private val bookContextStream = ConcurrentHashMap<String, ArrayDeque<ParagraphContextRecord>>()
+    private val recentRawParagraphs = ConcurrentHashMap<String, ArrayDeque<String>>()
     private val maxRetainedStreamChars = 30_000L
 
     /**
@@ -174,21 +176,31 @@ class AttributionCoordinator(
             var finalReason = smRes.reason
             var isAmbiguous = smRes.isAmbiguous
 
-            // 门控分级调度：仅在增强档且状态机标为低置信/多人歧义时才唤醒端侧小 LLM
+            // C 路线：优先 0ms 查自动滑动预读缓存；未命中才在增强档尝试非阻塞实时小 LLM（绝不阻塞卡死）
             if (settings.inferenceMode == InferenceMode.ENHANCED_LOCAL_LLM &&
                 smRes.isAmbiguous &&
                 (smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT)
             ) {
-                val llmPick = invokeGatedLocalLlm(safeBook, smRes, settings)
-                if (llmPick != null) {
-                    finalSpeakerKey = llmPick.first
-                    finalConfidence = maxOf(finalConfidence, 0.87)
+                val cached = chapterPreloader?.lookupCachedSpeaker(safeBook, smRes.segment.text)
+                if (cached != null) {
+                    finalSpeakerKey = cached.speakerKey
+                    finalConfidence = maxOf(finalConfidence, 0.92)
                     finalTier = InferenceTier.LOCAL_LLM
-                    finalReason = "增强档门控小LLM裁决(${llmPick.second})"
+                    finalReason = "自动滑动预读零延迟命中(${cached.reason})"
                     isAmbiguous = false
                     stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
                 } else {
-                    finalReason = "${smRes.reason} [增强档超时/未就绪, 已安全降级]"
+                    val llmPick = invokeGatedLocalLlm(safeBook, cleanSpeechParagraph, smRes, settings)
+                    if (llmPick != null) {
+                        finalSpeakerKey = llmPick.first
+                        finalConfidence = maxOf(finalConfidence, 0.89)
+                        finalTier = InferenceTier.LOCAL_LLM
+                        finalReason = "增强档专项小LLM裁决(${llmPick.second})"
+                        isAmbiguous = false
+                        stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                    } else {
+                        finalReason = "${smRes.reason} [增强档忙/预读中, 已秒级规则兜底]"
+                    }
                 }
             }
 
@@ -259,32 +271,46 @@ class AttributionCoordinator(
                 paragraphText = cleanSpeechParagraph,
                 decisions = decisions
             )
+            // 记录原始前文段落供专项小模型使用（不带可能出错的旧标签）
+            synchronized(recentRawParagraphs) {
+                val deque = recentRawParagraphs.getOrPut(safeBook) { ArrayDeque(6) }
+                if (deque.size >= 5) deque.removeFirst()
+                deque.addLast(cleanSpeechParagraph.take(140))
+            }
+            // 触发 C 路线自动滑动章节预读（后台静默提前算好后 2 章，绝不阻塞实时听书）
+            chapterPreloader?.onParagraphPlayed(safeBook, cleanSpeechParagraph, settings)
         }
         return decisions
     }
 
     private suspend fun invokeGatedLocalLlm(
         bookKey: String,
+        currentParagraph: String,
         smRes: DialogueStateMachine.StateAttributionResult,
         settings: ProxySettings
     ): Pair<String, String>? {
         val backend = modelLifecycleManager.acquireLocalLlmOrNull(settings) ?: return null
         val candidates = buildCandidatePool(bookKey, smRes)
-        if (candidates.size < 2) return null
 
-        val history = stateMachine.getRecentHistory(bookKey)
-            .takeLast(8)
-            .map { rec ->
-                val tag = rec.speakerName ?: "旁白"
-                "[$tag] ${rec.utteranceText}"
-            }
+        val rawHistory = synchronized(recentRawParagraphs) {
+            recentRawParagraphs[bookKey]?.toList().orEmpty()
+        }
+        val historyForPrompt = if (rawHistory.isNotEmpty()) {
+            rawHistory.takeLast(4)
+        } else {
+            stateMachine.getRecentHistory(bookKey)
+                .takeLast(4)
+                .map { it.utteranceText }
+        }
 
-        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(300L, 4000L)
+        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(400L, 4000L)
         return withTimeoutOrNull(timeoutMs) {
             backend.chooseSpeaker(
-                recentAnnotatedLines = history,
+                recentAnnotatedLines = historyForPrompt,
                 targetUtterance = smRes.segment.text,
-                candidates = candidates
+                candidates = candidates,
+                currentParagraph = currentParagraph,
+                allowBlockForLock = false
             )
         }
     }

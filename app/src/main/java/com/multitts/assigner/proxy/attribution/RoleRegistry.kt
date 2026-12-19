@@ -181,6 +181,22 @@ class RoleRegistry(
                     gender = v?.gender ?: Gender.MALE
                 )
             }
+            SpecialRoles.PASSERBY_KEY -> {
+                val groupMap = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
+                val g = if (genderHint != Gender.UNKNOWN) genderHint else inferGender("路人", hintContext)
+                val bucket = findImportedPasserbyBucket(groupMap, g, AgeGroup.UNKNOWN)
+                val v = bucket?.let { findVoice(it.speakerId) }
+                    ?: findVoice(if (g == Gender.FEMALE) settings.defaultFemaleSpeakerId else settings.defaultMaleSpeakerId)
+                    ?: pickFallbackVoice(if (g == Gender.FEMALE) Gender.FEMALE else Gender.MALE)
+                return ResolvedVoice(
+                    speakerKey = speakerKey,
+                    displayName = SpecialRoles.PASSERBY_NAME,
+                    voiceId = v?.id ?: bucket?.speakerId ?: if (g == Gender.FEMALE) settings.defaultFemaleSpeakerId else settings.defaultMaleSpeakerId,
+                    voiceCode = v?.effectiveVoiceKey() ?: bucket?.speakerId ?: settings.defaultMaleSpeakerId,
+                    voiceDisplayName = v?.speakerName ?: bucket?.speakerName ?: "通用路人",
+                    gender = v?.gender ?: g
+                )
+            }
             SpecialRoles.PROTAGONIST_KEY -> {
                 val v = findVoice(settings.protagonistSpeakerId) ?: pickFallbackVoice(Gender.MALE)
                 return ResolvedVoice(

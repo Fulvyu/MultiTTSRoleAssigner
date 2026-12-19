@@ -6,6 +6,7 @@ import com.multitts.assigner.engine.BookChapterLocator
 import com.multitts.assigner.engine.ChapterReadMode
 import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.SmallModelVerifyOptions
+import com.multitts.assigner.proxy.compat.SpecialRoles
 import dev.ffmpegkit.llama.Llama
 import dev.ffmpegkit.llama.LlamaConfig
 import dev.ffmpegkit.llama.LlamaModel
@@ -53,7 +54,9 @@ interface LocalLlmBackend {
     suspend fun chooseSpeaker(
         recentAnnotatedLines: List<String>,
         targetUtterance: String,
-        candidates: List<Pair<String, String>>
+        candidates: List<Pair<String, String>>,
+        currentParagraph: String? = null,
+        allowBlockForLock: Boolean = true
     ): Pair<String, String>?
 
     /**
@@ -210,24 +213,30 @@ class LocalLlamaServerBackend(
     override suspend fun chooseSpeaker(
         recentAnnotatedLines: List<String>,
         targetUtterance: String,
-        candidates: List<Pair<String, String>>
+        candidates: List<Pair<String, String>>,
+        currentParagraph: String?,
+        allowBlockForLock: Boolean
     ): Pair<String, String>? = withContext(Dispatchers.IO) {
-        if (candidates.isEmpty()) return@withContext null
-
-        val prompt = buildClosedChoicePrompt(recentAnnotatedLines, targetUtterance, candidates)
-        val maxIdx = minOf(candidates.size, 9)
+        val prompt = buildClosedChoicePrompt(
+            recentAnnotatedLines = recentAnnotatedLines,
+            targetUtterance = targetUtterance,
+            candidates = candidates,
+            currentParagraph = currentParagraph
+        )
+        val maxIdx = minOf(candidates.size + 1, 9)
         val grammar = "root ::= [0-$maxIdx]"
 
-        // 1. 优先使用内置 llama.cpp 进程内直跑已导入的 GGUF 模型
+        // 1. 优先使用内置 llama.cpp 进程内直跑已导入的 GGUF 专项/通用模型
         if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
             val out = completeEmbedded(
-                systemPrompt = "你是中文小说对白角色裁判，只输出一位数字编号。",
+                systemPrompt = DIALOGUE_SYSTEM_PROMPT,
                 userPrompt = prompt,
-                maxTokens = 4,
-                callTimeoutMs = maxOf(requestTimeoutMs, 2500L)
+                maxTokens = 2,
+                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 6000L) else maxOf(requestTimeoutMs, 1800L),
+                allowBlockForLock = allowBlockForLock
             )
             val parsed = parseChoiceIndex(out, candidates)
-            if (parsed != null) return@withContext parsed to "内置llama.cpp单选"
+            if (parsed != null) return@withContext parsed to "内置llama.cpp专项单选"
         }
 
         // 2. 回落本机离线 llama-server 回环端口（/completion 支持 GBNF grammar）
@@ -545,8 +554,31 @@ class LocalLlamaServerBackend(
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int,
-        callTimeoutMs: Long
+        callTimeoutMs: Long,
+        allowBlockForLock: Boolean = true
     ): String? {
+        if (!allowBlockForLock) {
+            // 实时听书绝不阻塞等锁：若后台预读或上一条 JNI 推理仍在占用，0ms 秒退交由规则兜底防卡死
+            if (embeddedModel?.isLoaded != true) return null
+            if (!inferenceMutex.tryLock()) return null
+            return try {
+                val active = embeddedModel?.takeIf { it.isLoaded } ?: return null
+                withTimeoutOrNull(callTimeoutMs) {
+                    try {
+                        Llama.complete(
+                            model = active,
+                            prompt = userPrompt,
+                            systemPrompt = systemPrompt,
+                            maxTokens = maxTokens
+                        ).text
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+            } finally {
+                inferenceMutex.unlock()
+            }
+        }
         ensureEmbeddedModelLoaded() ?: return null
         return inferenceMutex.withLock {
             val active = embeddedModel?.takeIf { it.isLoaded } ?: return@withLock null
@@ -566,24 +598,45 @@ class LocalLlamaServerBackend(
     }
 
     companion object {
+        const val DIALOGUE_SYSTEM_PROMPT =
+            "你是中文小说对白与心理归属专家。结合前文动作神态与对话轮换，判断【目标句】的发声归属，只输出对应编号（0=旁白，1=路人，2~9=候选角色）。"
+
         internal fun buildClosedChoicePrompt(
             recentAnnotatedLines: List<String>,
             targetUtterance: String,
-            candidates: List<Pair<String, String>>
+            candidates: List<Pair<String, String>>,
+            currentParagraph: String? = null
         ): String {
             val sb = StringBuilder(512)
-            sb.append("你是中文小说对白角色裁判。请根据上下文语气与人物关系，判断最后一句对白是谁说的。\n")
-            sb.append("候选人：0=未知")
-            candidates.take(9).forEachIndexed { idx, (name, genderLabel) ->
-                sb.append("，").append(idx + 1).append('=').append(name).append('(').append(genderLabel).append(')')
+            sb.append("候选：0=旁白，1=路人")
+            candidates.take(8).forEachIndexed { idx, (name, genderLabel) ->
+                sb.append("，").append(idx + 2).append('=').append(name).append('(').append(genderLabel).append(')')
             }
             sb.append("\n前文：\n")
-            for (line in recentAnnotatedLines.takeLast(8)) {
-                sb.append(line.take(120)).append('\n')
+            for (line in recentAnnotatedLines.takeLast(4)) {
+                sb.append(line.take(130)).append('\n')
             }
-            sb.append("待判定对白：「").append(targetUtterance.take(140)).append("」\n")
-            sb.append("只输出一位数字编号：")
+            val markedParagraph = buildMarkedCurrentParagraph(currentParagraph, targetUtterance)
+            sb.append("当前段：\n").append(markedParagraph.take(220)).append('\n')
+            sb.append("编号：")
             return sb.toString()
+        }
+
+        private fun buildMarkedCurrentParagraph(currentParagraph: String?, targetUtterance: String): String {
+            val cleanTarget = targetUtterance.trim()
+            if (currentParagraph.isNullOrBlank()) {
+                return "【目标句：$cleanTarget】"
+            }
+            val quotedPairs = listOf("“$cleanTarget”", "「$cleanTarget」", "\"$cleanTarget\"")
+            for (q in quotedPairs) {
+                if (currentParagraph.contains(q)) {
+                    return currentParagraph.replaceFirst(q, "【目标句：$cleanTarget】")
+                }
+            }
+            if (cleanTarget.isNotEmpty() && currentParagraph.contains(cleanTarget)) {
+                return currentParagraph.replaceFirst(cleanTarget, "【目标句：$cleanTarget】")
+            }
+            return "${currentParagraph.take(110)} 【目标句：$cleanTarget】"
         }
 
         internal fun buildNameVerificationPrompt(
@@ -668,9 +721,14 @@ class LocalLlamaServerBackend(
         internal fun parseChoiceIndex(raw: String?, candidates: List<Pair<String, String>>): String? {
             if (raw.isNullOrBlank()) return null
             val digit = raw.trim().firstOrNull { it in '0'..'9' } ?: return null
-            val idx = digit - '0'
-            if (idx <= 0 || idx > candidates.size) return null
-            return candidates[idx - 1].first
+            return when (val idx = digit - '0') {
+                0 -> SpecialRoles.NARRATOR_KEY
+                1 -> SpecialRoles.PASSERBY_KEY
+                else -> {
+                    val candIdx = idx - 2
+                    if (candIdx in candidates.indices) candidates[candIdx].first else null
+                }
+            }
         }
 
         internal fun buildChapterChunkCluePrompt(

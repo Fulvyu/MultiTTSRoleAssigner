@@ -122,7 +122,9 @@ class SpecialScenariosAndGatingTest {
                 override suspend fun chooseSpeaker(
                     recentAnnotatedLines: List<String>,
                     targetUtterance: String,
-                    candidates: List<Pair<String, String>>
+                    candidates: List<Pair<String, String>>,
+                    currentParagraph: String?,
+                    allowBlockForLock: Boolean
                 ): Pair<String, String>? {
                     llmCalledCount++
                     return "陈默" to "Mock语义裁判"
@@ -146,7 +148,9 @@ class SpecialScenariosAndGatingTest {
                 override suspend fun chooseSpeaker(
                     recentAnnotatedLines: List<String>,
                     targetUtterance: String,
-                    candidates: List<Pair<String, String>>
+                    candidates: List<Pair<String, String>>,
+                    currentParagraph: String?,
+                    allowBlockForLock: Boolean
                 ): Pair<String, String>? {
                     delay(2000L)
                     return "周林" to "不会到达"
@@ -161,7 +165,7 @@ class SpecialScenariosAndGatingTest {
         assertFalse(fallbackRes.isEmpty())
         val line2 = coordinator.attributeParagraph("超时书", "“谁去推门？”", timeoutSettings)
         assertEquals(InferenceTier.STATE_MACHINE, line2[0].tierUsed)
-        assertTrue(line2[0].reason.contains("降级"))
+        assertTrue(line2[0].reason.contains("兜底") || line2[0].reason.contains("降级"))
     }
 
     @Test
@@ -192,14 +196,19 @@ class SpecialScenariosAndGatingTest {
             tmpGguf.delete()
         }
 
-        // 3. 提示词构造与单选索引解析
+        // 3. 提示词构造与单选索引解析（0=旁白，1=路人，2..9=候选角色）
         val prompt = LocalLlamaServerBackend.buildClosedChoicePrompt(
-            recentAnnotatedLines = listOf("[张三] 准备好了吗？"),
+            recentAnnotatedLines = listOf("张三看着李四，问准备好了吗。"),
             targetUtterance = "出发吧！",
-            candidates = listOf("张三" to "男", "李四" to "女")
+            candidates = listOf("张三" to "男", "李四" to "女"),
+            currentParagraph = "李四点了点头：“出发吧！”"
         )
-        assertTrue(prompt.contains("1=张三(男)"))
-        assertEquals("李四", LocalLlamaServerBackend.parseChoiceIndex("2", listOf("张三" to "男", "李四" to "女")))
+        assertTrue(prompt.contains("0=旁白，1=路人，2=张三(男)，3=李四(女)"))
+        assertTrue(prompt.contains("【目标句：出发吧！】"))
+        assertEquals(SpecialRoles.NARRATOR_KEY, LocalLlamaServerBackend.parseChoiceIndex("0", listOf("张三" to "男", "李四" to "女")))
+        assertEquals(SpecialRoles.PASSERBY_KEY, LocalLlamaServerBackend.parseChoiceIndex("1", listOf("张三" to "男", "李四" to "女")))
+        assertEquals("张三", LocalLlamaServerBackend.parseChoiceIndex("2", listOf("张三" to "男", "李四" to "女")))
+        assertEquals("李四", LocalLlamaServerBackend.parseChoiceIndex("3", listOf("张三" to "男", "李四" to "女")))
 
         // 4. Legado HTTP TTS 导入配置校验
         val json = LegadoHttpTtsServer.buildLegadoHttpTtsJson(18775)

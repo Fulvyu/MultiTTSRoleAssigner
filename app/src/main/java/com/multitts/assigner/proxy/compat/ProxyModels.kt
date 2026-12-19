@@ -351,6 +351,8 @@ data class MemoryStats(
 object SpecialRoles {
     const val NARRATOR_KEY = "__NARRATOR__"
     const val NARRATOR_NAME = "旁白"
+    const val PASSERBY_KEY = "__PASSERBY__"
+    const val PASSERBY_NAME = "路人"
     const val PROTAGONIST_KEY = "__PROTAGONIST_I__"
     const val PROTAGONIST_NAME = "我(主角)"
     const val SYSTEM_KEY = "__SYSTEM__"

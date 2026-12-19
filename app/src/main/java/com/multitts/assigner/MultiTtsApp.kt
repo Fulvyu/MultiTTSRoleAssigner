@@ -9,6 +9,7 @@ import com.multitts.assigner.data.repo.SettingsStore
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.proxy.ProxyBridgeSync
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
+import com.multitts.assigner.proxy.attribution.ChapterDialoguePreloader
 import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
@@ -93,12 +94,23 @@ class MultiTtsApp : Application() {
         }
     }
 
+    val chapterPreloader: ChapterDialoguePreloader by lazy {
+        ChapterDialoguePreloader(
+            context = applicationContext,
+            db = database,
+            nerModelData = nerModelData,
+            roleRegistry = roleRegistry,
+            modelLifecycleManager = modelLifecycleManager
+        )
+    }
+
     val coordinator: AttributionCoordinator by lazy {
         AttributionCoordinator(
             roleRegistry = roleRegistry,
             stateMachine = stateMachine,
             modelLifecycleManager = modelLifecycleManager,
-            soundAndRuleEngine = soundAndRuleRepository.engine
+            soundAndRuleEngine = soundAndRuleRepository.engine,
+            chapterPreloader = chapterPreloader
         ).apply {
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         }
