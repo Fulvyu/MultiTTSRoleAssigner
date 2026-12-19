@@ -1,5 +1,14 @@
 package com.multitts.assigner.ui
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -26,6 +35,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.BedtimeOff
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FileOpen
@@ -33,18 +44,23 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,11 +73,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
@@ -100,6 +122,43 @@ fun ProxyHomeScreen(
     val isAuditioning by viewModel.isAuditioning.collectAsState()
 
     var showBookPicker by remember { mutableStateOf(false) }
+    var showKeepAliveDialog by remember { mutableStateOf(false) }
+
+    var hasNotificationPermission by remember { mutableStateOf(checkNotificationGranted(context)) }
+    var isIgnoringBatteryOpt by remember { mutableStateOf(checkBatteryOptIgnored(context)) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = checkNotificationGranted(context)
+                isIgnoringBatteryOpt = checkBatteryOptIgnored(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val requestNotificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val enabledNow = granted && NotificationManagerCompat.from(context).areNotificationsEnabled()
+        hasNotificationPermission = enabledNow
+        if (enabledNow) {
+            viewModel.setNotificationKeepAlive(true)
+        } else {
+            openAppNotificationSettings(context)
+        }
+    }
+
+    // 开启通知保活且已授权通知权限时，进入听书页即刻拉起系统通知栏常驻保活
+    LaunchedEffect(hasNotificationPermission, settings.notificationKeepAlive) {
+        if (hasNotificationPermission && settings.notificationKeepAlive) {
+            viewModel.syncKeepAliveOnStartup()
+        }
+    }
+
+    val keepAliveReady = hasNotificationPermission && settings.notificationKeepAlive && isIgnoringBatteryOpt
 
     val importRolesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importRolesZip(uri)
@@ -196,6 +255,67 @@ fun ProxyHomeScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // 紧凑型「后台保活与权限」入口栏（电池优化、通知保活、阻止休眠）
+        BentoCard(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            onClick = { showKeepAliveDialog = true }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = "后台保活",
+                        tint = if (keepAliveReady) palette.statusGreen else Color(0xFFE67E22),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "后台保活与权限",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            BentoMiniTag(
+                                if (keepAliveReady) "已进通知栏" else "待配置防杀",
+                                if (keepAliveReady) palette.statusGreenBg else Color(0xFFFFF3E0),
+                                if (keepAliveReady) palette.statusGreen else Color(0xFFE67E22)
+                            )
+                        }
+                        Text(
+                            text = buildString {
+                                append(if (hasNotificationPermission && settings.notificationKeepAlive) "通知保活已开" else "通知栏未开启")
+                                append(" · ")
+                                append(if (isIgnoringBatteryOpt) "电池无限制" else "电池优化未关")
+                                if (settings.preventCpuSleep) append(" · 防休眠已开")
+                            },
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "配置保活权限",
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
 
@@ -774,6 +894,182 @@ fun ProxyHomeScreen(
                 TextButton(onClick = { showBookPicker = false }) { Text("关闭") }
             }
         )
+    }
+
+    if (showKeepAliveDialog) {
+        AlertDialog(
+            onDismissRequest = { showKeepAliveDialog = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "后台保活与系统权限",
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // 1. 电池优化
+                    KeepAliveToggleRow(
+                        icon = Icons.Default.BatteryChargingFull,
+                        title = "电池优化",
+                        subtitle = if (isIgnoringBatteryOpt) {
+                            "已关闭电池优化（后台无限制）"
+                        } else {
+                            "建议关闭电池优化，防止听书或跑小模型时被系统杀后台"
+                        },
+                        checked = isIgnoringBatteryOpt,
+                        onCheckedChange = {
+                            openBatteryOptimizationSettings(context)
+                        }
+                    )
+
+                    HorizontalDivider(color = palette.border)
+
+                    // 2. 通知保活
+                    KeepAliveToggleRow(
+                        icon = Icons.Default.NotificationsActive,
+                        title = "通知保活",
+                        subtitle = if (hasNotificationPermission && settings.notificationKeepAlive) {
+                            "已启用，应用已常驻系统通知栏防杀后台"
+                        } else if (!hasNotificationPermission) {
+                            "需授予系统通知权限才能进入系统通知栏"
+                        } else {
+                            "开启后立即常驻系统通知栏，切后台不易被回收"
+                        },
+                        checked = hasNotificationPermission && settings.notificationKeepAlive,
+                        onCheckedChange = { wantEnable ->
+                            if (wantEnable) {
+                                if (!hasNotificationPermission) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        openAppNotificationSettings(context)
+                                    }
+                                } else {
+                                    viewModel.setNotificationKeepAlive(true)
+                                }
+                            } else {
+                                viewModel.setNotificationKeepAlive(false)
+                            }
+                        }
+                    )
+
+                    HorizontalDivider(color = palette.border)
+
+                    // 3. 阻止休眠
+                    KeepAliveToggleRow(
+                        icon = Icons.Default.BedtimeOff,
+                        title = "阻止休眠",
+                        subtitle = "启用唤醒锁能阻止锁屏后 CPU 休眠，但可能导致部分系统杀后台",
+                        checked = settings.preventCpuSleep,
+                        onCheckedChange = { enabled ->
+                            viewModel.setPreventCpuSleep(enabled)
+                        }
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { openAppNotificationSettings(context) }) {
+                    Text("系统通知设置", color = palette.textSecondary)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showKeepAliveDialog = false }) {
+                    Text("完成", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun KeepAliveToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = title,
+            tint = if (checked) palette.accent else palette.textSecondary,
+            modifier = Modifier.size(22.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = palette.textSecondary
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.accent
+            )
+        )
+    }
+}
+
+private fun checkNotificationGranted(context: Context): Boolean {
+    val runtimeOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    return runtimeOk && NotificationManagerCompat.from(context).areNotificationsEnabled()
+}
+
+private fun checkBatteryOptIgnored(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+@SuppressLint("BatteryLife")
+private fun openBatteryOptimizationSettings(context: Context) {
+    val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val ok = runCatching { context.startActivity(direct); true }.getOrDefault(false)
+    if (!ok) {
+        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallback) }
+    }
+}
+
+private fun openAppNotificationSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+    if (!ok) {
+        val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallback) }
     }
 }
 

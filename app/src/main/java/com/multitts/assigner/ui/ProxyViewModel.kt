@@ -186,7 +186,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleService() {
         if (app.httpServer.isRunning) {
-            SmartProxyForegroundService.stop(app)
+            SmartProxyForegroundService.stopProxyOnly(app)
             app.httpServer.stop()
             _serviceRunning.value = false
             _serviceStartedAtMs.value = null
@@ -198,6 +198,37 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             postNotice("智能配音服务已启动，请打开阅读 App 开始听书", showToast = true)
         }
         refreshMemoryStats()
+    }
+
+    fun setNotificationKeepAlive(enabled: Boolean) {
+        app.proxySettingsStore.update { it.copy(notificationKeepAlive = enabled) }
+        if (enabled) {
+            SmartProxyForegroundService.ensureKeepAlive(app)
+            postNotice("通知保活已开启，已常驻系统通知栏", showToast = true)
+        } else {
+            if (!app.httpServer.isRunning) {
+                SmartProxyForegroundService.stop(app)
+            } else {
+                SmartProxyForegroundService.ensureKeepAlive(app)
+            }
+            postNotice("通知保活已关闭", showToast = true)
+        }
+    }
+
+    fun setPreventCpuSleep(enabled: Boolean) {
+        app.proxySettingsStore.update { it.copy(preventCpuSleep = enabled) }
+        if (app.httpServer.isRunning || settings.value.notificationKeepAlive) {
+            SmartProxyForegroundService.ensureKeepAlive(app)
+        }
+        val msg = if (enabled) "已开启阻止休眠（持有 CPU 唤醒锁）" else "已关闭阻止休眠"
+        postNotice(msg, showToast = true)
+    }
+
+    fun syncKeepAliveOnStartup() {
+        val st = settings.value
+        if (st.notificationKeepAlive && !app.httpServer.isRunning) {
+            SmartProxyForegroundService.ensureKeepAlive(app)
+        }
     }
 
     fun ensureServiceStarted() {

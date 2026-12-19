@@ -1015,39 +1015,45 @@ class AppRepository(
                     val snapshot = byName.values.sortedByDescending { it.dialogueCount }
                     val topRoster = snapshot.take(25).map { it.name }
                     val unlockedSnapshot = snapshot.filter { !it.isLocked }
-                    val tier1Names = unlockedSnapshot.filterIndexed { idx, r ->
-                        idx < 10 ||
-                            r.gender == Gender.UNKNOWN ||
-                            aliasResolution.ambiguousCandidates.containsKey(r.name) ||
-                            com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(r.name, nerModel) != null ||
+
+                    // 判定是否为「无人名/称谓/泛称角色」（如张道长、王道士、老王、黑衣人、老者、神秘女子等）
+                    fun isNamelessOrTitleRole(name: String): Boolean {
+                        if (aliasResolution.ambiguousCandidates.containsKey(name)) return true
+                        if (com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(name, nerModel) != null) return true
+                        val genericMarkers = listOf(
+                            "道长", "道士", "道人", "和尚", "大师", "法师", "老者", "老人", "老头", "老妇",
+                            "男子", "女子", "少年", "少女", "青年", "中年", "大汉", "大叔", "阿姨", "老板",
+                            "掌柜", "掌门", "长老", "宗主", "队长", "警官", "医生", "先生", "女士", "小姐",
+                            "姑娘", "夫人", "公子", "少爷", "师傅", "师父", "师兄", "师姐", "师弟", "师妹",
+                            "黑衣", "白衣", "红衣", "神秘", "陌生", "路人", "服务员", "司机", "保安", "管家"
+                        )
+                        return genericMarkers.any { name.endsWith(it) || name.startsWith(it) }
+                    }
+
+                    val focusedTargets = unlockedSnapshot.filter { r ->
+                        isNamelessOrTitleRole(r.name) ||
                             com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
                                 name = r.name,
                                 dialogueCount = r.dialogueCount
                             )
-                    }.map { it.name }.toSet()
+                    }
 
                     val targetRoles = when (options.scope) {
                         com.multitts.assigner.engine.VerifyScope.ALL_UNLOCKED -> unlockedSnapshot
-                        com.multitts.assigner.engine.VerifyScope.SUSPICIOUS_AND_ALIASES -> {
-                            unlockedSnapshot.filter { r ->
-                                aliasResolution.ambiguousCandidates.containsKey(r.name) ||
-                                    com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(r.name, nerModel) != null ||
-                                    com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
-                                        name = r.name,
-                                        dialogueCount = r.dialogueCount
-                                    )
-                            }.take(60)
-                        }
+                        com.multitts.assigner.engine.VerifyScope.SUSPICIOUS_AND_ALIASES -> focusedTargets.take(40)
                         com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE -> {
-                            // Tier 1（核心/疑似/称谓/未知性别）优先，Tier 2（其余未锁定角色）按对白频次排队由 AI 动态决定是否继续扩查
-                            val tier1 = unlockedSnapshot.filter { it.name in tier1Names }
-                            val tier2 = unlockedSnapshot.filter { it.name !in tier1Names }
-                            tier1 + tier2
+                            // 规则层已对全部角色秒级扫描过「杨间道」类吞字；
+                            // 端侧小模型默认只聚焦：1) 无人名/称谓角色（找真名合并） 2) 规则拿不准的疑似吞字/噪声词
+                            // 若这些角色中发现大量称谓/吞字异常，AI 仅额外追加检查「性别未知」的少量角色，绝不浪费算力重扫正常真名！
+                            val unknownGenderExtra = unlockedSnapshot.filter { r ->
+                                r.gender == Gender.UNKNOWN && focusedTargets.none { it.name == r.name }
+                            }.take(15)
+                            focusedTargets + unknownGenderExtra
                         }
                     }
 
                     val tier1Size = if (options.scope == com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE) {
-                        tier1Names.size
+                        focusedTargets.size
                     } else {
                         targetRoles.size
                     }
@@ -1057,11 +1063,11 @@ class AppRepository(
                     for (idx in targetRoles.indices) {
                         if (isCancelled()) break
                         val roleSnapshot = targetRoles[idx]
-                        // AI 自适应扩查早停策略：Tier 1 查完后，若全无异常则直接收尾；若发现过异常则自动进入 Tier 2 扩查，直至连续 6 个角色均无异常自动收尾
+                        // AI 精准聚焦早停：无名/称谓/疑似词查完后，仅当发现过异常且存在未知性别角色时才顺带扩查，连续 4 个无异常自动收尾
                         if (options.scope == com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE && idx >= tier1Size) {
                             val totalChangesSoFar = mergedOrFixed + dropped + profileAdjusted
                             if (totalChangesSoFar == 0) break
-                            if (cleanStreakInAdaptiveTail >= 6) break
+                            if (cleanStreakInAdaptiveTail >= 4) break
                             adaptiveTailExpanded = true
                         }
                         val currentRole = byName[roleSnapshot.name] ?: continue

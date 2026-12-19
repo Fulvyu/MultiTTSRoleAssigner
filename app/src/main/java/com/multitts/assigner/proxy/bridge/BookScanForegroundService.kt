@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -49,7 +50,15 @@ class BookScanForegroundService : Service() {
                 val notification = buildNotification(stage, detail, progressPct, roles)
                 if (!isForeground) {
                     runCatching {
-                        startForeground(NOTIFICATION_ID, notification)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                            )
+                        } else {
+                            startForeground(NOTIFICATION_ID, notification)
+                        }
                         isForeground = true
                     }
                 } else {
@@ -74,10 +83,12 @@ class BookScanForegroundService : Service() {
             if (existing == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "后台文本扫描进度",
-                    NotificationManager.IMPORTANCE_LOW
+                    "后台扫描与小模型复核进度",
+                    NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
-                    description = "在后台低占用分析小说人物并实时展示扫描进度"
+                    description = "在系统通知栏实时展示小说扫描与端侧小模型复核进度，防止切后台被杀进程"
+                    setSound(null, null)
+                    enableVibration(false)
                     setShowBadge(false)
                 }
                 nm.createNotificationChannel(channel)
@@ -122,6 +133,7 @@ class BookScanForegroundService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, "停止并保留", stopPending)
             .build()
@@ -133,7 +145,7 @@ class BookScanForegroundService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "book_scan_channel"
+        private const val CHANNEL_ID = "book_scan_channel_v2"
         private const val NOTIFICATION_ID = 18776
         private const val ACTION_UPDATE = "com.multitts.assigner.action.BOOK_SCAN_UPDATE"
         private const val ACTION_STOP_SCAN = "com.multitts.assigner.action.BOOK_SCAN_STOP"

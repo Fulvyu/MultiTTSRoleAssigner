@@ -18,15 +18,15 @@ enum class ChapterReadMode(val label: String, val desc: String) {
 /** 端侧小模型复核范围 */
 enum class VerifyScope(val label: String, val desc: String) {
     AI_ADAPTIVE(
-        "AI 自适应（推荐）",
-        "先查疑似词/称谓/未知性别及核心角色，AI 依据异常率动态扩大复核范围，连续无异常自动收尾"
+        "精准聚焦（推荐·快）",
+        "规则全量秒查「杨间道」类吞字；小模型只精读无人名/称谓角色与疑似吞字词，不浪费时间重复扫正常真名"
     ),
     SUSPICIOUS_AND_ALIASES(
-        "仅疑似与称谓",
-        "只复核疑似吞字、低频词与「张道长/老王」类称谓角色"
+        "仅称谓与疑似词",
+        "仅复核「张道长/王道士/老王」类称谓与疑似吞字词"
     ),
     ALL_UNLOCKED(
-        "全量未锁定",
+        "全量未锁定（较慢）",
         "对本书全部未锁定角色逐一回到原章节做全面体检与性别年龄纠偏"
     )
 }

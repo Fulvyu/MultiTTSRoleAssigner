@@ -326,7 +326,9 @@ data class ProxySettings(
     val enablePolyphoneRules: Boolean = true,
     val allowLatinPinyinRules: Boolean = false,
     val enableProsodyProtection: Boolean = true,
-    val soundEffectGapMs: Int = 25
+    val soundEffectGapMs: Int = 25,
+    val notificationKeepAlive: Boolean = true,
+    val preventCpuSleep: Boolean = false
 )
 
 /** 双档对比沙盒测试结果行 */
