@@ -27,8 +27,57 @@ object GlobalNameCleaner {
         '爸', '妈', '爹', '娘', '父', '母', '叔', '伯', '姨', '婶', '姑', '舅',
         '哥', '姐', '兄', '弟', '妹', '爷', '奶', '婆', '姥', '公', '老',
         '总', '董', '工', '师', '长', '员', '官', '生', '君', '王', '帝', '后', '妃',
-        '神', '鬼', '魔', '妖', '仙', '佛', '道', '僧'
+        '神', '鬼', '魔', '妖', '仙', '佛', '僧'
     )
+
+    /** 高频说话动词尾字（如「杨间道」「王小明说」），绝不应作为 3~4 字人名尾字保留 */
+    val strongSpeechVerbSuffixChars = setOf(
+        '道', '说', '问', '喊', '叫', '笑', '叹', '答', '喝', '吼', '骂', '喃', '哼', '嗤'
+    )
+
+    /** 易被小模型/BERT 吞入人名尾部的动作/神态/副词字，用于触发端侧小模型二次复核 */
+    private val suspiciousTrailingChars = strongSpeechVerbSuffixChars + setOf(
+        '冷', '轻', '沉', '淡', '微', '怒', '惊', '急', '忙', '看', '望', '盯', '转',
+        '走', '站', '坐', '起', '点', '摇', '皱', '眯', '抬', '伸', '挥', '握', '拉',
+        '推', '拍', '摸', '拿', '放', '听', '想', '觉', '知', '见', '闻', '又', '再',
+        '忽', '竟', '却', '才', '正', '已', '便', '就', '也', '都', '还', '只', '刚', '猛'
+    )
+
+    private val speechFollowLeadChars = setOf('：', ':', '，', ',', '“', '"', '「', '『', '、')
+
+    /**
+     * 单次提取即时剥离说话动词吞字（如「杨间道：」->「杨间」）。
+     */
+    fun stripTrailingSpeechVerb(
+        rawName: String,
+        contextAfter: String = "",
+        compoundSurnames: Set<String> = emptySet()
+    ): String {
+        var cur = rawName.trim()
+        while (cur.length in 3..4 && cur.last() in strongSpeechVerbSuffixChars) {
+            val prefix = cur.dropLast(1)
+            if (prefix.length < 2 || prefix in compoundSurnames) break
+            val nextLead = contextAfter.trimStart().firstOrNull()
+            val followedBySpeechPunct = nextLead != null && nextLead in speechFollowLeadChars
+            val isHardSpeechVerb = cur.last() in setOf('道', '说', '问', '喊', '笑', '叹', '答', '喝', '吼', '骂')
+            if (followedBySpeechPunct || isHardSpeechVerb) {
+                cur = prefix
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
+    /** 判断候选角色名是否疑似吞字或低频噪声，值得送入端侧小模型二次复核 */
+    fun isSuspiciousNameForSmallModel(name: String, dialogueCount: Int): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.length < 2) return true
+        if (trimmed.length in 3..4 && trimmed.last() in suspiciousTrailingChars && trimmed.last() !in protectedSuffixChars) {
+            return true
+        }
+        return dialogueCount <= 2 && trimmed.length >= 3
+    }
 
     fun clean(
         statsMap: MutableMap<String, CleanableStats>,
@@ -37,7 +86,50 @@ object GlobalNameCleaner {
         val swallowedSet = auxModel.swallowedTrailingChars.mapNotNull { it.firstOrNull() }.toHashSet()
         val compoundSet = auxModel.compoundSurnames.toHashSet()
         val protectedSet = HashSet<Char>(protectedSuffixChars).apply {
-            auxModel.titles.keys.filter { it.length == 1 }.forEach { add(it[0]) }
+            auxModel.titles.keys.filter { it.length == 1 && it[0] != '道' }.forEach { add(it[0]) }
+        }
+
+        // Pass 0：强制剥离「杨间道 / 王小明说 / 张伟问」等说话动词尾字吞字
+        val pass0Names = statsMap.keys.sortedByDescending { it.length }
+        for (wName in pass0Names) {
+            if (wName.length !in 3..4) continue
+            val wStats = statsMap[wName] ?: continue
+            val lastChar = wName.last()
+            if (lastChar !in strongSpeechVerbSuffixChars) continue
+            val prefix = wName.dropLast(1)
+            if (prefix.length < 2 || prefix in compoundSet) continue
+
+            val existingPrefix = statsMap[prefix]
+            val hasSpeechPunctContext = wStats.contexts.any { ctx ->
+                ctx.contains("${wName}：") || ctx.contains("${wName}:") ||
+                    ctx.contains("${wName}，“") || ctx.contains("${wName}“") ||
+                    ctx.contains("${wName}，「") || ctx.contains("${wName}「") ||
+                    ctx.contains("${wName},\"") || ctx.contains("${wName}\"")
+            }
+            val hardVerb = lastChar in setOf('道', '说', '问', '喊', '笑', '叹', '答', '喝', '吼', '骂')
+
+            if (existingPrefix != null) {
+                existingPrefix.dialogueCount += wStats.dialogueCount
+                existingPrefix.totalCount += wStats.totalCount
+                existingPrefix.recordPos(wStats.firstPos)
+                existingPrefix.recordPos(wStats.lastPos)
+                for (ctx in wStats.contexts) {
+                    if (existingPrefix.contexts.size < 6 && ctx !in existingPrefix.contexts) {
+                        existingPrefix.contexts.add(ctx)
+                    }
+                }
+                statsMap.remove(wName)
+            } else if (hasSpeechPunctContext || (hardVerb && wName.length == 3)) {
+                statsMap.remove(wName)
+                statsMap[prefix] = CleanableStats(
+                    name = prefix,
+                    dialogueCount = wStats.dialogueCount,
+                    totalCount = wStats.totalCount,
+                    contexts = wStats.contexts.toMutableList(),
+                    firstPos = wStats.firstPos,
+                    lastPos = wStats.lastPos
+                )
+            }
         }
 
         // 统计每个 2 字前缀 P 衍生出的非称谓 3 字变体个数，捕获如“杨间正 / 杨间扫 / 杨间压”的多分支吞字模式

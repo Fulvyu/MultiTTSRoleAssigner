@@ -346,6 +346,77 @@ class SoundAndRuleRepository(
         )
     }
 
+    /**
+     * 批量开启或关闭当前筛选视图中的朗读修正 / 多音词 / 自定义规则（按桶一次性落盘与重载）。
+     * @return 实际发生状态变更的规则条数
+     */
+    suspend fun batchSetReadingRulesActive(
+        rules: List<EditableReadingRule>,
+        activate: Boolean
+    ): Int = withContext(Dispatchers.IO) {
+        if (rules.isEmpty()) return@withContext 0
+        val toChange = rules.filter { it.activate != activate }
+        if (toChange.isEmpty()) return@withContext 0
+
+        val byBucket = toChange.groupBy { it.bucket }
+        var changedCount = 0
+        var needFullReload = false
+
+        byBucket[ReadingRuleBucket.CUSTOM]?.let { customTargets ->
+            val targetIds = customTargets.map { it.id.removePrefix("custom_") }.toSet()
+            val next = _customRules.value.map { item ->
+                if (item.id in targetIds && item.enabled != activate) {
+                    changedCount++
+                    item.copy(enabled = activate)
+                } else {
+                    item
+                }
+            }
+            persistAndApplyCustomRules(next)
+        }
+
+        byBucket[ReadingRuleBucket.DATETIME]?.let { dtTargets ->
+            val idxSet = dtTargets.map { it.indexInBucket }.toSet()
+            val list = currentSources.datetimeRules.toMutableList()
+            var dirty = false
+            for (idx in idxSet) {
+                if (idx in list.indices && list[idx].activate != activate) {
+                    list[idx] = list[idx].copy(activate = activate)
+                    changedCount++
+                    dirty = true
+                }
+            }
+            if (dirty) {
+                File(baseDir, CUSTOM_DATETIME_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                needFullReload = true
+            }
+        }
+
+        byBucket[ReadingRuleBucket.POLYPHONE]?.let { polyTargets ->
+            val idxSet = polyTargets.map { it.indexInBucket }.toSet()
+            val list = currentSources.polyphoneRules.toMutableList()
+            var dirty = false
+            for (idx in idxSet) {
+                if (idx in list.indices && list[idx].activate != activate) {
+                    list[idx] = list[idx].copy(activate = activate)
+                    changedCount++
+                    dirty = true
+                }
+            }
+            if (dirty) {
+                File(baseDir, CUSTOM_POLYPHONE_JSON).writeText(json.encodeToString(list), StandardCharsets.UTF_8)
+                needFullReload = true
+            }
+        }
+
+        if (needFullReload) {
+            reloadAllInternal()
+        } else {
+            rebuildReadingRulesSnapshot()
+        }
+        changedCount
+    }
+
     suspend fun updateReadingRule(
         rule: EditableReadingRule,
         name: String,

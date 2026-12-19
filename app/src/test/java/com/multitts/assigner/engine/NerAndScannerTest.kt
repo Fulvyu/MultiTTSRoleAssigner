@@ -3,6 +3,7 @@ package com.multitts.assigner.engine
 import com.multitts.assigner.data.model.AgeGroup
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.ScanMode
+import com.multitts.assigner.proxy.inference.LocalLlamaServerBackend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -144,5 +145,46 @@ class NerAndScannerTest {
         assertEquals(Gender.FEMALE, inferer.infer("张婷", emptyList()).gender)
         assertEquals(Gender.MALE, inferer.infer("林锴", emptyList()).gender)
         assertEquals(Gender.MALE, inferer.infer("陈策", emptyList()).gender)
+    }
+
+    @Test
+    fun globalNameCleanerStripsTrailingSpeechVerbsLikeYangJianDao() {
+        val aux = loadAuxModel()
+
+        // 单条实时剥离验证
+        val compounds = aux.compoundSurnames.toSet()
+        assertEquals("杨间", GlobalNameCleaner.stripTrailingSpeechVerb("杨间道", "：“走吧。”", compounds))
+        assertEquals("杨间", GlobalNameCleaner.stripTrailingSpeechVerb("杨间说", "：“别动。”", compounds))
+        assertEquals("杨间", GlobalNameCleaner.stripTrailingSpeechVerb("杨间笑", "道", compounds))
+        assertEquals("李追远", GlobalNameCleaner.stripTrailingSpeechVerb("李追远问", "：“怎么了？”", compounds))
+        // 合法称谓与两字称呼不应被误切
+        assertEquals("老道", GlobalNameCleaner.stripTrailingSpeechVerb("老道", "：", compounds))
+        assertEquals("张道长", GlobalNameCleaner.stripTrailingSpeechVerb("张道长", "：", compounds))
+        assertEquals("王道士", GlobalNameCleaner.stripTrailingSpeechVerb("王道士", "：", compounds))
+
+        // Pass 0 全局清洗：即使独立前缀尚未入表，也能剥离并重命名；已入表则合并统计
+        val map = linkedMapOf(
+            "杨间" to GlobalNameCleaner.CleanableStats("杨间", 20, 50, mutableListOf("杨间说道")),
+            "杨间道" to GlobalNameCleaner.CleanableStats("杨间道", 5, 8, mutableListOf("杨间道：“走吧。”")),
+            "陈默问" to GlobalNameCleaner.CleanableStats("陈默问", 3, 4, mutableListOf("陈默问：“真的吗？”"))
+        )
+        GlobalNameCleaner.clean(map, aux)
+
+        assertFalse("杨间道应被剥离并合并入杨间", map.containsKey("杨间道"))
+        assertEquals(25, map["杨间"]?.dialogueCount)
+        assertEquals(58, map["杨间"]?.totalCount)
+        assertFalse("陈默问应被重命名为陈默", map.containsKey("陈默问"))
+        assertTrue("陈默应保留在角色表中", map.containsKey("陈默"))
+        assertEquals(3, map["陈默"]?.dialogueCount)
+    }
+
+    @Test
+    fun localLlmNameVerificationReplyParserHandlesAllFormats() {
+        assertEquals("KEEP", LocalLlamaServerBackend.parseNameVerificationReply("KEEP", "杨间"))
+        assertEquals("DROP", LocalLlamaServerBackend.parseNameVerificationReply("DROP", "众人道"))
+        assertEquals("FIX:杨间", LocalLlamaServerBackend.parseNameVerificationReply("FIX:杨间", "杨间道"))
+        assertEquals("FIX:杨间", LocalLlamaServerBackend.parseNameVerificationReply("FIX：杨间", "杨间道"))
+        assertEquals("KEEP", LocalLlamaServerBackend.parseNameVerificationReply("FIX:杨间", "杨间"))
+        assertEquals("DROP", LocalLlamaServerBackend.parseNameVerificationReply("不是人名，建议删除", "冷笑道"))
     }
 }

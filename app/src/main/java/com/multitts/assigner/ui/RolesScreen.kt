@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -118,6 +119,7 @@ fun RolesScreen(
     onShareZip: () -> Unit,
     onReassign: () -> Unit,
     onUpdateVoiceSourceScope: (VoiceSourceScope) -> Unit = {},
+    onRunSmallModelVerify: () -> Unit = {},
     onRunLlmRefine: () -> Unit,
     onIncrementalUpdate: () -> Unit,
     onUpdateBookOptions: (
@@ -281,6 +283,13 @@ fun RolesScreen(
                         icon = Icons.Default.AutoAwesome,
                         label = "AI精修合并",
                         onClick = { if (hasLlmApiKey) onRunLlmRefine() else showNoKeyHint = true }
+                    )
+                }
+                item {
+                    ActionPill(
+                        icon = Icons.Default.FactCheck,
+                        label = "小模型复核",
+                        onClick = onRunSmallModelVerify
                     )
                 }
                 item {

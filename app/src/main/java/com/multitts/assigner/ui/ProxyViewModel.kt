@@ -1171,6 +1171,18 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun batchSetReadingRulesActive(rules: List<EditableReadingRule>, activate: Boolean) {
+        viewModelScope.launch {
+            val changed = app.soundAndRuleRepository.batchSetReadingRulesActive(rules, activate)
+            val action = if (activate) "开启" else "关闭"
+            if (changed > 0) {
+                postNotice("已一键$action $changed 条规则", showToast = true)
+            } else {
+                postNotice("当前筛选下的规则已全部$action", showToast = true)
+            }
+        }
+    }
+
     fun updateReadingRule(
         rule: EditableReadingRule,
         name: String,

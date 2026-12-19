@@ -291,6 +291,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun runSmallModelVerifyForCurrentBook() {
+        val bookId = _selectedBookId.value ?: return
+        viewModelScope.launch {
+            _llmProgress.value = "正在执行吞字净化与小模型二次复核..."
+            val res = repo.verifyBookRolesWithSmallModel(bookId, autoModeOnlyIfModelReady = false) { msg ->
+                _llmProgress.value = msg
+            }
+            _llmProgress.value = null
+            res.onSuccess { r ->
+                val engineNote = if (r.usedLocalSmallModel) "（已联动端侧小模型）" else "（未检测到运行中的端侧小模型，已执行规则深度净化）"
+                val msg = if (r.mergedOrFixedCount == 0 && r.droppedCount == 0) {
+                    "二次复核完成：未发现吞字或误判角色$engineNote"
+                } else {
+                    "二次复核完成：修正/合并 ${r.mergedOrFixedCount} 个、剔除 ${r.droppedCount} 个误判$engineNote"
+                }
+                _toastEvent.tryEmit(msg)
+            }.onFailure { err ->
+                _toastEvent.tryEmit("二次复核失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
     fun runLlmRefineForCurrentBook() {
         val bookId = _selectedBookId.value ?: return
         viewModelScope.launch {

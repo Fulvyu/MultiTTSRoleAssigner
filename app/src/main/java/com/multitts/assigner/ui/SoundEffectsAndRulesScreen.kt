@@ -150,11 +150,12 @@ fun SoundEffectsAndRulesScreen(
     BentoSubPageScaffold(
         title = "朗读修正与多音词规则",
         onBack = onBack
-    ) {
+    ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.canvas)
+                .padding(innerPadding)
                 .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -410,12 +411,65 @@ fun SoundEffectsAndRulesScreen(
                     }
 
                     if (allRules.isNotEmpty()) {
-                        Text(
-                            text = "显示 ${filteredRules.size} / ${allRules.size} 条细则 · 点击任意规则可修改",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            modifier = Modifier.padding(start = 2.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "显示 ${filteredRules.size} / ${allRules.size} 条细则 · 点击可修改",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 2.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (filteredRules.isNotEmpty()) {
+                                Spacer(Modifier.width(8.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                viewModel.batchSetReadingRulesActive(filteredRules, true)
+                                            },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = palette.accentSoft
+                                    ) {
+                                        Text(
+                                            text = "本栏全开",
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.accent
+                                        )
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                viewModel.batchSetReadingRulesActive(filteredRules, false)
+                                            },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = palette.card,
+                                        border = BorderStroke(1.dp, palette.border)
+                                    ) {
+                                        Text(
+                                            text = "本栏全关",
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -837,11 +891,12 @@ fun SoundEffectsLibraryScreen(
     BentoSubPageScaffold(
         title = "音效库",
         onBack = onBack
-    ) {
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.canvas)
+                .padding(innerPadding)
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {

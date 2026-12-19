@@ -448,7 +448,13 @@ class DialogueScanner(
 
         val threshold = if (bertNer != null) 4.0 else if (matchedVerb != null) 3.0 else 5.0
         return if (bestEnt != null && bestScore >= threshold) {
-            SpeakerAttribution(bestEnt.name, bestScore, fromBefore = true)
+            val afterEnt = if (bestEnt.end in 0..window.length) window.substring(bestEnt.end) else ""
+            val normalizedName = GlobalNameCleaner.stripTrailingSpeechVerb(
+                rawName = bestEnt.name,
+                contextAfter = afterEnt,
+                compoundSurnames = model.compoundSurnames.toSet()
+            )
+            SpeakerAttribution(normalizedName, bestScore, fromBefore = true)
         } else {
             null
         }
@@ -491,7 +497,13 @@ class DialogueScanner(
 
         val threshold = if (bertNer != null) 5.5 else 4.5
         return if (bestEnt != null && bestScore >= threshold) {
-            SpeakerAttribution(bestEnt.name, bestScore, fromBefore = false)
+            val afterEnt = if (bestEnt.end in 0..trimmed.length) trimmed.substring(bestEnt.end) else ""
+            val normalizedName = GlobalNameCleaner.stripTrailingSpeechVerb(
+                rawName = bestEnt.name,
+                contextAfter = afterEnt,
+                compoundSurnames = model.compoundSurnames.toSet()
+            )
+            SpeakerAttribution(normalizedName, bestScore, fromBefore = false)
         } else {
             null
         }

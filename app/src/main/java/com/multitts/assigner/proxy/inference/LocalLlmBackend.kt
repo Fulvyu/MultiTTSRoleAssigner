@@ -33,6 +33,20 @@ interface LocalLlmBackend {
         candidates: List<Pair<String, String>>
     ): Pair<String, String>?
 
+    /**
+     * 人名二次复核（判断候选名是否有效、是否为吞字误判如“杨间道”->“杨间”或非人名噪声）。
+     * 返回值约定：
+     *   - "KEEP"：保留原名
+     *   - "DROP"：非人名噪声，应屏蔽
+     *   - "FIX:<真实人名>"：修正或合并为指定人名
+     *   - null：模型不可用或超时，交由调用方保留原结果
+     */
+    suspend fun verifyCharacterName(
+        candidateName: String,
+        contexts: List<String>,
+        knownRoster: List<String>
+    ): String? = null
+
     suspend fun probeReady(): Boolean
     fun release()
 }
@@ -214,6 +228,53 @@ class LocalLlamaServerBackend(
         chosen to "本地LLM单选"
     }
 
+    override suspend fun verifyCharacterName(
+        candidateName: String,
+        contexts: List<String>,
+        knownRoster: List<String>
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanName = candidateName.trim()
+        if (cleanName.isEmpty()) return@withContext null
+        val prompt = buildNameVerificationPrompt(cleanName, contexts, knownRoster)
+
+        // 1. 优先进程内 JNI
+        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
+            val out = runCatching {
+                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, "", 16)
+            }.getOrNull()
+            val parsed = parseNameVerificationReply(out, cleanName)
+            if (parsed != null) return@withContext parsed
+        }
+
+        // 2. 本机回环 llama-server /completion
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return@withContext null
+
+        val bodyObj = buildJsonObject {
+            put("prompt", prompt)
+            put("n_predict", 16)
+            put("temperature", 0.0)
+            put("cache_prompt", true)
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder()
+            .url("$base/completion")
+            .post(bodyObj.toString().toRequestBody(mediaType))
+            .build()
+
+        val rawText = runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val respStr = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(respStr).jsonObject
+                obj["content"]?.jsonPrimitive?.content
+                    ?: obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            }
+        }.getOrNull() ?: return@withContext null
+
+        parseNameVerificationReply(rawText, cleanName)
+    }
+
     override fun release() {
         if (nativeHandle != 0L) {
             runCatching { LlamaNativeBridge.nativeFreeModel(nativeHandle) }
@@ -250,6 +311,45 @@ class LocalLlamaServerBackend(
             sb.append("待判定对白：「").append(targetUtterance.take(140)).append("」\n")
             sb.append("只输出一位数字编号：")
             return sb.toString()
+        }
+
+        internal fun buildNameVerificationPrompt(
+            candidateName: String,
+            contexts: List<String>,
+            knownRoster: List<String>
+        ): String {
+            val sb = StringBuilder(384)
+            sb.append("你是中文小说人名校对器。判断候选词是否为准确人名，尤其注意是否误吞了末尾动词（如「杨间道」实际应为「杨间」）。\n")
+            if (knownRoster.isNotEmpty()) {
+                sb.append("本书高频主要角色：").append(knownRoster.take(20).joinToString("、")).append('\n')
+            }
+            sb.append("候选词：").append(candidateName).append('\n')
+            val ctxPreview = contexts.take(2).joinToString(" | ") { it.take(80) }
+            if (ctxPreview.isNotBlank()) {
+                sb.append("上下文：").append(ctxPreview).append('\n')
+            }
+            sb.append("只输出以下三种之一，不要解释：\nKEEP\nDROP\nFIX:真实人名\n结果：")
+            return sb.toString()
+        }
+
+        internal fun parseNameVerificationReply(raw: String?, originalName: String): String? {
+            val line = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+            val upper = line.uppercase()
+            if (upper.startsWith("KEEP")) return "KEEP"
+            if (upper.startsWith("DROP")) return "DROP"
+            if (upper.startsWith("FIX:") || line.startsWith("FIX：")) {
+                val fixed = line.substringAfter(':').substringAfter('：')
+                    .replace(Regex("""[^\u4E00-\u9FFFa-zA-Z0-9·]"""), "")
+                    .trim()
+                if (fixed == originalName) return "KEEP"
+                if (fixed.length in 2..6) {
+                    return "FIX:$fixed"
+                }
+            }
+            if (line.contains("不是人名") || line.contains("非人名") || line.contains("建议删除")) {
+                return "DROP"
+            }
+            return null
         }
 
         internal fun parseChoiceIndex(raw: String?, candidates: List<Pair<String, String>>): String? {

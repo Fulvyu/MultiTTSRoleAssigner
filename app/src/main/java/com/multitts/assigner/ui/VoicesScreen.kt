@@ -28,8 +28,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Sync
@@ -83,6 +86,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
@@ -367,13 +371,13 @@ fun VoicesScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            Icons.Default.Tune,
-                            contentDescription = "等级比例",
+                            Icons.Default.Settings,
+                            contentDescription = "音色池设置",
                             tint = palette.accent,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "比例",
+                            text = "设置",
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.textPrimary,
                             fontWeight = FontWeight.SemiBold,
@@ -535,16 +539,6 @@ fun VoicesScreen(
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        BentoToggleCard(
-            icon = Icons.Default.GraphicEq,
-            title = "自动排除 🎙️ 旁白专用音色",
-            subtitle = "防止小说角色与阅读器默认旁白音色撞声",
-            checked = excludeAllNarrators,
-            onCheckedChange = onToggleExcludeNarrators
-        )
 
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -1073,7 +1067,7 @@ fun VoicesScreen(
         )
     }
 
-    // 池内 S/A/B/C/D 等级百分比切线弹窗
+    // 音色池统一设置弹窗（自动排除旁白专用音色 + 池内 S/A/B/C/D 等级百分比切线）
     if (showCutoffsDialog) {
         AlertDialog(
             onDismissRequest = { showCutoffsDialog = false },
@@ -1081,17 +1075,37 @@ fun VoicesScreen(
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    "调整 S/A/B/C/D 等级切线",
+                    "音色池设置",
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
             },
             text = {
-                TierCutoffsEditorContent(
-                    cutoffs = tierCutoffs,
-                    onChange = onUpdateTierCutoffs,
-                    onResetDefault = { onUpdateTierCutoffs(TierCutoffs()) }
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    BentoToggleCard(
+                        icon = Icons.Default.GraphicEq,
+                        title = "自动排除 🎙️ 旁白专用音色",
+                        subtitle = "防止小说角色与阅读器默认旁白音色撞声",
+                        checked = excludeAllNarrators,
+                        onCheckedChange = onToggleExcludeNarrators
+                    )
+                    Text(
+                        text = "S/A/B/C/D 等级百分比切线",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    TierCutoffsEditorContent(
+                        cutoffs = tierCutoffs,
+                        onChange = onUpdateTierCutoffs,
+                        onResetDefault = { onUpdateTierCutoffs(TierCutoffs()) }
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = { showCutoffsDialog = false }) {

@@ -278,7 +278,8 @@ class MainActivity : ComponentActivity() {
                                 onUpdateVoiceSourceScope = { scope ->
                                     viewModel.updateVoiceSourceScope(scope, reassignActive = true)
                                 },
-                                onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
+                                onRunSmallModelVerify = { viewModel.runSmallModelVerifyForCurrentBook() },
+                    onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
                                 onIncrementalUpdate = {
                                     pendingIncrementalBookId = activeBook.id
                                     openBookLauncher.launch(

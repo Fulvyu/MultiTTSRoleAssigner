@@ -36,6 +36,7 @@ import com.multitts.assigner.engine.TextExtractor
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.engine.VoicePackImporter
 import com.multitts.assigner.engine.VoiceTierResolver
+import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +66,8 @@ class AppRepository(
     /** 当书库内书籍角色变更或删书时通知智能听书代理实时刷新缓存 */
     var onBookRolesChanged: ((Long) -> Unit)? = null
     var onBookDeleted: ((String) -> Unit)? = null
+    /** 读取当前端侧代理配置（用于读取已部署的 GGUF / 本地 LLM 端点） */
+    var proxySettingsProvider: (() -> ProxySettings)? = null
 
     fun observeBooks(): Flow<List<BookProjectEntity>> = db.bookDao().observeAll()
 
@@ -277,7 +280,17 @@ class AppRepository(
                 db.roleDao().replaceBookRoles(bookId, entities)
                 onBookRolesChanged?.invoke(bookId)
 
-                onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色"))
+                // 若本地已部署且运行了端侧小模型(GGUF/llama-server)，扫描结束后自动执行疑似人名二次复核（未配置则跳过）
+                runCatching {
+                    verifyBookRolesWithSmallModel(
+                        bookId = bookId,
+                        autoModeOnlyIfModelReady = true
+                    ) { msg ->
+                        onProgress(ScanProgress("小模型二次复核", 0.96f, msg))
+                    }
+                }
+
+                onProgress(ScanProgress("完成", 1.0f, "已处理 ${db.roleDao().getByBook(bookId).count { !it.isHidden }} 个角色"))
                 bookId
             } finally {
                 tmpFile.delete()
@@ -581,6 +594,16 @@ class AppRepository(
                 db.roleDao().replaceBookRoles(bookId, entities)
                 onBookRolesChanged?.invoke(bookId)
 
+                // 若本地已部署且运行了端侧小模型(GGUF/llama-server)，扫描结束后自动执行疑似人名二次复核（未配置则跳过）
+                runCatching {
+                    verifyBookRolesWithSmallModel(
+                        bookId = bookId,
+                        autoModeOnlyIfModelReady = true
+                    ) { msg ->
+                        onProgress(ScanProgress("小模型复核人名", 0.98f, msg))
+                    }
+                }
+
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色（读取 $fetchedChapters 章）"))
                 bookId
             } finally {
@@ -714,6 +737,154 @@ class AppRepository(
         db.bookDao().deleteById(bookId)
         if (!oldTitle.isNullOrBlank()) {
             onBookDeleted?.invoke(oldTitle)
+        }
+    }
+
+    data class SmallModelVerifyResult(
+        val mergedOrFixedCount: Int,
+        val droppedCount: Int,
+        val usedLocalSmallModel: Boolean,
+        val remainingActiveCount: Int
+    )
+
+    /**
+     * 规则净化 + 端侧小模型(GGUF/本地LLM)人名二次复核：
+     *   1. 先用 GlobalNameCleaner 剥离“杨间道/王小明说”等说话动词吞字，自动合并进主名；
+     *   2. 若本地已部署且运行了端侧小模型（GGUF JNI 或本机 llama-server），再对剩余疑似吞字/低频角色逐条做二次核验（KEEP/DROP/FIX）；
+     *   3. autoModeOnlyIfModelReady=true 用于全书扫描后静默触发，未配置小模型时立即跳过不阻塞。
+     */
+    suspend fun verifyBookRolesWithSmallModel(
+        bookId: Long,
+        autoModeOnlyIfModelReady: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ): Result<SmallModelVerifyResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val allRoles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+            val activeRoles = allRoles.filter { !it.isHidden }
+            if (activeRoles.isEmpty()) {
+                return@runCatching SmallModelVerifyResult(0, 0, false, 0)
+            }
+
+            val proxySettings = proxySettingsProvider?.invoke() ?: ProxySettings()
+            val hasSmallModelConfig = proxySettings.ggufModelPath.isNotBlank() ||
+                proxySettings.localLlmEndpoint.isNotBlank()
+            val llmBackend = if (hasSmallModelConfig) {
+                runCatching { modelLifecycleManager.acquireLocalLlmOrNull(proxySettings) }.getOrNull()
+            } else null
+            val smallModelReady = if (llmBackend != null) {
+                runCatching { llmBackend.probeReady() }.getOrDefault(false)
+            } else false
+
+            if (autoModeOnlyIfModelReady && !smallModelReady) {
+                return@runCatching SmallModelVerifyResult(0, 0, false, activeRoles.size)
+            }
+
+            val nerModel = getNerModel()
+            val compoundSet = nerModel.compoundSurnames.toSet()
+
+            // 第一步：规则层即时剥离吞字（如“杨间道” -> “杨间”）
+            onProgress?.invoke("正在执行吞字规则深度净化...")
+            var mergedOrFixed = 0
+            var dropped = 0
+            val byName = LinkedHashMap<String, RoleItem>()
+            val hiddenRoles = allRoles.filter { it.isHidden }.toMutableList()
+
+            fun mergeIntoMap(targetName: String, incoming: RoleItem) {
+                val existing = byName[targetName]
+                if (existing == null) {
+                    val aliases = if (incoming.name != targetName) {
+                        (incoming.aliases + incoming.name).filter { it.isNotBlank() && it != targetName }.distinct()
+                    } else incoming.aliases
+                    byName[targetName] = incoming.copy(name = targetName, aliases = aliases)
+                } else {
+                    val aliases = (existing.aliases + incoming.aliases + listOf(incoming.name))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && it != targetName }
+                        .distinct()
+                    val (fPos, lPos) = mergeBounds(existing.firstPos, existing.lastPos, incoming.firstPos, incoming.lastPos)
+                    val locked = existing.isLocked || incoming.isLocked
+                    byName[targetName] = existing.copy(
+                        aliases = aliases,
+                        dialogueCount = existing.dialogueCount + incoming.dialogueCount,
+                        totalCount = existing.totalCount + incoming.totalCount,
+                        sampleContexts = (existing.sampleContexts + incoming.sampleContexts).distinct().take(6),
+                        firstPos = fPos,
+                        lastPos = lPos,
+                        isLocked = locked,
+                        speakerId = if (existing.isLocked) existing.speakerId else existing.speakerId ?: incoming.speakerId,
+                        speakerName = if (existing.isLocked) existing.speakerName else existing.speakerName ?: incoming.speakerName
+                    )
+                }
+            }
+
+            for (r in activeRoles) {
+                val cleanedName = com.multitts.assigner.engine.GlobalNameCleaner.stripTrailingSpeechVerb(
+                    rawName = r.name,
+                    compoundSurnames = compoundSet
+                )
+                if (cleanedName != r.name) {
+                    mergedOrFixed++
+                }
+                mergeIntoMap(cleanedName, r)
+            }
+
+            // 第二步：若本地小模型就绪，对疑似吞字/低频候选名做二次复核
+            if (smallModelReady && llmBackend != null) {
+                val snapshot = byName.values.sortedByDescending { it.dialogueCount }
+                val topRoster = snapshot.take(25).map { it.name }
+                val suspicious = snapshot.filter { r ->
+                    !r.isLocked && com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
+                        name = r.name,
+                        dialogueCount = r.dialogueCount
+                    )
+                }.take(40)
+
+                suspicious.forEachIndexed { idx, role ->
+                    onProgress?.invoke("小模型二次复核 (${idx + 1}/${suspicious.size})：${role.name}")
+                    val verdict = runCatching {
+                        llmBackend.verifyCharacterName(
+                            candidateName = role.name,
+                            contexts = role.sampleContexts,
+                            knownRoster = topRoster
+                        )
+                    }.getOrNull()
+                    when {
+                        verdict == "DROP" -> {
+                            byName.remove(role.name)
+                            hiddenRoles.add(role.copy(isHidden = true, speakerId = null, speakerName = null))
+                            dropped++
+                        }
+                        verdict != null && verdict.startsWith("FIX:") -> {
+                            val fixed = verdict.removePrefix("FIX:").trim()
+                            if (fixed.length in 2..6 && fixed != role.name) {
+                                byName.remove(role.name)
+                                mergeIntoMap(fixed, role)
+                                mergedOrFixed++
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (mergedOrFixed > 0 || dropped > 0) {
+                val book = db.bookDao().getById(bookId)
+                val settings = settingsStore.settings.value
+                val combined = byName.values.toList() + hiddenRoles
+                val assignResult = runAssignmentInternal(combined, buildOptionsForBook(book, settings))
+                db.roleDao().replaceBookRoles(
+                    bookId,
+                    assignResult.roles.map { CharacterRoleEntity.fromDomain(bookId, it) }
+                )
+                refreshBookCounters(bookId)
+                onBookRolesChanged?.invoke(bookId)
+            }
+
+            SmallModelVerifyResult(
+                mergedOrFixedCount = mergedOrFixed,
+                droppedCount = dropped,
+                usedLocalSmallModel = smallModelReady,
+                remainingActiveCount = byName.size
+            )
         }
     }
 

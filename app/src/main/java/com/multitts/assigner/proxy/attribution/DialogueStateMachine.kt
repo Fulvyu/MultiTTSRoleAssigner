@@ -1036,10 +1036,22 @@ class DialogueStateMachine(
             }
         }
 
-        // 2. 注入深度学习 BERT NER 或轻量统计 NER 补全未知新角色（过常见词防火墙）
+        // 2. 注入深度学习 BERT NER 或轻量统计 NER 补全未知新角色（过常见词防火墙与说话动词吞字剥离）
         val nerRes = customNerExtractor?.invoke(clause)
             ?: fastNer.extractEntities(clause, hasSpeechVerbAfterClause = hasSpeechVerbEnd)
-        for (ent in nerRes) {
+        val compoundSet = modelData.compoundSurnames.toSet()
+        for (rawEnt in nerRes) {
+            val afterEnt = if (rawEnt.end in 0..clause.length) clause.substring(rawEnt.end) else ""
+            val strippedName = com.multitts.assigner.engine.GlobalNameCleaner.stripTrailingSpeechVerb(
+                rawName = rawEnt.name,
+                contextAfter = afterEnt,
+                compoundSurnames = compoundSet
+            )
+            val ent = if (strippedName != rawEnt.name) {
+                rawEnt.copy(name = strippedName, end = rawEnt.start + strippedName.length)
+            } else {
+                rawEnt
+            }
             if (roleRegistry.isBlacklisted(ent.name) || isIgnoredNonRoleWord(ent.name)) continue
             if (isCommonWordCollision(clause, ent)) continue
             val overlap = (ent.start until minOf(ent.end, occupied.size)).any { occupied[it] }

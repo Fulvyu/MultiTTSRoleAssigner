@@ -177,52 +177,6 @@ fun ProxyHomeScreen(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Surface(
-                    shape = RoundedCornerShape(19.dp),
-                    color = palette.accentSoft,
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(19.dp))
-                        .clickable { onOpenConfigCenter() }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FileOpen,
-                            contentDescription = "配置导入中心",
-                            tint = palette.accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "导入配置",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.accent
-                        )
-                    }
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = if (isAuditioning) palette.danger else palette.statusGreen,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            if (isAuditioning) viewModel.stopAudition() else viewModel.auditionSampleDialogue()
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isAuditioning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = "真声试听",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Surface(
                     shape = CircleShape,
                     color = palette.card,
                     shadowElevation = if (palette.isDark) 0.dp else 1.dp,

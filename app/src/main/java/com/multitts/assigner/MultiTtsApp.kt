@@ -65,7 +65,9 @@ class MultiTtsApp : Application() {
     }
 
     val repository: AppRepository by lazy {
-        AppRepository(applicationContext, database, settingsStore, modelLifecycleManager, onlineEngineConfigStore)
+        AppRepository(applicationContext, database, settingsStore, modelLifecycleManager, onlineEngineConfigStore).apply {
+            proxySettingsProvider = { proxySettingsStore.currentSettings() }
+        }
     }
 
     val roleRegistry: RoleRegistry by lazy {
