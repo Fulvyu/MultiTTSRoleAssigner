@@ -14,7 +14,8 @@ object GlobalNameCleaner {
         var totalCount: Int,
         val contexts: MutableList<String>,
         var firstPos: Long = -1L,
-        var lastPos: Long = -1L
+        var lastPos: Long = -1L,
+        val aliases: MutableSet<String> = linkedSetOf()
     ) {
         fun recordPos(pos: Long) {
             if (pos < 0L) return
@@ -188,5 +189,40 @@ object GlobalNameCleaner {
             }
         }
         toRemove.forEach { statsMap.remove(it) }
+
+        // Pass 3：称谓别名自动归并至真实人名（如「张道长」->「张道流」、「王道士」->「王也」、「老王」->「王小明」）
+        if (statsMap.size >= 2) {
+            val inferer = ProfileInferer(auxModel)
+            val snapshots = statsMap.values.map { st ->
+                val prof = inferer.infer(st.name, st.contexts)
+                TitleAliasResolver.RoleSnapshot(
+                    name = st.name,
+                    gender = prof.gender,
+                    ageGroup = prof.ageGroup,
+                    dialogueCount = st.dialogueCount,
+                    totalCount = st.totalCount,
+                    contexts = st.contexts
+                )
+            }
+            val resolution = TitleAliasResolver.resolveAliases(snapshots, auxModel)
+            for ((aliasName, targetName) in resolution.autoMerges) {
+                val aliasStats = statsMap[aliasName] ?: continue
+                val targetStats = statsMap[targetName] ?: continue
+                targetStats.dialogueCount += aliasStats.dialogueCount
+                targetStats.totalCount += aliasStats.totalCount
+                targetStats.recordPos(aliasStats.firstPos)
+                targetStats.recordPos(aliasStats.lastPos)
+                targetStats.aliases.add(aliasName)
+                aliasStats.aliases.forEach { a ->
+                    if (a.isNotBlank() && a != targetName) targetStats.aliases.add(a)
+                }
+                for (ctx in aliasStats.contexts) {
+                    if (targetStats.contexts.size < 6 && ctx !in targetStats.contexts) {
+                        targetStats.contexts.add(ctx)
+                    }
+                }
+                statsMap.remove(aliasName)
+            }
+        }
     }
 }

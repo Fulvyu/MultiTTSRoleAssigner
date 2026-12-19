@@ -187,4 +187,66 @@ class NerAndScannerTest {
         assertEquals("KEEP", LocalLlamaServerBackend.parseNameVerificationReply("FIX:杨间", "杨间"))
         assertEquals("DROP", LocalLlamaServerBackend.parseNameVerificationReply("不是人名，建议删除", "冷笑道"))
     }
+
+    @Test
+    fun titleAliasResolverMergesZhangDaoZhangIntoZhangDaoLiuSafely() {
+        val aux = loadAuxModel()
+
+        // 1. 常规同姓唯一归并：张道长 -> 张道流，王道士 -> 王也，老李 -> 李追远
+        val map = linkedMapOf(
+            "张道流" to GlobalNameCleaner.CleanableStats("张道流", 18, 40, mutableListOf("张道流拂尘一摆：“无妨。”")),
+            "张道长" to GlobalNameCleaner.CleanableStats("张道长", 7, 15, mutableListOf("张道长笑道：“贫道先走一步。”")),
+            "王也" to GlobalNameCleaner.CleanableStats("王也", 12, 30, mutableListOf("王也打了个哈欠：“随缘吧。”")),
+            "王道士" to GlobalNameCleaner.CleanableStats("王道士", 4, 9, mutableListOf("王道士摆手道：“别问我。”")),
+            "张丽" to GlobalNameCleaner.CleanableStats("张丽", 9, 20, mutableListOf("张丽抿嘴笑道：“她先回去了。”"))
+        )
+        GlobalNameCleaner.clean(map, aux)
+
+        assertFalse("张道长应自动并入张道流", map.containsKey("张道长"))
+        assertEquals(25, map["张道流"]?.dialogueCount)
+        assertTrue("张道流别名应包含张道长", map["张道流"]?.aliases?.contains("张道长") == true)
+        assertFalse("王道士应自动并入王也", map.containsKey("王道士"))
+        assertEquals(16, map["王也"]?.dialogueCount)
+        assertTrue("王也别名应包含王道士", map["王也"]?.aliases?.contains("王道士") == true)
+        assertTrue("女角色张丽应完整保留不被误合并", map.containsKey("张丽"))
+
+        // 2. 同姓多人 + 同位语强证据：同时有张道流和张伟，但文中出现「张道流道长」-> 精准并入张道流
+        val multiWithEvidence = TitleAliasResolver.resolveAliases(
+            roles = listOf(
+                TitleAliasResolver.RoleSnapshot("张道长", Gender.MALE, AgeGroup.MATURE, 6, 12, listOf("张道长点点头")),
+                TitleAliasResolver.RoleSnapshot("张道流", Gender.MALE, AgeGroup.MATURE, 15, 30, listOf("众人纷纷向张道流道长行礼")),
+                TitleAliasResolver.RoleSnapshot("张伟", Gender.MALE, AgeGroup.YOUNG, 10, 20, listOf("张伟推开门"))
+            ),
+            auxModel = aux
+        )
+        assertEquals("张道流", multiWithEvidence.autoMerges["张道长"])
+
+        // 3. 同句互动一票否决：「张道长对张伟说」绝不合并
+        val mutualVeto = TitleAliasResolver.resolveAliases(
+            roles = listOf(
+                TitleAliasResolver.RoleSnapshot("张道长", Gender.MALE, AgeGroup.MATURE, 5, 10, listOf("张道长对张伟说道：“小心。”")),
+                TitleAliasResolver.RoleSnapshot("张伟", Gender.MALE, AgeGroup.YOUNG, 8, 15, listOf("张伟点头"))
+            ),
+            auxModel = aux
+        )
+        assertFalse("存在同句互动时绝不可合并", mutualVeto.autoMerges.containsKey("张道长"))
+
+        // 4. 同姓多人且无区分证据：规则层不盲猜，输出给端侧小模型裁决
+        val ambiguous = TitleAliasResolver.resolveAliases(
+            roles = listOf(
+                TitleAliasResolver.RoleSnapshot("张道长", Gender.MALE, AgeGroup.MATURE, 5, 10, listOf("张道长叹了口气")),
+                TitleAliasResolver.RoleSnapshot("张道流", Gender.MALE, AgeGroup.MATURE, 10, 20, listOf("张道流走了进来")),
+                TitleAliasResolver.RoleSnapshot("张伟", Gender.MALE, AgeGroup.YOUNG, 10, 20, listOf("张伟坐了下来"))
+            ),
+            auxModel = aux
+        )
+        assertFalse(ambiguous.autoMerges.containsKey("张道长"))
+        assertTrue(ambiguous.ambiguousCandidates["张道长"]?.containsAll(listOf("张道流", "张伟")) == true)
+
+        // 5. 小模型称谓裁决回复解析
+        val cands = listOf("张道流", "张伟")
+        assertEquals("张道流", LocalLlamaServerBackend.parseTitleAliasMatchReply("张道流", cands))
+        assertEquals("张道流", LocalLlamaServerBackend.parseTitleAliasMatchReply("1", cands))
+        assertEquals("NONE", LocalLlamaServerBackend.parseTitleAliasMatchReply("NONE", cands))
+    }
 }

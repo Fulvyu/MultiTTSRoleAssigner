@@ -363,7 +363,7 @@ class DialogueScanner(
             val profile = inferer.infer(st.name, st.contexts)
             RoleCandidate(
                 name = st.name,
-                aliases = emptyList(),
+                aliases = st.aliases.toList(),
                 dialogueCount = st.dialogueCount,
                 totalCount = maxOf(st.totalCount, st.dialogueCount),
                 gender = profile.gender,

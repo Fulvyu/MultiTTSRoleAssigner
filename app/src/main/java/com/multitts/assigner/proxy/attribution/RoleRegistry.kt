@@ -228,13 +228,23 @@ class RoleRegistry(
             )
         }
 
-        // 未收录的新角色：推断性别/年龄并自动挑音色
+        // 未收录的新角色：先检查能否与本书已有角色做双向「称谓 <-> 真名」自动同音色归并（如 张道长 <-> 张道流）
         val inferredGender = when {
             existing != null && existing.gender != Gender.UNKNOWN -> existing.gender
             genderHint != Gender.UNKNOWN -> genderHint
             else -> inferGender(canonical, hintContext)
         }
         val inferredAge = existing?.ageGroup?.takeIf { it != AgeGroup.UNKNOWN } ?: inferAge(canonical, hintContext)
+
+        tryUnifyTitleAliasLive(
+            bookGroup = bookGroup,
+            canonical = canonical,
+            inferredGender = inferredGender,
+            hintContext = hintContext,
+            groupMap = groupMap
+        )?.let { unified ->
+            return unified
+        }
 
         // 优先从用户已审核/手工分组的音色库中挑选同池未占用音色，避免把所有新角色一股脑塞进单个路人桶；
         // 仅当目标池已全部用完时，再回落复用通用路人桶或避开近场 5000 字已用音色进行复用。
@@ -299,6 +309,103 @@ class RoleRegistry(
             voiceDisplayName = newEntry.speakerName,
             gender = inferredGender
         )
+    }
+
+    /**
+     * 实时听书双向称谓归并：
+     * - 方向 1：新出现「张道长」，书内已有唯一性别兼容同姓真名「张道流」-> 归入「张道流」别名，直接沿用其音色；
+     * - 方向 2：新出现真名「张道流」，书内已有唯一性别兼容同姓动态称谓「张道长」-> 扶正「张道流」为主名并继承「张道长」音色，
+     *   避免听书中途音色突变，同时自动合并为同一角色。
+     */
+    private fun tryUnifyTitleAliasLive(
+        bookGroup: String,
+        canonical: String,
+        inferredGender: Gender,
+        hintContext: String,
+        groupMap: MutableMap<String, RoleEntry>
+    ): ResolvedVoice? {
+        if (canonical.startsWith("__") || groupMap.isEmpty()) return null
+        val contexts = if (hintContext.isNotBlank()) listOf(hintContext) else emptyList()
+
+        fun toEngineGender(g: Gender): com.multitts.assigner.data.model.Gender = when (g) {
+            Gender.MALE -> com.multitts.assigner.data.model.Gender.MALE
+            Gender.FEMALE -> com.multitts.assigner.data.model.Gender.FEMALE
+            Gender.UNKNOWN -> com.multitts.assigner.data.model.Gender.UNKNOWN
+        }
+
+        val parsedAlias = com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(canonical, modelData)
+        if (parsedAlias != null) {
+            val aliasEngGender = if (parsedAlias.expectedGender != com.multitts.assigner.data.model.Gender.UNKNOWN) {
+                parsedAlias.expectedGender
+            } else {
+                toEngineGender(inferredGender)
+            }
+            val matches = groupMap.values.filter { entry ->
+                entry.speakerId.isNotBlank() &&
+                    entry.name != canonical &&
+                    com.multitts.assigner.engine.TitleAliasResolver.isRealFullName(entry.name, modelData) &&
+                    com.multitts.assigner.engine.TitleAliasResolver.extractSurname(entry.name, modelData) == parsedAlias.surname &&
+                    com.multitts.assigner.engine.TitleAliasResolver.isGenderCompatible(aliasEngGender, toEngineGender(entry.gender)) &&
+                    !com.multitts.assigner.engine.TitleAliasResolver.hasMutualInteraction(canonical, entry.name, contexts)
+            }
+            val target = matches.singleOrNull() ?: return null
+            val mergedAliases = (target.aliases + canonical).distinct().filter { it != target.name }
+            val updated = target.copy(
+                aliases = mergedAliases,
+                dialogueCount = target.dialogueCount + 1
+            )
+            groupMap[target.name] = updated
+            rebuildAliasIndex(bookGroup)
+            onRolePersisted?.invoke(updated)
+            val v = findVoice(updated.speakerId)
+            return ResolvedVoice(
+                speakerKey = updated.name,
+                displayName = updated.name,
+                voiceId = v?.id ?: updated.speakerId,
+                voiceCode = v?.effectiveVoiceKey() ?: updated.speakerId,
+                voiceDisplayName = updated.speakerName.ifBlank { v?.speakerName ?: updated.speakerId },
+                gender = updated.gender
+            )
+        }
+
+        if (com.multitts.assigner.engine.TitleAliasResolver.isRealFullName(canonical, modelData)) {
+            val surname = com.multitts.assigner.engine.TitleAliasResolver.extractSurname(canonical, modelData) ?: return null
+            val fullEngGender = toEngineGender(inferredGender)
+            val aliasMatches = groupMap.values.filter { entry ->
+                entry.speakerId.isNotBlank() &&
+                    entry.isDynamic &&
+                    !entry.isLocked &&
+                    entry.name != canonical &&
+                    com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(entry.name, modelData)?.let { p ->
+                        val aliasG = if (p.expectedGender != com.multitts.assigner.data.model.Gender.UNKNOWN) p.expectedGender else toEngineGender(entry.gender)
+                        p.surname == surname &&
+                            com.multitts.assigner.engine.TitleAliasResolver.isGenderCompatible(aliasG, fullEngGender)
+                    } == true &&
+                    !com.multitts.assigner.engine.TitleAliasResolver.hasMutualInteraction(entry.name, canonical, contexts)
+            }
+            val aliasEntry = aliasMatches.singleOrNull() ?: return null
+            groupMap.remove(aliasEntry.name)
+            val mergedAliases = (aliasEntry.aliases + aliasEntry.name).distinct().filter { it != canonical }
+            val promoted = aliasEntry.copy(
+                name = canonical,
+                aliases = mergedAliases,
+                gender = if (inferredGender != Gender.UNKNOWN) inferredGender else aliasEntry.gender,
+                dialogueCount = aliasEntry.dialogueCount + 1
+            )
+            groupMap[canonical] = promoted
+            rebuildAliasIndex(bookGroup)
+            onRolePersisted?.invoke(promoted)
+            val v = findVoice(promoted.speakerId)
+            return ResolvedVoice(
+                speakerKey = promoted.name,
+                displayName = promoted.name,
+                voiceId = v?.id ?: promoted.speakerId,
+                voiceCode = v?.effectiveVoiceKey() ?: promoted.speakerId,
+                voiceDisplayName = promoted.speakerName.ifBlank { v?.speakerName ?: promoted.speakerId },
+                gender = promoted.gender
+            )
+        }
+        return null
     }
 
     private fun findImportedPasserbyBucket(

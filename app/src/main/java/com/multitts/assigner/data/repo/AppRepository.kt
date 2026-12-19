@@ -828,8 +828,57 @@ class AppRepository(
                 mergeIntoMap(cleanedName, r)
             }
 
-            // 第二步：若本地小模型就绪，对疑似吞字/低频候选名做二次复核
+            // 第一步半：称谓别名自动归并（如「张道长」->「张道流」、「王道士」->「王也」、「老王」->「王小明」）
+            onProgress?.invoke("正在归并同姓称谓与真实人名...")
+            val aliasResolution = com.multitts.assigner.engine.TitleAliasResolver.resolveAliases(
+                roles = byName.values.map { r ->
+                    com.multitts.assigner.engine.TitleAliasResolver.RoleSnapshot(
+                        name = r.name,
+                        gender = r.gender,
+                        ageGroup = r.ageGroup,
+                        dialogueCount = r.dialogueCount,
+                        totalCount = r.totalCount,
+                        contexts = r.sampleContexts
+                    )
+                },
+                auxModel = nerModel
+            )
+            for ((aliasName, targetName) in aliasResolution.autoMerges) {
+                val aliasRole = byName[aliasName] ?: continue
+                if (aliasRole.isLocked) continue
+                if (byName.containsKey(targetName)) {
+                    byName.remove(aliasName)
+                    mergeIntoMap(targetName, aliasRole)
+                    mergedOrFixed++
+                }
+            }
+
+            // 第二步：若本地小模型就绪，先裁决同姓多候选称谓，再对疑似吞字/低频候选名做二次复核
             if (smallModelReady && llmBackend != null) {
+                // 2A. 裁决同姓多候选称谓（如书中同时有「张道流」「张伟」，由小模型判断「张道长」归属谁）
+                val ambiguousList = aliasResolution.ambiguousCandidates.entries
+                    .filter { (alias, _) -> byName[alias]?.isLocked == false }
+                    .take(20)
+                ambiguousList.forEachIndexed { idx, (aliasName, candNames) ->
+                    val aliasRole = byName[aliasName] ?: return@forEachIndexed
+                    val validCands = candNames.mapNotNull { cn -> byName[cn]?.let { cn to it.sampleContexts } }
+                    if (validCands.isEmpty()) return@forEachIndexed
+                    onProgress?.invoke("小模型归并称谓 (${idx + 1}/${ambiguousList.size})：$aliasName")
+                    val matched = runCatching {
+                        llmBackend.matchTitleAliasToFullName(
+                            aliasName = aliasName,
+                            aliasContexts = aliasRole.sampleContexts,
+                            candidates = validCands
+                        )
+                    }.getOrNull()
+                    if (!matched.isNullOrBlank() && byName.containsKey(matched) && matched != aliasName) {
+                        byName.remove(aliasName)
+                        mergeIntoMap(matched, aliasRole)
+                        mergedOrFixed++
+                    }
+                }
+
+                // 2B. 对剩余疑似吞字/低频候选名做二次核验（KEEP/DROP/FIX）
                 val snapshot = byName.values.sortedByDescending { it.dialogueCount }
                 val topRoster = snapshot.take(25).map { it.name }
                 val suspicious = snapshot.filter { r ->

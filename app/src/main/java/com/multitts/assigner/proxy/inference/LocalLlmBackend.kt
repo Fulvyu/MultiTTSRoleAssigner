@@ -47,6 +47,16 @@ interface LocalLlmBackend {
         knownRoster: List<String>
     ): String? = null
 
+    /**
+     * 称谓别名归并裁决（当书中存在多个同姓真名时，判断如“张道长”是否与某候选真名如“张道流”为同一人）。
+     * @return 命中的候选真名，若不是同一人或无法确定则返回 null。
+     */
+    suspend fun matchTitleAliasToFullName(
+        aliasName: String,
+        aliasContexts: List<String>,
+        candidates: List<Pair<String, List<String>>>
+    ): String? = null
+
     suspend fun probeReady(): Boolean
     fun release()
 }
@@ -275,6 +285,54 @@ class LocalLlamaServerBackend(
         parseNameVerificationReply(rawText, cleanName)
     }
 
+    override suspend fun matchTitleAliasToFullName(
+        aliasName: String,
+        aliasContexts: List<String>,
+        candidates: List<Pair<String, List<String>>>
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanAlias = aliasName.trim()
+        if (cleanAlias.isEmpty() || candidates.isEmpty()) return@withContext null
+        val candidateNames = candidates.map { it.first }
+        val prompt = buildTitleAliasMatchPrompt(cleanAlias, aliasContexts, candidates)
+
+        // 1. 优先进程内 JNI
+        if (ggufModelPath.isNotBlank() && LlamaNativeBridge.tryLoadLibrary() && ensureNativeInit()) {
+            val out = runCatching {
+                LlamaNativeBridge.nativeCompleteConstrained(nativeHandle, prompt, "", 16)
+            }.getOrNull()
+            val parsed = parseTitleAliasMatchReply(out, candidateNames)
+            if (parsed != null) return@withContext parsed.takeIf { it != "NONE" }
+        }
+
+        // 2. 本机回环 llama-server /completion
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return@withContext null
+
+        val bodyObj = buildJsonObject {
+            put("prompt", prompt)
+            put("n_predict", 16)
+            put("temperature", 0.0)
+            put("cache_prompt", true)
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder()
+            .url("$base/completion")
+            .post(bodyObj.toString().toRequestBody(mediaType))
+            .build()
+
+        val rawText = runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val respStr = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(respStr).jsonObject
+                obj["content"]?.jsonPrimitive?.content
+                    ?: obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            }
+        }.getOrNull() ?: return@withContext null
+
+        parseTitleAliasMatchReply(rawText, candidateNames)?.takeIf { it != "NONE" }
+    }
+
     override fun release() {
         if (nativeHandle != 0L) {
             runCatching { LlamaNativeBridge.nativeFreeModel(nativeHandle) }
@@ -348,6 +406,46 @@ class LocalLlamaServerBackend(
             }
             if (line.contains("不是人名") || line.contains("非人名") || line.contains("建议删除")) {
                 return "DROP"
+            }
+            return null
+        }
+
+        internal fun buildTitleAliasMatchPrompt(
+            aliasName: String,
+            aliasContexts: List<String>,
+            candidates: List<Pair<String, List<String>>>
+        ): String {
+            val sb = StringBuilder()
+            sb.append("你是中文小说人物同指判定助手。请判断称谓「").append(aliasName).append("」是否与下方某个真实人名是同一人。\n")
+            if (aliasContexts.isNotEmpty()) {
+                sb.append("「").append(aliasName).append("」例句：")
+                    .append(aliasContexts.take(2).joinToString(" | ") { it.take(70) }).append("\n")
+            }
+            sb.append("候选真实人名：\n")
+            candidates.forEachIndexed { idx, (name, ctxs) ->
+                sb.append("${idx + 1}. $name")
+                if (ctxs.isNotEmpty()) {
+                    sb.append("（例句：").append(ctxs.first().take(60)).append("）")
+                }
+                sb.append("\n")
+            }
+            sb.append("若确定是同一人，只输出对应人名或编号；若不是同一人或不确定，只输出 NONE：\n结果：")
+            return sb.toString()
+        }
+
+        internal fun parseTitleAliasMatchReply(raw: String?, candidateNames: List<String>): String? {
+            val line = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+            val upper = line.uppercase()
+            if (upper.startsWith("NONE") || line.contains("不确定") || line.contains("不是同一人") || line.contains("无匹配")) {
+                return "NONE"
+            }
+            // 直接命中候选人名
+            candidateNames.firstOrNull { line.contains(it) }?.let { return it }
+            // 命中编号 1..N
+            val digit = line.firstOrNull { it in '1'..'9' }
+            if (digit != null) {
+                val idx = digit - '1'
+                if (idx in candidateNames.indices) return candidateNames[idx]
             }
             return null
         }
