@@ -258,64 +258,66 @@ fun ProxyHomeScreen(
             }
         }
 
-        // 紧凑型「后台保活与权限」入口栏（电池优化、通知保活、阻止休眠）
-        BentoCard(
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-            onClick = { showKeepAliveDialog = true }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        // 紧凑型「后台保活与权限」入口栏（电池优化、通知保活、阻止休眠）；全部激活后自动隐藏，权限被回收时自动重现
+        if (!keepAliveReady) {
+            BentoCard(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                onClick = { showKeepAliveDialog = true }
             ) {
                 Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.NotificationsActive,
-                        contentDescription = "后台保活",
-                        tint = if (keepAliveReady) palette.statusGreen else Color(0xFFE67E22),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NotificationsActive,
+                            contentDescription = "后台保活",
+                            tint = Color(0xFFE67E22),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "后台保活与权限",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                BentoMiniTag(
+                                    "待配置防杀",
+                                    Color(0xFFFFF3E0),
+                                    Color(0xFFE67E22)
+                                )
+                            }
                             Text(
-                                text = "后台保活与权限",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary
-                            )
-                            BentoMiniTag(
-                                if (keepAliveReady) "已进通知栏" else "待配置防杀",
-                                if (keepAliveReady) palette.statusGreenBg else Color(0xFFFFF3E0),
-                                if (keepAliveReady) palette.statusGreen else Color(0xFFE67E22)
+                                text = buildString {
+                                    append(if (hasNotificationPermission && settings.notificationKeepAlive) "通知保活已开" else "通知栏未开启")
+                                    append(" · ")
+                                    append(if (isIgnoringBatteryOpt) "电池无限制" else "电池优化未关")
+                                    if (settings.preventCpuSleep) append(" · 防休眠已开")
+                                },
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Text(
-                            text = buildString {
-                                append(if (hasNotificationPermission && settings.notificationKeepAlive) "通知保活已开" else "通知栏未开启")
-                                append(" · ")
-                                append(if (isIgnoringBatteryOpt) "电池无限制" else "电池优化未关")
-                                if (settings.preventCpuSleep) append(" · 防休眠已开")
-                            },
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "配置保活权限",
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = "配置保活权限",
-                    tint = palette.textSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
             }
         }
 
