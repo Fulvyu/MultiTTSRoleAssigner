@@ -119,7 +119,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun minimizeScanToBackground() {
         _scanMinimizedToBackground.value = true
-        _toastEvent.tryEmit("已切入后台低占用扫描，可在通知栏查看进度")
+        val stage = _scanProgress.value?.stage.orEmpty()
+        val msg = if (stage.contains("复核")) {
+            "小模型复核已切入后台运行，可在通知栏查看进度"
+        } else {
+            "已切入后台低占用扫描，可在通知栏查看进度"
+        }
+        _toastEvent.tryEmit(msg)
     }
 
     fun restoreScanDialog() {
@@ -291,24 +297,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun runSmallModelVerifyForCurrentBook() {
-        val bookId = _selectedBookId.value ?: return
+    fun updateBookSourceUri(bookId: Long, uri: Uri) {
         viewModelScope.launch {
-            _llmProgress.value = "正在执行吞字净化与小模型二次复核..."
-            val res = repo.verifyBookRolesWithSmallModel(bookId, autoModeOnlyIfModelReady = false) { msg ->
-                _llmProgress.value = msg
+            repo.updateBookSourceUri(bookId, uri.toString())
+            _toastEvent.tryEmit("已关联原书文件，小模型现在可直接回读对应章节")
+        }
+    }
+
+    fun runSmallModelVerifyForCurrentBook(
+        options: com.multitts.assigner.engine.SmallModelVerifyOptions = com.multitts.assigner.engine.SmallModelVerifyOptions()
+    ) {
+        val bookId = _selectedBookId.value ?: return
+        if (_scanProgress.value != null) {
+            _scanMinimizedToBackground.value = false
+            _toastEvent.tryEmit("已有后台扫描或复核任务运行中")
+            return
+        }
+        viewModelScope.launch {
+            cancelScanFlag.set(false)
+            _scanMinimizedToBackground.value = false
+            lastNotificationUpdateMs = 0L
+            lastNotificationStage = ""
+            BookScanForegroundService.onStopRequested = { stopBookScan() }
+
+            val notifTitle = books.value.firstOrNull { it.id == bookId }?.title ?: "当前书籍"
+            val initProgress = ScanProgress("小模型章节复核", 0.02f, "正在准备端侧小模型与原文章节...", canStopEarly = true)
+            _scanProgress.value = initProgress
+            updateScanNotificationThrottled(notifTitle, initProgress, force = true)
+
+            val res = try {
+                repo.verifyBookRolesWithSmallModel(
+                    bookId = bookId,
+                    options = options,
+                    autoModeOnlyIfModelReady = false,
+                    isCancelled = { cancelScanFlag.get() }
+                ) { p ->
+                    _scanProgress.value = p
+                    updateScanNotificationThrottled(notifTitle, p)
+                }
+            } finally {
+                BookScanForegroundService.onStopRequested = null
+                BookScanForegroundService.stop(app)
+                _scanProgress.value = null
+                _scanMinimizedToBackground.value = false
             }
-            _llmProgress.value = null
+
             res.onSuccess { r ->
-                val engineNote = if (r.usedLocalSmallModel) "（已联动端侧小模型）" else "（未检测到运行中的端侧小模型，已执行规则深度净化）"
-                val msg = if (r.mergedOrFixedCount == 0 && r.droppedCount == 0) {
-                    "二次复核完成：未发现吞字或误判角色$engineNote"
+                val engineNote = if (r.usedLocalSmallModel) {
+                    if (r.chaptersReadCount > 0) "（已回读 ${r.chaptersReadCount} 章）" else "（已联动端侧小模型）"
                 } else {
-                    "二次复核完成：修正/合并 ${r.mergedOrFixedCount} 个、剔除 ${r.droppedCount} 个误判$engineNote"
+                    "（未检测到端侧小模型，已执行规则深度净化）"
+                }
+                val prefix = if (r.stoppedEarly) "已停止并保留结果" else "章节复核完成"
+                val parts = buildList {
+                    if (r.mergedOrFixedCount > 0) add("修正/合并 ${r.mergedOrFixedCount} 个")
+                    if (r.droppedCount > 0) add("剔除 ${r.droppedCount} 个误判")
+                    if (r.profileAdjustedCount > 0) add("性别/年龄纠偏 ${r.profileAdjustedCount} 个")
+                }
+                val msg = if (parts.isEmpty()) {
+                    "$prefix：未发现需要调整的角色$engineNote"
+                } else {
+                    "$prefix：${parts.joinToString("、")}$engineNote"
                 }
                 _toastEvent.tryEmit(msg)
             }.onFailure { err ->
-                _toastEvent.tryEmit("二次复核失败：${err.message ?: "未知错误"}")
+                _toastEvent.tryEmit("章节复核失败：${err.message ?: "未知错误"}")
             }
         }
     }

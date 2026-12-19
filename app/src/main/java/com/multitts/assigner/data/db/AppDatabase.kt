@@ -178,7 +178,7 @@ interface BlacklistDao {
         EngineStateEntity::class,
         BlacklistWordEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -226,6 +226,12 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE voices ADD COLUMN isUserRegrouped INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE voices ADD COLUMN sourceRelativePath TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE voices ADD COLUMN discoveredAtMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN sourceUri TEXT NOT NULL DEFAULT ''")
             }
         }
     }

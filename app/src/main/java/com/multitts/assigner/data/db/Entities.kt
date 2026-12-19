@@ -34,7 +34,8 @@ data class BookProjectEntity(
     val updatedAt: Long = System.currentTimeMillis(),
     val legadoBookUrl: String = "",
     val legadoLastChapterIndex: Int = -1,
-    val legadoScannedChapters: Int = 0
+    val legadoScannedChapters: Int = 0,
+    val sourceUri: String = ""
 )
 
 @Entity(

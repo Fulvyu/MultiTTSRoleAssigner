@@ -169,11 +169,29 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.OpenDocument()
                 ) { uri ->
                     if (uri != null) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
                         val targetId = pendingIncrementalBookId
                         pendingIncrementalBookId = null
                         pendingScanChoice = uri to targetId
                     } else {
                         pendingIncrementalBookId = null
+                    }
+                }
+
+                // 为旧书补选并持久关联原书文件（供小模型回读原文章节）
+                var pendingRelinkBookId by remember { mutableStateOf<Long?>(null) }
+                val relinkBookSourceLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    val targetId = pendingRelinkBookId
+                    pendingRelinkBookId = null
+                    if (uri != null && targetId != null) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        viewModel.updateBookSourceUri(targetId, uri)
                     }
                 }
 
@@ -278,8 +296,18 @@ class MainActivity : ComponentActivity() {
                                 onUpdateVoiceSourceScope = { scope ->
                                     viewModel.updateVoiceSourceScope(scope, reassignActive = true)
                                 },
-                                onRunSmallModelVerify = { viewModel.runSmallModelVerifyForCurrentBook() },
-                    onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
+                                onRunSmallModelVerify = { options ->
+                                    viewModel.runSmallModelVerifyForCurrentBook(options)
+                                },
+                                onRelinkBookSource = {
+                                    pendingRelinkBookId = activeBook.id
+                                    relinkBookSourceLauncher.launch(
+                                        arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
+                                    )
+                                },
+                                backgroundTaskProgress = if (scanMinimizedToBackground) scanProgress else null,
+                                onRestoreBackgroundTask = { viewModel.restoreScanDialog() },
+                                onRunLlmRefine = { viewModel.runLlmRefineForCurrentBook() },
                                 onIncrementalUpdate = {
                                     pendingIncrementalBookId = activeBook.id
                                     openBookLauncher.launch(

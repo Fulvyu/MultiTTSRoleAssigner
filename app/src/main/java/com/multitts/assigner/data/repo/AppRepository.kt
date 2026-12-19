@@ -253,7 +253,8 @@ class AppRepository(
                             totalChars = totalChars,
                             roleCount = finalRoles.count { !it.isHidden },
                             assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
-                            updatedAt = now
+                            updatedAt = now,
+                            sourceUri = uri.toString()
                         )
                     )
                     existingBook.id
@@ -271,7 +272,8 @@ class AppRepository(
                             roleCount = finalRoles.count { !it.isHidden },
                             assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
                             createdAt = now,
-                            updatedAt = now
+                            updatedAt = now,
+                            sourceUri = uri.toString()
                         )
                     )
                 }
@@ -284,9 +286,11 @@ class AppRepository(
                 runCatching {
                     verifyBookRolesWithSmallModel(
                         bookId = bookId,
-                        autoModeOnlyIfModelReady = true
-                    ) { msg ->
-                        onProgress(ScanProgress("小模型二次复核", 0.96f, msg))
+                        autoModeOnlyIfModelReady = true,
+                        preExtractedParagraphFile = tmpFile,
+                        isCancelled = isCancelled
+                    ) { p ->
+                        onProgress(ScanProgress("小模型章节复核", 0.96f, p.detail, canStopEarly = true))
                     }
                 }
 
@@ -598,9 +602,11 @@ class AppRepository(
                 runCatching {
                     verifyBookRolesWithSmallModel(
                         bookId = bookId,
-                        autoModeOnlyIfModelReady = true
-                    ) { msg ->
-                        onProgress(ScanProgress("小模型复核人名", 0.98f, msg))
+                        autoModeOnlyIfModelReady = true,
+                        preExtractedParagraphFile = tmpFile,
+                        isCancelled = isCancelled
+                    ) { p ->
+                        onProgress(ScanProgress("小模型章节复核", 0.98f, p.detail, canStopEarly = true))
                     }
                 }
 
@@ -740,31 +746,44 @@ class AppRepository(
         }
     }
 
+    suspend fun updateBookSourceUri(bookId: Long, sourceUri: String) = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: return@withContext
+        db.bookDao().update(book.copy(sourceUri = sourceUri, updatedAt = System.currentTimeMillis()))
+    }
+
     data class SmallModelVerifyResult(
         val mergedOrFixedCount: Int,
         val droppedCount: Int,
+        val profileAdjustedCount: Int = 0,
+        val chaptersReadCount: Int = 0,
         val usedLocalSmallModel: Boolean,
-        val remainingActiveCount: Int
+        val remainingActiveCount: Int,
+        val stoppedEarly: Boolean = false
     )
 
     /**
-     * 规则净化 + 端侧小模型(GGUF/本地LLM)人名二次复核：
-     *   1. 先用 GlobalNameCleaner 剥离“杨间道/王小明说”等说话动词吞字，自动合并进主名；
-     *   2. 若本地已部署且运行了端侧小模型（GGUF JNI 或本机 llama-server），再对剩余疑似吞字/低频角色逐条做二次核验（KEEP/DROP/FIX）；
-     *   3. autoModeOnlyIfModelReady=true 用于全书扫描后静默触发，未配置小模型时立即跳过不阻塞。
+     * 规则净化 + 端侧小模型(内置 llama.cpp / 本机 llama-server)回读原文章节综合复核：
+     *   1. 规则层先剥离吞字（如“杨间道”->“杨间”）并自动归并高置信度同姓称谓；
+     *   2. 若端侧小模型就绪，自动回到原书文件或 Legado 对应章节读取剧情上下文（支持智能窗口 / 整章分段通读）；
+     *   3. 综合完成：吞字/非人名净化、称谓-真名归并、角色性别/年龄段纠偏，并支持后台进度通知与中途停止保留结果。
      */
     suspend fun verifyBookRolesWithSmallModel(
         bookId: Long,
+        options: com.multitts.assigner.engine.SmallModelVerifyOptions = com.multitts.assigner.engine.SmallModelVerifyOptions(),
         autoModeOnlyIfModelReady: Boolean = false,
-        onProgress: ((String) -> Unit)? = null
+        preExtractedParagraphFile: File? = null,
+        isCancelled: () -> Boolean = { false },
+        onProgress: ((ScanProgress) -> Unit)? = null
     ): Result<SmallModelVerifyResult> = withContext(Dispatchers.IO) {
         runCatching {
+            val book = db.bookDao().getById(bookId)
             val allRoles = db.roleDao().getByBook(bookId).map { it.toDomain() }
             val activeRoles = allRoles.filter { !it.isHidden }
             if (activeRoles.isEmpty()) {
-                return@runCatching SmallModelVerifyResult(0, 0, false, 0)
+                return@runCatching SmallModelVerifyResult(0, 0, 0, 0, false, 0, false)
             }
 
+            onProgress?.invoke(ScanProgress("小模型章节复核", 0.03f, "正在检测并加载端侧小模型...", canStopEarly = true))
             val proxySettings = proxySettingsProvider?.invoke() ?: ProxySettings()
             val hasSmallModelConfig = proxySettings.ggufModelPath.isNotBlank() ||
                 proxySettings.localLlmEndpoint.isNotBlank()
@@ -776,16 +795,18 @@ class AppRepository(
             } else false
 
             if (autoModeOnlyIfModelReady && !smallModelReady) {
-                return@runCatching SmallModelVerifyResult(0, 0, false, activeRoles.size)
+                return@runCatching SmallModelVerifyResult(0, 0, 0, 0, false, activeRoles.size, false)
             }
 
             val nerModel = getNerModel()
             val compoundSet = nerModel.compoundSurnames.toSet()
 
             // 第一步：规则层即时剥离吞字（如“杨间道” -> “杨间”）
-            onProgress?.invoke("正在执行吞字规则深度净化...")
+            onProgress?.invoke(ScanProgress("小模型章节复核", 0.08f, "正在执行吞字规则深度净化...", canStopEarly = true))
             var mergedOrFixed = 0
             var dropped = 0
+            var profileAdjusted = 0
+            var chaptersReadCount = 0
             val byName = LinkedHashMap<String, RoleItem>()
             val hiddenRoles = allRoles.filter { it.isHidden }.toMutableList()
 
@@ -818,10 +839,14 @@ class AppRepository(
             }
 
             for (r in activeRoles) {
-                val cleanedName = com.multitts.assigner.engine.GlobalNameCleaner.stripTrailingSpeechVerb(
-                    rawName = r.name,
-                    compoundSurnames = compoundSet
-                )
+                val cleanedName = if (options.checkNamePurify) {
+                    com.multitts.assigner.engine.GlobalNameCleaner.stripTrailingSpeechVerb(
+                        rawName = r.name,
+                        compoundSurnames = compoundSet
+                    )
+                } else {
+                    r.name
+                }
                 if (cleanedName != r.name) {
                     mergedOrFixed++
                 }
@@ -829,94 +854,323 @@ class AppRepository(
             }
 
             // 第一步半：称谓别名自动归并（如「张道长」->「张道流」、「王道士」->「王也」、「老王」->「王小明」）
-            onProgress?.invoke("正在归并同姓称谓与真实人名...")
-            val aliasResolution = com.multitts.assigner.engine.TitleAliasResolver.resolveAliases(
-                roles = byName.values.map { r ->
-                    com.multitts.assigner.engine.TitleAliasResolver.RoleSnapshot(
-                        name = r.name,
-                        gender = r.gender,
-                        ageGroup = r.ageGroup,
-                        dialogueCount = r.dialogueCount,
-                        totalCount = r.totalCount,
-                        contexts = r.sampleContexts
-                    )
-                },
-                auxModel = nerModel
-            )
-            for ((aliasName, targetName) in aliasResolution.autoMerges) {
-                val aliasRole = byName[aliasName] ?: continue
-                if (aliasRole.isLocked) continue
-                if (byName.containsKey(targetName)) {
-                    byName.remove(aliasName)
-                    mergeIntoMap(targetName, aliasRole)
-                    mergedOrFixed++
-                }
-            }
-
-            // 第二步：若本地小模型就绪，先裁决同姓多候选称谓，再对疑似吞字/低频候选名做二次复核
-            if (smallModelReady && llmBackend != null) {
-                // 2A. 裁决同姓多候选称谓（如书中同时有「张道流」「张伟」，由小模型判断「张道长」归属谁）
-                val ambiguousList = aliasResolution.ambiguousCandidates.entries
-                    .filter { (alias, _) -> byName[alias]?.isLocked == false }
-                    .take(20)
-                ambiguousList.forEachIndexed { idx, (aliasName, candNames) ->
-                    val aliasRole = byName[aliasName] ?: return@forEachIndexed
-                    val validCands = candNames.mapNotNull { cn -> byName[cn]?.let { cn to it.sampleContexts } }
-                    if (validCands.isEmpty()) return@forEachIndexed
-                    onProgress?.invoke("小模型归并称谓 (${idx + 1}/${ambiguousList.size})：$aliasName")
-                    val matched = runCatching {
-                        llmBackend.matchTitleAliasToFullName(
-                            aliasName = aliasName,
-                            aliasContexts = aliasRole.sampleContexts,
-                            candidates = validCands
+            val aliasResolution = if (options.checkTitleAliasMerge) {
+                onProgress?.invoke(ScanProgress("小模型章节复核", 0.12f, "正在归并同姓称谓与真实人名...", canStopEarly = true))
+                val res = com.multitts.assigner.engine.TitleAliasResolver.resolveAliases(
+                    roles = byName.values.map { r ->
+                        com.multitts.assigner.engine.TitleAliasResolver.RoleSnapshot(
+                            name = r.name,
+                            gender = r.gender,
+                            ageGroup = r.ageGroup,
+                            dialogueCount = r.dialogueCount,
+                            totalCount = r.totalCount,
+                            contexts = r.sampleContexts
                         )
-                    }.getOrNull()
-                    if (!matched.isNullOrBlank() && byName.containsKey(matched) && matched != aliasName) {
+                    },
+                    auxModel = nerModel
+                )
+                for ((aliasName, targetName) in res.autoMerges) {
+                    val aliasRole = byName[aliasName] ?: continue
+                    if (aliasRole.isLocked) continue
+                    if (byName.containsKey(targetName)) {
                         byName.remove(aliasName)
-                        mergeIntoMap(matched, aliasRole)
+                        mergeIntoMap(targetName, aliasRole)
                         mergedOrFixed++
                     }
                 }
+                res
+            } else {
+                com.multitts.assigner.engine.TitleAliasResolver.ResolutionResult(emptyMap(), emptyMap())
+            }
 
-                // 2B. 对剩余疑似吞字/低频候选名做二次核验（KEEP/DROP/FIX）
-                val snapshot = byName.values.sortedByDescending { it.dialogueCount }
-                val topRoster = snapshot.take(25).map { it.name }
-                val suspicious = snapshot.filter { r ->
-                    !r.isLocked && com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
-                        name = r.name,
-                        dialogueCount = r.dialogueCount
+            // 第二步：若端侧小模型就绪，准备原文章节定位器（本地 SAF 原书 / 刚提取的临时文件 / Legado 在线拉取）
+            var tempChapterFile: File? = null
+            try {
+                if (smallModelReady && llmBackend != null && !isCancelled()) {
+                    var fileIndex: com.multitts.assigner.engine.ParagraphFileChapterIndex? = null
+                    var legadoChapters: List<LegadoChapterInfo> = emptyList()
+                    val appSettings = settingsStore.settings.value
+                    val legadoConfig = LegadoConfig(
+                        mode = appSettings.legadoMode,
+                        customPackage = appSettings.legadoCustomPackage,
+                        httpBaseUrl = appSettings.legadoHttpBaseUrl
                     )
-                }.take(40)
+                    val legadoCache = object : LinkedHashMap<Int, List<String>>(16, 0.75f, true) {
+                        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<String>>?): Boolean = size > 16
+                    }
 
-                suspicious.forEachIndexed { idx, role ->
-                    onProgress?.invoke("小模型二次复核 (${idx + 1}/${suspicious.size})：${role.name}")
-                    val verdict = runCatching {
-                        llmBackend.verifyCharacterName(
-                            candidateName = role.name,
-                            contexts = role.sampleContexts,
-                            knownRoster = topRoster
-                        )
-                    }.getOrNull()
-                    when {
-                        verdict == "DROP" -> {
-                            byName.remove(role.name)
-                            hiddenRoles.add(role.copy(isHidden = true, speakerId = null, speakerName = null))
-                            dropped++
+                    if (preExtractedParagraphFile != null && preExtractedParagraphFile.exists()) {
+                        onProgress?.invoke(ScanProgress("小模型章节复核", 0.16f, "正在建立原文章节索引...", canStopEarly = true))
+                        fileIndex = runCatching {
+                            com.multitts.assigner.engine.BookChapterLocator.indexParagraphFile(preExtractedParagraphFile)
+                        }.getOrNull()
+                    } else if (book != null && book.sourceUri.isNotBlank()) {
+                        onProgress?.invoke(ScanProgress("小模型章节复核", 0.16f, "正在读取原书文件并建立章节索引...", canStopEarly = true))
+                        val uri = runCatching { Uri.parse(book.sourceUri) }.getOrNull()
+                        if (uri != null) {
+                            val extracted = File.createTempFile("verify_chap_", ".txt", context.cacheDir)
+                            val ok = runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    extracted.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                                        TextExtractor.extract(book.fileName, stream) { para ->
+                                            writer.write(para)
+                                            writer.newLine()
+                                        }
+                                    }
+                                    true
+                                } ?: false
+                            }.getOrDefault(false)
+                            if (ok && extracted.length() > 0L) {
+                                tempChapterFile = extracted
+                                fileIndex = runCatching {
+                                    com.multitts.assigner.engine.BookChapterLocator.indexParagraphFile(extracted)
+                                }.getOrNull()
+                            } else {
+                                extracted.delete()
+                            }
                         }
-                        verdict != null && verdict.startsWith("FIX:") -> {
-                            val fixed = verdict.removePrefix("FIX:").trim()
-                            if (fixed.length in 2..6 && fixed != role.name) {
-                                byName.remove(role.name)
-                                mergeIntoMap(fixed, role)
+                    } else if (book != null && book.legadoBookUrl.isNotBlank()) {
+                        onProgress?.invoke(ScanProgress("小模型章节复核", 0.16f, "正在连接阅读获取章节目录...", canStopEarly = true))
+                        val listRes = runCatching {
+                            LegadoClient.fetchChapterList(context, legadoConfig, book.legadoBookUrl, null)
+                        }.getOrNull()
+                        if (listRes != null && listRes.isSuccess) {
+                            legadoChapters = listRes.getOrThrow().filter { !it.isVolume }
+                        }
+                    }
+
+                    fun fetchLegadoChapterParagraphs(chapterIdx: Int): List<String>? {
+                        legadoCache[chapterIdx]?.let { return it }
+                        if (book == null || chapterIdx !in legadoChapters.indices) return null
+                        val ch = legadoChapters[chapterIdx]
+                        val res = runCatching {
+                            LegadoClient.fetchChapterContent(
+                                context = context,
+                                config = legadoConfig,
+                                bookUrl = book.legadoBookUrl,
+                                chapterIndex = ch.index,
+                                resolvedAuthority = null
+                            )
+                        }.getOrNull() ?: return null
+                        if (res.isFailure) return null
+                        val paras = LegadoClient.splitContentToParagraphs(res.getOrThrow())
+                        if (paras.isNotEmpty()) legadoCache[chapterIdx] = paras
+                        return paras.takeIf { it.isNotEmpty() }
+                    }
+
+                    fun locateChapterForRole(role: RoleItem): Pair<com.multitts.assigner.engine.LocatedChapter, Boolean> {
+                        // 1. 本地 TXT/EPUB 章节索引命中
+                        fileIndex?.locateChapterForRole(
+                            roleName = role.name,
+                            firstPos = role.firstPos,
+                            lastPos = role.lastPos
+                        )?.let { return it to true }
+
+                        // 2. Legado 在线拉取对应章节
+                        if (book != null && legadoChapters.isNotEmpty()) {
+                            val totalChars = book.totalChars.coerceAtLeast(1L)
+                            val scannedCount = book.legadoScannedChapters.takeIf { it > 0 } ?: legadoChapters.size
+                            val effectiveLimit = minOf(scannedCount, legadoChapters.size)
+                            val estIdx = if (role.firstPos >= 0L) {
+                                ((role.firstPos.toDouble() / totalChars.toDouble()) * effectiveLimit).toInt()
+                                    .coerceIn(0, effectiveLimit - 1)
+                            } else {
+                                0
+                            }
+                            val probeOrder = listOf(estIdx, estIdx - 1, estIdx + 1, estIdx - 2, estIdx + 2)
+                                .filter { it in 0 until effectiveLimit }
+                                .distinct()
+                            var fallbackParas: Pair<String, List<String>>? = null
+                            for (cIdx in probeOrder) {
+                                if (isCancelled()) break
+                                val paras = fetchLegadoChapterParagraphs(cIdx) ?: continue
+                                val title = legadoChapters[cIdx].title
+                                if (fallbackParas == null) fallbackParas = title to paras
+                                if (paras.any { it.contains(role.name) }) {
+                                    return com.multitts.assigner.engine.BookChapterLocator.buildLocatedChapter(
+                                        chapterTitle = title,
+                                        paragraphs = paras,
+                                        roleName = role.name
+                                    ) to true
+                                }
+                            }
+                            fallbackParas?.let { (title, paras) ->
+                                return com.multitts.assigner.engine.BookChapterLocator.buildLocatedChapter(
+                                    chapterTitle = title,
+                                    paragraphs = paras,
+                                    roleName = role.name
+                                ) to true
+                            }
+                        }
+
+                        // 3. 回退到已保存例句片段
+                        val fallbackText = role.sampleContexts.joinToString("\n")
+                        return com.multitts.assigner.engine.LocatedChapter(
+                            chapterTitle = "已保存例句片段",
+                            fullText = fallbackText,
+                            focusedWindow = fallbackText
+                        ) to false
+                    }
+
+                    val snapshot = byName.values.sortedByDescending { it.dialogueCount }
+                    val topRoster = snapshot.take(25).map { it.name }
+                    val unlockedSnapshot = snapshot.filter { !it.isLocked }
+                    val tier1Names = unlockedSnapshot.filterIndexed { idx, r ->
+                        idx < 10 ||
+                            r.gender == Gender.UNKNOWN ||
+                            aliasResolution.ambiguousCandidates.containsKey(r.name) ||
+                            com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(r.name, nerModel) != null ||
+                            com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
+                                name = r.name,
+                                dialogueCount = r.dialogueCount
+                            )
+                    }.map { it.name }.toSet()
+
+                    val targetRoles = when (options.scope) {
+                        com.multitts.assigner.engine.VerifyScope.ALL_UNLOCKED -> unlockedSnapshot
+                        com.multitts.assigner.engine.VerifyScope.SUSPICIOUS_AND_ALIASES -> {
+                            unlockedSnapshot.filter { r ->
+                                aliasResolution.ambiguousCandidates.containsKey(r.name) ||
+                                    com.multitts.assigner.engine.TitleAliasResolver.parseTitleAlias(r.name, nerModel) != null ||
+                                    com.multitts.assigner.engine.GlobalNameCleaner.isSuspiciousNameForSmallModel(
+                                        name = r.name,
+                                        dialogueCount = r.dialogueCount
+                                    )
+                            }.take(60)
+                        }
+                        com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE -> {
+                            // Tier 1（核心/疑似/称谓/未知性别）优先，Tier 2（其余未锁定角色）按对白频次排队由 AI 动态决定是否继续扩查
+                            val tier1 = unlockedSnapshot.filter { it.name in tier1Names }
+                            val tier2 = unlockedSnapshot.filter { it.name !in tier1Names }
+                            tier1 + tier2
+                        }
+                    }
+
+                    val tier1Size = if (options.scope == com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE) {
+                        tier1Names.size
+                    } else {
+                        targetRoles.size
+                    }
+                    var cleanStreakInAdaptiveTail = 0
+                    var adaptiveTailExpanded = false
+
+                    for (idx in targetRoles.indices) {
+                        if (isCancelled()) break
+                        val roleSnapshot = targetRoles[idx]
+                        // AI 自适应扩查早停策略：Tier 1 查完后，若全无异常则直接收尾；若发现过异常则自动进入 Tier 2 扩查，直至连续 6 个角色均无异常自动收尾
+                        if (options.scope == com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE && idx >= tier1Size) {
+                            val totalChangesSoFar = mergedOrFixed + dropped + profileAdjusted
+                            if (totalChangesSoFar == 0) break
+                            if (cleanStreakInAdaptiveTail >= 6) break
+                            adaptiveTailExpanded = true
+                        }
+                        val currentRole = byName[roleSnapshot.name] ?: continue
+                        if (currentRole.isLocked) continue
+
+                        val progressRatio = 0.20f + 0.75f * ((idx + 1).toFloat() / targetRoles.size.coerceAtLeast(1))
+                        val (locatedChapter, isRealChapter) = locateChapterForRole(currentRole)
+                        if (isCancelled()) break
+                        if (isRealChapter) chaptersReadCount++
+
+                        val modeTag = when {
+                            options.readMode == com.multitts.assigner.engine.ChapterReadMode.FULL_CHAPTER -> "整章"
+                            adaptiveTailExpanded -> "AI扩查"
+                            else -> "自适应窗口"
+                        }
+                        onProgress?.invoke(
+                            ScanProgress(
+                                stage = "小模型章节复核",
+                                progress = progressRatio,
+                                detail = "(${idx + 1}/${targetRoles.size}) [$modeTag] 阅读《${locatedChapter.chapterTitle}》判断「${currentRole.name}」",
+                                discoveredRoles = mergedOrFixed + dropped + profileAdjusted,
+                                canStopEarly = true
+                            )
+                        )
+
+                        val titleCands = aliasResolution.ambiguousCandidates[currentRole.name].orEmpty()
+                            .filter { byName.containsKey(it) && it != currentRole.name }
+
+                        val verdict = runCatching {
+                            llmBackend.auditRoleInChapter(
+                                roleName = currentRole.name,
+                                chapter = locatedChapter,
+                                knownRoster = topRoster,
+                                titleCandidates = titleCands,
+                                options = options
+                            )
+                        }.getOrNull() ?: continue
+
+                        val changesBefore = mergedOrFixed + dropped + profileAdjusted
+
+                        // 1. 吞字/非人名净化
+                        if (options.checkNamePurify && verdict.nameAction == "DROP") {
+                            byName.remove(currentRole.name)
+                            hiddenRoles.add(currentRole.copy(isHidden = true, speakerId = null, speakerName = null))
+                            dropped++
+                            cleanStreakInAdaptiveTail = 0
+                            continue
+                        }
+
+                        var activeKey = currentRole.name
+                        if (options.checkNamePurify && verdict.nameAction.startsWith("FIX:")) {
+                            val fixed = verdict.nameAction.removePrefix("FIX:").trim()
+                            if (fixed.length in 2..6 && fixed != currentRole.name) {
+                                byName.remove(currentRole.name)
+                                mergeIntoMap(fixed, currentRole)
+                                activeKey = fixed
                                 mergedOrFixed++
+                            }
+                        }
+
+                        // 2. 称谓-真名归并
+                        val mergeTarget = verdict.mergeTarget
+                        if (options.checkTitleAliasMerge &&
+                            !mergeTarget.isNullOrBlank() &&
+                            mergeTarget != activeKey &&
+                            byName.containsKey(mergeTarget)
+                        ) {
+                            val toMerge = byName.remove(activeKey)
+                            if (toMerge != null) {
+                                mergeIntoMap(mergeTarget, toMerge)
+                                activeKey = mergeTarget
+                                mergedOrFixed++
+                            }
+                        }
+
+                        // 3. 性别与年龄段纠偏
+                        if (options.checkGenderAndAge) {
+                            val latest = byName[activeKey]
+                            if (latest != null && !latest.isLocked) {
+                                val nextGender = verdict.gender ?: latest.gender
+                                val nextAge = verdict.ageGroup ?: latest.ageGroup
+                                if (nextGender != latest.gender || nextAge != latest.ageGroup) {
+                                    byName[activeKey] = latest.copy(
+                                        gender = nextGender,
+                                        ageGroup = nextAge,
+                                        speakerId = null,
+                                        speakerName = null
+                                    )
+                                    profileAdjusted++
+                                }
+                            }
+                        }
+
+                        val changesAfter = mergedOrFixed + dropped + profileAdjusted
+                        if (idx >= tier1Size) {
+                            if (changesAfter > changesBefore) {
+                                cleanStreakInAdaptiveTail = 0
+                            } else {
+                                cleanStreakInAdaptiveTail++
                             }
                         }
                     }
                 }
+            } finally {
+                tempChapterFile?.delete()
             }
 
-            if (mergedOrFixed > 0 || dropped > 0) {
-                val book = db.bookDao().getById(bookId)
+            if (mergedOrFixed > 0 || dropped > 0 || profileAdjusted > 0) {
+                onProgress?.invoke(ScanProgress("小模型章节复核", 0.97f, "正在保存复核结果并重配音色...", canStopEarly = false))
                 val settings = settingsStore.settings.value
                 val combined = byName.values.toList() + hiddenRoles
                 val assignResult = runAssignmentInternal(combined, buildOptionsForBook(book, settings))
@@ -931,8 +1185,11 @@ class AppRepository(
             SmallModelVerifyResult(
                 mergedOrFixedCount = mergedOrFixed,
                 droppedCount = dropped,
+                profileAdjustedCount = profileAdjusted,
+                chaptersReadCount = chaptersReadCount,
                 usedLocalSmallModel = smallModelReady,
-                remainingActiveCount = byName.size
+                remainingActiveCount = byName.size,
+                stoppedEarly = isCancelled()
             )
         }
     }

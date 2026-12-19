@@ -18,8 +18,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
@@ -39,10 +41,15 @@ import androidx.compose.material.icons.filled.Update
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -119,7 +126,10 @@ fun RolesScreen(
     onShareZip: () -> Unit,
     onReassign: () -> Unit,
     onUpdateVoiceSourceScope: (VoiceSourceScope) -> Unit = {},
-    onRunSmallModelVerify: () -> Unit = {},
+    onRunSmallModelVerify: (com.multitts.assigner.engine.SmallModelVerifyOptions) -> Unit = {},
+    onRelinkBookSource: () -> Unit = {},
+    backgroundTaskProgress: com.multitts.assigner.data.model.ScanProgress? = null,
+    onRestoreBackgroundTask: () -> Unit = {},
     onRunLlmRefine: () -> Unit,
     onIncrementalUpdate: () -> Unit,
     onUpdateBookOptions: (
@@ -143,6 +153,7 @@ fun RolesScreen(
     var pickingVoiceRole by remember { mutableStateOf<RoleItem?>(null) }
     var mergingSourceRole by remember { mutableStateOf<RoleItem?>(null) }
     var showNoKeyHint by remember { mutableStateOf(false) }
+    var showSmallModelVerifyDialog by remember { mutableStateOf(false) }
     var showRecycleSlider by remember { mutableStateOf(false) }
     var draftGapWan by remember(recycleSafeGapChars) {
         mutableFloatStateOf((recycleSafeGapChars / 10_000).coerceIn(1, 50).toFloat())
@@ -289,11 +300,55 @@ fun RolesScreen(
                     ActionPill(
                         icon = Icons.Default.FactCheck,
                         label = "小模型复核",
-                        onClick = onRunSmallModelVerify
+                        onClick = { showSmallModelVerifyDialog = true }
                     )
                 }
                 item {
                     ActionPill(icon = Icons.Default.Update, label = "追更增量", onClick = onIncrementalUpdate)
+                }
+            }
+
+            if (backgroundTaskProgress != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                BentoCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onRestoreBackgroundTask() },
+                    cornerRadius = 16.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${backgroundTaskProgress.stage}（后台运行中）",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                        Text(
+                            text = "点击展开",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = { backgroundTaskProgress.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accent,
+                        trackColor = palette.accentSoft
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = backgroundTaskProgress.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -678,6 +733,211 @@ fun RolesScreen(
                 }
             },
             confirmButton = {}
+        )
+    }
+
+    if (showSmallModelVerifyDialog) {
+        var readMode by remember { mutableStateOf(com.multitts.assigner.engine.ChapterReadMode.SMART_WINDOW) }
+        var verifyScope by remember { mutableStateOf(com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE) }
+        var checkNamePurify by remember { mutableStateOf(true) }
+        var checkTitleAlias by remember { mutableStateOf(true) }
+        var checkGenderAge by remember { mutableStateOf(true) }
+        val hasLocalSource = book.sourceUri.isNotBlank()
+        val hasLegadoSource = book.legadoBookUrl.isNotBlank()
+
+        AlertDialog(
+            onDismissRequest = { showSmallModelVerifyDialog = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    "端侧小模型章节复核",
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. 原书正文关联状态
+                    BentoNestedTile(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 14.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = when {
+                                        hasLocalSource -> "已关联原书文件，可回读对应章节"
+                                        hasLegadoSource -> "已关联阅读书籍，将直连拉取原章"
+                                        else -> "未关联原书文件（旧书）"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (hasLocalSource || hasLegadoSource) palette.accent else palette.danger
+                                )
+                            }
+                            if (!hasLegadoSource) {
+                                Text(
+                                    text = if (hasLocalSource) {
+                                        "来源：${book.fileName}"
+                                    } else {
+                                        "补选一次原 TXT/EPUB 后，小模型即可回到定位章节通读剧情；也可直接用已存例句继续。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary
+                                )
+                                TextButton(
+                                    onClick = onRelinkBookSource,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasLocalSource) "更换原书文件" else "补选原书文件（推荐）",
+                                        color = palette.accent,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. 章节阅读粒度
+                    Text(
+                        text = "章节阅读粒度",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.textSecondary
+                    )
+                    com.multitts.assigner.engine.ChapterReadMode.entries.forEach { mode ->
+                        BentoNestedTile(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 14.dp,
+                            onClick = { readMode = mode }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = readMode == mode,
+                                    onClick = { readMode = mode },
+                                    colors = RadioButtonDefaults.colors(selectedColor = palette.accent)
+                                )
+                                Column {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        text = mode.desc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 复核范围
+                    Text(
+                        text = "复核角色范围",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.textSecondary
+                    )
+                    BentoSegmentedBar(
+                        items = com.multitts.assigner.engine.VerifyScope.entries,
+                        selected = verifyScope,
+                        labelProvider = { it.label },
+                        onSelect = { verifyScope = it }
+                    )
+
+                    // 4. 复核项目勾选
+                    Text(
+                        text = "复核判断项目",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.textSecondary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { checkNamePurify = !checkNamePurify },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checkNamePurify,
+                                onCheckedChange = { checkNamePurify = it },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text("吞字与非人名净化（如「杨间道」→「杨间」）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { checkTitleAlias = !checkTitleAlias },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checkTitleAlias,
+                                onCheckedChange = { checkTitleAlias = it },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text("称谓与真实人名归并（如「张道长」=「张道流」）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { checkGenderAge = !checkGenderAge },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checkGenderAge,
+                                onCheckedChange = { checkGenderAge = it },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text("结合章节描写纠偏性别与年龄段（优化音色）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = checkNamePurify || checkTitleAlias || checkGenderAge,
+                    onClick = {
+                        showSmallModelVerifyDialog = false
+                        onRunSmallModelVerify(
+                            com.multitts.assigner.engine.SmallModelVerifyOptions(
+                                readMode = readMode,
+                                scope = verifyScope,
+                                checkNamePurify = checkNamePurify,
+                                checkTitleAliasMerge = checkTitleAlias,
+                                checkGenderAndAge = checkGenderAge
+                            )
+                        )
+                    }
+                ) {
+                    Text("开始章节复核", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSmallModelVerifyDialog = false }) {
+                    Text("取消")
+                }
+            }
         )
     }
 

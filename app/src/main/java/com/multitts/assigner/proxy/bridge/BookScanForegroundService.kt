@@ -123,7 +123,7 @@ class BookScanForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openPending)
-            .addAction(0, "停止扫描", stopPending)
+            .addAction(0, "停止并保留", stopPending)
             .build()
     }
 

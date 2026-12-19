@@ -1,5 +1,11 @@
 package com.multitts.assigner.proxy.inference
 
+import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.engine.BookChapterLocator
+import com.multitts.assigner.engine.ChapterReadMode
+import com.multitts.assigner.engine.LocatedChapter
+import com.multitts.assigner.engine.SmallModelVerifyOptions
 import dev.ffmpegkit.llama.Llama
 import dev.ffmpegkit.llama.LlamaConfig
 import dev.ffmpegkit.llama.LlamaModel
@@ -24,6 +30,17 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+
+/**
+ * 端侧小模型回读原文章节后给出的综合人物体检裁决。
+ */
+data class ChapterRoleAuditVerdict(
+    val nameAction: String = "KEEP", // "KEEP" | "DROP" | "FIX:<真实人名>"
+    val mergeTarget: String? = null, // 若与已知真名为同一人，返回目标人名
+    val gender: Gender? = null,      // MALE / FEMALE / null(不改)
+    val ageGroup: AgeGroup? = null,  // CHILD / YOUNG / MATURE / ELDER / null(不改)
+    val needMoreContext: Boolean = false // AI 判断当前片段线索不足，请求自动扩大到整章
+)
 
 /**
  * 增强档端侧小参数 LLM 封闭单选后端接口。
@@ -62,6 +79,17 @@ interface LocalLlmBackend {
         aliasContexts: List<String>,
         candidates: List<Pair<String, List<String>>>
     ): String? = null
+
+    /**
+     * 回到定位到的原文章节进行通读与综合判断（吞字净化 + 称谓真名归并 + 性别/年龄段纠偏）。
+     */
+    suspend fun auditRoleInChapter(
+        roleName: String,
+        chapter: LocatedChapter,
+        knownRoster: List<String>,
+        titleCandidates: List<String>,
+        options: SmallModelVerifyOptions
+    ): ChapterRoleAuditVerdict? = null
 
     suspend fun probeReady(): Boolean
     fun isModelLoadedInMemory(): Boolean = false
@@ -334,6 +362,145 @@ class LocalLlamaServerBackend(
         parseTitleAliasMatchReply(rawText, candidateNames)?.takeIf { it != "NONE" }
     }
 
+    override suspend fun auditRoleInChapter(
+        roleName: String,
+        chapter: LocatedChapter,
+        knownRoster: List<String>,
+        titleCandidates: List<String>,
+        options: SmallModelVerifyOptions
+    ): ChapterRoleAuditVerdict? = withContext(Dispatchers.IO) {
+        val cleanName = roleName.trim()
+        if (cleanName.isEmpty()) return@withContext null
+
+        suspend fun runFullChapterPass(): ChapterRoleAuditVerdict? {
+            val chunks = BookChapterLocator.chunkFullChapter(
+                fullText = chapter.fullText,
+                chunkSize = 1500,
+                overlap = 160,
+                maxChunks = 4
+            )
+            val clueNotes = mutableListOf<String>()
+            chunks.forEachIndexed { idx, chunk ->
+                val cluePrompt = buildChapterChunkCluePrompt(cleanName, chapter.chapterTitle, idx + 1, chunks.size, chunk)
+                val note = runSingleCompletion(
+                    systemPrompt = "你是中文小说人物线索提取器，用一句话总结该段中关于目标人物的真名、称谓、性别与年龄线索，无则输出NONE。",
+                    userPrompt = cluePrompt,
+                    maxTokens = 48,
+                    callTimeoutMs = 20_000L
+                )?.trim()
+                if (!note.isNullOrBlank() && !note.uppercase().startsWith("NONE")) {
+                    clueNotes.add("第${idx + 1}段线索：${note.take(80)}")
+                }
+            }
+            val sb = StringBuilder()
+            if (clueNotes.isNotEmpty()) {
+                sb.append("【整章分段通读线索】\n")
+                clueNotes.forEach { sb.append(it).append('\n') }
+                sb.append("\n【角色核心原文片段】\n")
+            }
+            sb.append(chapter.focusedWindow.take(1100))
+            val prompt = buildChapterRoleAuditPrompt(
+                roleName = cleanName,
+                chapterTitle = chapter.chapterTitle,
+                excerpt = sb.toString(),
+                knownRoster = knownRoster,
+                titleCandidates = titleCandidates,
+                options = options,
+                allowRequestMore = false
+            )
+            val raw = runSingleCompletion(
+                systemPrompt = "你是中文小说配音人物校对助手。严格按要求的键值行输出，不要多余解释。",
+                userPrompt = prompt,
+                maxTokens = 56,
+                callTimeoutMs = 25_000L
+            ) ?: return null
+            return parseChapterRoleAuditReply(
+                raw = raw,
+                originalName = cleanName,
+                knownRoster = knownRoster,
+                titleCandidates = titleCandidates,
+                options = options
+            )
+        }
+
+        if (options.readMode == ChapterReadMode.FULL_CHAPTER && chapter.fullText.length > 1800) {
+            return@withContext runFullChapterPass()
+        }
+
+        val canExpandToFull = chapter.fullText.length > chapter.focusedWindow.length + 300
+        val prompt = buildChapterRoleAuditPrompt(
+            roleName = cleanName,
+            chapterTitle = chapter.chapterTitle,
+            excerpt = chapter.focusedWindow.take(1700),
+            knownRoster = knownRoster,
+            titleCandidates = titleCandidates,
+            options = options,
+            allowRequestMore = canExpandToFull
+        )
+        val raw = runSingleCompletion(
+            systemPrompt = "你是中文小说配音人物校对助手。严格按要求的键值行输出，不要多余解释。",
+            userPrompt = prompt,
+            maxTokens = 56,
+            callTimeoutMs = 25_000L
+        ) ?: return@withContext null
+
+        val firstVerdict = parseChapterRoleAuditReply(
+            raw = raw,
+            originalName = cleanName,
+            knownRoster = knownRoster,
+            titleCandidates = titleCandidates,
+            options = options
+        ) ?: return@withContext null
+
+        // 若 AI 主动判断当前片段线索不足（MORE: YES），自动扩大到整章分段通读
+        if (firstVerdict.needMoreContext && canExpandToFull) {
+            return@withContext runFullChapterPass() ?: firstVerdict
+        }
+        firstVerdict
+    }
+
+    private suspend fun runSingleCompletion(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        callTimeoutMs: Long
+    ): String? {
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val out = completeEmbedded(
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                maxTokens = maxTokens,
+                callTimeoutMs = callTimeoutMs
+            )
+            if (out != null) return out
+        }
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return null
+        val bodyObj = buildJsonObject {
+            put("prompt", "$systemPrompt\n$userPrompt")
+            put("n_predict", maxTokens)
+            put("temperature", 0.0)
+            put("cache_prompt", true)
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder()
+            .url("$base/completion")
+            .post(bodyObj.toString().toRequestBody(mediaType))
+            .build()
+        return runCatching {
+            val extendedClient = client.newBuilder()
+                .readTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            extendedClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val respStr = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(respStr).jsonObject
+                obj["content"]?.jsonPrimitive?.content
+                    ?: obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            }
+        }.getOrNull()
+    }
+
     override fun release() {
         val model = embeddedModel
         embeddedModel = null
@@ -357,7 +524,7 @@ class LocalLlamaServerBackend(
                 Llama.loadModel(
                     modelPath = file.absolutePath,
                     config = LlamaConfig(
-                        contextSize = 1024,
+                        contextSize = 2048,
                         threads = threads,
                         temperature = 0.0f
                     )
@@ -504,6 +671,153 @@ class LocalLlamaServerBackend(
             val idx = digit - '0'
             if (idx <= 0 || idx > candidates.size) return null
             return candidates[idx - 1].first
+        }
+
+        internal fun buildChapterChunkCluePrompt(
+            roleName: String,
+            chapterTitle: String,
+            chunkIndex: Int,
+            totalChunks: Int,
+            chunkText: String
+        ): String {
+            return buildString(chunkText.length + 180) {
+                append("章节：《").append(chapterTitle).append("》（第").append(chunkIndex).append('/').append(totalChunks).append("段）\n")
+                append("目标候选人物：「").append(roleName).append("」\n")
+                append("正文：\n").append(chunkText).append("\n")
+                append("请用一句简短中文概括本段中关于「").append(roleName).append("」的真实姓名、称谓关系、性别或年龄线索；若未出现或无线索则输出 NONE：\n线索：")
+            }
+        }
+
+        internal fun buildChapterRoleAuditPrompt(
+            roleName: String,
+            chapterTitle: String,
+            excerpt: String,
+            knownRoster: List<String>,
+            titleCandidates: List<String>,
+            options: SmallModelVerifyOptions,
+            allowRequestMore: Boolean = false
+        ): String {
+            val sb = StringBuilder(excerpt.length + 480)
+            sb.append("请阅读以下小说章节片段，对候选人物「").append(roleName).append("」做综合校对。\n")
+            sb.append("章节：《").append(chapterTitle).append("》\n")
+            if (knownRoster.isNotEmpty()) {
+                sb.append("本书主要角色：").append(knownRoster.take(20).joinToString("、")).append('\n')
+            }
+            if (options.checkTitleAliasMerge && titleCandidates.isNotEmpty()) {
+                sb.append("可能为同一人的候选真名：").append(titleCandidates.take(8).joinToString("、")).append('\n')
+            }
+            sb.append("章节正文：\n").append(excerpt).append("\n\n")
+            sb.append("请严格按以下格式逐行输出（不要写任何解释）：\n")
+            if (options.checkNamePurify) {
+                sb.append("NAME: KEEP 或 DROP 或 FIX:真实人名（若误吞末尾动词如杨间道则输出 FIX:杨间；若非人名输出 DROP）\n")
+            }
+            if (options.checkTitleAliasMerge) {
+                sb.append("MERGE: 对应真名 或 NONE（若「").append(roleName).append("」与上述某角色是同一人，如张道长=张道流，输出该真名）\n")
+            }
+            if (options.checkGenderAndAge) {
+                sb.append("GENDER: MALE 或 FEMALE 或 UNKNOWN\n")
+                sb.append("AGE: CHILD 或 YOUNG 或 MATURE 或 ELDER 或 UNKNOWN\n")
+            }
+            if (allowRequestMore) {
+                sb.append("MORE: YES 或 NO（若当前片段线索不足以确定归并或性别，输出 YES 自动扩读整章）\n")
+            }
+            sb.append("结果：\n")
+            return sb.toString()
+        }
+
+        internal fun parseChapterRoleAuditReply(
+            raw: String?,
+            originalName: String,
+            knownRoster: List<String>,
+            titleCandidates: List<String>,
+            options: SmallModelVerifyOptions
+        ): ChapterRoleAuditVerdict? {
+            if (raw.isNullOrBlank()) return null
+            var nameAction = "KEEP"
+            var mergeTarget: String? = null
+            var gender: Gender? = null
+            var ageGroup: AgeGroup? = null
+            var needMoreContext = false
+            var parsedAny = false
+
+            val allowedMergePool = (titleCandidates + knownRoster).filter { it != originalName }.toSet()
+
+            for (rawLine in raw.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val upper = line.uppercase()
+                val sepIdx = line.indexOfFirst { it == ':' || it == '：' }
+                val valuePart = if (sepIdx >= 0) line.substring(sepIdx + 1).trim() else ""
+
+                when {
+                    options.checkNamePurify && (upper.startsWith("NAME:") || upper.startsWith("NAME：")) -> {
+                        parsedAny = true
+                        val parsedName = parseNameVerificationReply(valuePart, originalName)
+                        if (parsedName != null) nameAction = parsedName
+                    }
+                    options.checkTitleAliasMerge && (upper.startsWith("MERGE:") || upper.startsWith("MERGE：")) -> {
+                        parsedAny = true
+                        val valStr = valuePart
+                        val valUpper = valStr.uppercase()
+                        if (!valUpper.startsWith("NONE") && valStr != "无" && valStr != "否") {
+                            val hit = allowedMergePool.firstOrNull { valStr == it || valStr.contains(it) }
+                            if (hit != null) {
+                                mergeTarget = hit
+                            } else {
+                                val cleaned = valStr.replace(Regex("""[^\u4E00-\u9FFFa-zA-Z0-9·]"""), "").trim()
+                                if (cleaned.length in 2..5 && cleaned != originalName && cleaned in allowedMergePool) {
+                                    mergeTarget = cleaned
+                                }
+                            }
+                        }
+                    }
+                    options.checkGenderAndAge && (upper.startsWith("GENDER:") || upper.startsWith("GENDER：")) -> {
+                        parsedAny = true
+                        val valStr = valuePart
+                        val valUpper = valStr.uppercase()
+                        gender = when {
+                            valUpper.startsWith("MALE") || valStr.contains("男") -> Gender.MALE
+                            valUpper.startsWith("FEMALE") || valStr.contains("女") -> Gender.FEMALE
+                            else -> null
+                        }
+                    }
+                    options.checkGenderAndAge && (upper.startsWith("AGE:") || upper.startsWith("AGE：")) -> {
+                        parsedAny = true
+                        val valStr = valuePart
+                        val valUpper = valStr.uppercase()
+                        ageGroup = when {
+                            valUpper.startsWith("CHILD") || valStr.contains("儿童") || valStr.contains("小孩") || valStr.contains("幼童") -> AgeGroup.CHILD
+                            valUpper.startsWith("YOUNG") || valStr.contains("少年") || valStr.contains("青年") || valStr.contains("少女") -> AgeGroup.YOUNG
+                            valUpper.startsWith("MATURE") || valUpper.startsWith("MIDDLE") || valStr.contains("中年") || valStr.contains("大叔") || valStr.contains("熟女") -> AgeGroup.MATURE
+                            valUpper.startsWith("ELDER") || valStr.contains("老年") || valStr.contains("老人") || valStr.contains("老者") || valStr.contains("老妇") -> AgeGroup.ELDER
+                            else -> null
+                        }
+                    }
+                    upper.startsWith("MORE:") || upper.startsWith("MORE：") -> {
+                        parsedAny = true
+                        val valUpper = valuePart.uppercase()
+                        needMoreContext = valUpper.startsWith("YES") || valuePart.contains("是") || valuePart.contains("需要")
+                    }
+                }
+            }
+
+            // 容错回退：若模型未带 KEY 前缀但直接输出了 KEEP/DROP/FIX:...
+            if (!parsedAny && options.checkNamePurify) {
+                val fallback = parseNameVerificationReply(raw, originalName)
+                if (fallback != null) {
+                    nameAction = fallback
+                    parsedAny = true
+                }
+            }
+
+            if (!parsedAny) return null
+            return ChapterRoleAuditVerdict(
+                nameAction = nameAction,
+                mergeTarget = mergeTarget,
+                gender = gender,
+                ageGroup = ageGroup,
+                needMoreContext = needMoreContext
+            )
         }
 
         private fun isLoopbackUrl(url: String): Boolean {

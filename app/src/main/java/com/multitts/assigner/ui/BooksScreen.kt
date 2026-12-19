@@ -630,15 +630,24 @@ fun ScanProgressDialog(
                 )
                 if (scanProgress.discoveredRoles > 0) {
                     Spacer(modifier = Modifier.height(6.dp))
+                    val badgeLabel = if (scanProgress.stage.contains("复核")) {
+                        "已累计修正/优化 ${scanProgress.discoveredRoles} 项"
+                    } else {
+                        "已累计发现 ${scanProgress.discoveredRoles} 个候选人物"
+                    }
                     StatusTagChip(
-                        text = "已累计发现 ${scanProgress.discoveredRoles} 个候选人物",
+                        text = badgeLabel,
                         containerColor = palette.accentSoft,
                         textColor = palette.accent
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "已开启低优先级低占用扫描，可切至后台并在通知栏查看实时进度",
+                    text = if (scanProgress.stage.contains("复核")) {
+                        "可点击「后台运行」切入通知栏继续复核，随时停止并保留已完成结果"
+                    } else {
+                        "已开启低优先级低占用扫描，可切至后台并在通知栏查看实时进度"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textSecondary
                 )
