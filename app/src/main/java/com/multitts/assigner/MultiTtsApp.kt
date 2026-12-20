@@ -131,8 +131,23 @@ class MultiTtsApp : Application() {
         )
     }
 
+    val chapterAudioPreloader: com.multitts.assigner.proxy.bridge.ChapterAudioPreloader by lazy {
+        com.multitts.assigner.proxy.bridge.ChapterAudioPreloader(
+            context = applicationContext,
+            db = database,
+            coordinator = coordinator,
+            downstream = downstreamClient,
+            settingsProvider = { proxySettingsStore.currentSettings() }
+        )
+    }
+
     val httpServer: LegadoHttpTtsServer by lazy {
-        LegadoHttpTtsServer(coordinator, downstreamClient, diagnostics) { proxySettingsStore.currentSettings() }
+        LegadoHttpTtsServer(
+            coordinator = coordinator,
+            downstream = downstreamClient,
+            diagnostics = diagnostics,
+            audioPreloader = chapterAudioPreloader
+        ) { proxySettingsStore.currentSettings() }
     }
 
     val proxyBridgeSync: ProxyBridgeSync by lazy {

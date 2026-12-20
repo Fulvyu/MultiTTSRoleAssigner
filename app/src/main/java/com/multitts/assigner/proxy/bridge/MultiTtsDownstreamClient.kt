@@ -382,7 +382,8 @@ class MultiTtsDownstreamClient(
             } else {
                 injected.annotatedText
             }
-            val globalSpeed = (speed * settings.globalVoiceSpeed).toInt().coerceIn(20, 200)
+            // 完全以本软件设置的语速为准（忽略阅读 App 的语速滑块，50 = 1.0x）
+            val globalSpeed = (50f * settings.globalVoiceSpeed).toInt().coerceIn(25, 100)
             val outcome = synthesizeMarkupPassthroughOnNarrator(
                 annotatedText = speechPayload,
                 injectedTags = injected.injectedTags,
@@ -431,7 +432,8 @@ class MultiTtsDownstreamClient(
             val isNar = dec.segment.type == SegmentType.NARRATION
             val onlineVoice = isDecisionOnline(dec, roleRegistry)
             val (segSpeedMul, segPitch, segVolume) = resolveSegmentAudioTuning(dec, settings, roleRegistry)
-            val effectiveSegSpeed = (speed * segSpeedMul).toInt().coerceIn(20, 200)
+            // 完全以本软件全局 × 单音色语速为准（忽略阅读 App 的语速滑块，50 = 1.0x）
+            val effectiveSegSpeed = (50f * segSpeedMul).toInt().coerceIn(25, 100)
             var outcome: SynthesisOutcome? = null
 
             if (onlineVoice && onlineTtsClient != null) {
@@ -547,7 +549,17 @@ class MultiTtsDownstreamClient(
         val hasOnlineVoice = decisions.any {
             it.segment.type != SegmentType.SOUND_EFFECT && isDecisionOnline(it, roleRegistry)
         }
-        return if (hasOnlineVoice) {
+        val hasPerVoiceTuning = decisions.any { dec ->
+            if (dec.segment.type == SegmentType.SOUND_EFFECT) return@any false
+            val v = roleRegistry?.findVoice(dec.assignedVoiceId)
+                ?: dec.assignedVoiceCode.takeIf { it.isNotBlank() }?.let { roleRegistry?.findVoice(it) }
+            v != null && (
+                kotlin.math.abs(v.speed - 1.0f) >= 0.01f ||
+                    kotlin.math.abs(v.pitch - 1.0f) >= 0.01f ||
+                    kotlin.math.abs(v.volume - 1.0f) >= 0.01f
+                )
+        }
+        return if (hasOnlineVoice || hasPerVoiceTuning) {
             BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING
         } else {
             BatchRoutingPlan.WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH
@@ -581,9 +593,9 @@ class MultiTtsDownstreamClient(
     ): Triple<Float, Float, Float> {
         val voice = roleRegistry?.findVoice(dec.assignedVoiceId)
             ?: dec.assignedVoiceCode.takeIf { it.isNotBlank() }?.let { roleRegistry?.findVoice(it) }
-        val speedMul = (settings.globalVoiceSpeed * (voice?.speed ?: 1.0f)).coerceIn(0.4f, 2.5f)
+        val speedMul = (settings.globalVoiceSpeed * (voice?.speed ?: 1.0f)).coerceIn(0.5f, 2.0f)
         val pitchMul = (settings.globalVoicePitch * (voice?.pitch ?: 1.0f)).coerceIn(0.5f, 2.0f)
-        val volumeMul = (settings.globalVoiceVolume * (voice?.volume ?: 1.0f)).coerceIn(0.2f, 1.5f)
+        val volumeMul = (settings.globalVoiceVolume * (voice?.volume ?: 1.0f)).coerceIn(0.2f, 2.0f)
         return Triple(speedMul, pitchMul, volumeMul)
     }
 
@@ -716,11 +728,12 @@ class MultiTtsDownstreamClient(
             (settings.useDownstreamForwarder && !isNarration)
         if (shouldTryForwarder) {
             val forwarderKeys = buildForwarderVoiceCandidates(voiceId, voiceCode, voiceDisplayName)
+            val speedMul = (speed.coerceIn(25, 100) / 50f).coerceIn(0.5f, 2.0f)
             for (candidateKey in forwarderKeys) {
-                val wav = tryForwarderSynthesize(text, candidateKey, speed, settings)
+                val wav = tryForwarderSynthesize(text, candidateKey, 50, settings)
                 if (wav != null && isValidWavBytes(wav)) {
                     return@withLock SynthesisOutcome(
-                        wavBytes = WavAudioUtils.scaleWavVolume(wav, volume),
+                        wavBytes = WavAudioUtils.applyAudioTuning(wav, speed = speedMul, pitch = pitch, volume = volume),
                         status = VoiceSwitchStatus.FORWARDER_HTTP,
                         detail = "HTTP转发($candidateKey)"
                     )
@@ -997,10 +1010,13 @@ class MultiTtsDownstreamClient(
     ): ByteArray? =
         withContext(Dispatchers.IO) {
             val ctx = context ?: return@withContext null
-            val rate = (speed.coerceIn(1, 200) / 50f).coerceIn(0.4f, 3.0f)
+            val speedMul = (speed.coerceIn(25, 100) / 50f).coerceIn(0.5f, 2.0f)
             val safePitch = pitch.coerceIn(0.5f, 2.0f)
-            runCatching { tts.setSpeechRate(rate) }
-            runCatching { tts.setPitch(safePitch) }
+            val safeVolume = volume.coerceIn(0.2f, 2.0f)
+            // 始终以标准 1.0x 语速/音调让底层 MultiTTS 合成纯净基线音频，随后由内置 Sonic DSP 统一精确处理
+            // （彻底解决 MultiTTS 离线引擎忽略 setSpeechRate/setPitch 的问题，且避免部分引擎双重叠加）
+            runCatching { tts.setSpeechRate(1.0f) }
+            runCatching { tts.setPitch(1.0f) }
 
             val tempFile = File(ctx.cacheDir, "mtts_${UUID.randomUUID()}.wav")
             val done = CompletableDeferred<Boolean>()
@@ -1038,7 +1054,14 @@ class MultiTtsDownstreamClient(
             val ok = withTimeoutOrNull(18000L) { done.await() } ?: false
             val rawBytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
             tempFile.delete()
-            rawBytes?.let { WavAudioUtils.scaleWavVolume(it, volume) }
+            rawBytes?.let {
+                WavAudioUtils.applyAudioTuning(
+                    wavBytes = it,
+                    speed = speedMul,
+                    pitch = safePitch,
+                    volume = safeVolume
+                )
+            }
         }
 
     private suspend fun ensureNarratorTts(ctx: Context): TextToSpeech? {

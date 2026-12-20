@@ -68,17 +68,21 @@ class OnlineTtsClient(
         val meta = onlineEngineConfigStore.getEngineMeta(resolvedEngine)
         val voiceParam = onlineEngineConfigStore.getVoiceParam(voiceId)
 
+        val speedMul = (speed.coerceIn(25, 100) / 50f).coerceIn(0.5f, 2.0f)
+
         // 1. 优先尝试 MultiTTS 导入的自定义 HTTP 在线引擎配置
         val httpSpec = buildHttpRequestSpec(
             meta = meta,
             voiceParam = voiceParam,
             text = text,
             speakerCode = resolvedSpeaker,
-            speed = speed
+            speed = 50
         )
         if (httpSpec != null) {
             val rawAudio = executeHttpSynth(httpSpec)
-            val wav = decodeAudioBytesToWav(rawAudio)?.let { WavAudioUtils.scaleWavVolume(it, volume) }
+            val wav = decodeAudioBytesToWav(rawAudio)?.let {
+                WavAudioUtils.applyAudioTuning(it, speed = speedMul, pitch = pitch, volume = volume)
+            }
             if (wav != null && wav.size > 44) {
                 return SynthesisOutcome(
                     wavBytes = wav,
@@ -95,10 +99,12 @@ class OnlineTtsClient(
             val mp3Bytes = synthesizeEdgeNeuralMp3(
                 text = text,
                 voiceShortName = resolvedSpeaker,
-                speed = speed,
-                pitch = pitch
+                speed = 50,
+                pitch = 1.0f
             )
-            val wav = decodeAudioBytesToWav(mp3Bytes)?.let { WavAudioUtils.scaleWavVolume(it, volume) }
+            val wav = decodeAudioBytesToWav(mp3Bytes)?.let {
+                WavAudioUtils.applyAudioTuning(it, speed = speedMul, pitch = pitch, volume = volume)
+            }
             if (wav != null && wav.size > 44) {
                 return SynthesisOutcome(
                     wavBytes = wav,

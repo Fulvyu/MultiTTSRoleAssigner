@@ -1293,7 +1293,7 @@ class AppRepository(
             id = voiceId,
             speed = speed.coerceIn(0.5f, 2.0f),
             pitch = pitch.coerceIn(0.5f, 2.0f),
-            volume = volume.coerceIn(0.3f, 1.5f)
+            volume = volume.coerceIn(0.2f, 2.0f)
         )
     }
 

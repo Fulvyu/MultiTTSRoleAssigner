@@ -42,17 +42,22 @@ object WavAudioUtils {
                 bitsPerSample = bb.getShort(pos + 14).toInt() and 0xFFFF
             } else if (chunkId == "data") {
                 pcmOffset = pos
-                pcmSize = minOf(chunkSize.coerceAtLeast(0), bytes.size - pos)
+                val remaining = (bytes.size - pos).coerceAtLeast(0)
+                // 兼容 Android TextToSpeech.synthesizeToFile 写出的流式 WAV 头（data 长度可能为 0 或 0xFFFFFFFF/-1）
+                pcmSize = if (chunkSize <= 0 || chunkSize > remaining) remaining else chunkSize
                 break
             }
+            if (chunkSize < 0) break
             pos += chunkSize + (chunkSize and 1)
         }
         if (pcmOffset < 0 || pcmSize <= 0) return null
+        val alignedSize = if (bitsPerSample == 8) pcmSize else (pcmSize and 1.inv())
+        if (alignedSize <= 0) return null
         return PcmAudio(
             sampleRate = sampleRate.coerceIn(8000, 96000),
             channels = channels.coerceIn(1, 2),
             bitsPerSample = if (bitsPerSample == 8) 8 else 16,
-            pcmBytes = bytes.copyOfRange(pcmOffset, pcmOffset + pcmSize)
+            pcmBytes = bytes.copyOfRange(pcmOffset, pcmOffset + alignedSize)
         )
     }
 
@@ -92,28 +97,75 @@ object WavAudioUtils {
         return wrapPcmAsWav(pcmOut.toByteArray(), sampleRate = targetRate, channels = 1, bitsPerSample = 16)
     }
 
-    /** 对完整 WAV 字节流应用音量增益并重新封装 WAV（若增益接近 1.0 或非 PCM WAV 则原样返回） */
-    fun scaleWavVolume(wavBytes: ByteArray, volume: Float): ByteArray {
-        val gain = volume.coerceIn(0.1f, 1.5f)
-        if (kotlin.math.abs(gain - 1.0f) < 0.01f) return wavBytes
+    /**
+     * 对完整 WAV 字节流应用内置 Sonic DSP 调音：
+     * - 独立变速不变调（speed: 0.50x ~ 2.00x）
+     * - 独立变调不变速（pitch: 0.50x ~ 2.00x）
+     * - 防破音软限幅音量调节（volume: 0.20x ~ 2.00x）
+     */
+    fun applyAudioTuning(
+        wavBytes: ByteArray,
+        speed: Float = 1.0f,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
+    ): ByteArray {
+        val safeSpeed = speed.coerceIn(0.5f, 2.0f)
+        val safePitch = pitch.coerceIn(0.5f, 2.0f)
+        val safeVolume = volume.coerceIn(0.2f, 2.0f)
+        val needSpeedOrPitch = kotlin.math.abs(safeSpeed - 1.0f) >= 0.005f ||
+            kotlin.math.abs(safePitch - 1.0f) >= 0.005f
+        val needVolume = kotlin.math.abs(safeVolume - 1.0f) >= 0.005f
+        if (!needSpeedOrPitch && !needVolume) return wavBytes
+
         val parsed = parseWavOrNull(wavBytes) ?: return wavBytes
-        val mono16 = toMono16Bit(parsed)
-        val scaled = applyVolumeTo16BitPcm(mono16, gain)
-        return wrapPcmAsWav(scaled, sampleRate = parsed.sampleRate, channels = 1, bitsPerSample = 16)
+        var pcm = toMono16Bit(parsed)
+        if (needSpeedOrPitch) {
+            pcm = SonicAudioProcessor.processMono16(
+                pcmBytes = pcm,
+                sampleRate = parsed.sampleRate,
+                speed = safeSpeed,
+                pitch = safePitch
+            )
+        }
+        if (needVolume) {
+            pcm = applyVolumeTo16BitPcm(pcm, safeVolume)
+        }
+        return wrapPcmAsWav(pcm, sampleRate = parsed.sampleRate, channels = 1, bitsPerSample = 16)
     }
 
-    /** 对 16-bit Little-Endian PCM 做音量缩放并防削波限幅 */
+    /** 对完整 WAV 字节流应用音量增益并重新封装 WAV（若增益接近 1.0 或非 PCM WAV 则原样返回） */
+    fun scaleWavVolume(wavBytes: ByteArray, volume: Float): ByteArray {
+        return applyAudioTuning(wavBytes, speed = 1.0f, pitch = 1.0f, volume = volume)
+    }
+
+    /** 对 16-bit Little-Endian PCM 做音量缩放（>1.0x 时采用平滑软限幅防削波失真） */
     fun applyVolumeTo16BitPcm(pcmBytes: ByteArray, volume: Float): ByteArray {
-        val gain = volume.coerceIn(0.1f, 1.5f)
-        if (kotlin.math.abs(gain - 1.0f) < 0.01f) return pcmBytes
+        val gain = volume.coerceIn(0.1f, 2.0f)
+        if (kotlin.math.abs(gain - 1.0f) < 0.005f) return pcmBytes
         val samples = pcmBytes.size / 2
         if (samples <= 0) return pcmBytes
         val src = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
         val out = ByteArray(samples * 2)
         val dst = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until samples) {
-            val scaled = (src.getShort(i * 2).toFloat() * gain).toInt().coerceIn(-32768, 32767)
-            dst.putShort(scaled.toShort())
+        if (gain <= 1.0f) {
+            for (i in 0 until samples) {
+                val scaled = (src.getShort(i * 2).toFloat() * gain).toInt().coerceIn(-32768, 32767)
+                dst.putShort(scaled.toShort())
+            }
+        } else {
+            // 超过 0.85 满量程时进入 tanh 软膝压缩，放大音量到 1.5x~2.0x 时响亮清晰且不破音
+            val knee = 0.85f
+            val headroom = 1.0f - knee
+            for (i in 0 until samples) {
+                val norm = (src.getShort(i * 2).toFloat() / 32768f) * gain
+                val limited = when {
+                    norm > knee -> knee + headroom * kotlin.math.tanh(((norm - knee) / headroom).toDouble()).toFloat()
+                    norm < -knee -> -knee - headroom * kotlin.math.tanh(((-norm - knee) / headroom).toDouble()).toFloat()
+                    else -> norm
+                }
+                val sample = (limited * 32767f).toInt().coerceIn(-32768, 32767)
+                dst.putShort(sample.toShort())
+            }
         }
         return out
     }

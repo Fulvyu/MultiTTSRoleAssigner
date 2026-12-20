@@ -369,6 +369,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSettings(transform: (ProxySettings) -> ProxySettings) {
         app.proxySettingsStore.update(transform)
+        app.chapterAudioPreloader.invalidateCache()
     }
 
     fun refreshMemoryStats() {
@@ -501,9 +502,9 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 else "正在通过原版 MultiTTS 合成「$cleanName」..."
             )
             val curSettings = settings.value
-            val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(20, 200)
+            val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(25, 100)
             val effPitch = (curSettings.globalVoicePitch * voice.pitch).coerceIn(0.5f, 2.0f)
-            val effVolume = (curSettings.globalVoiceVolume * voice.volume).coerceIn(0.2f, 1.5f)
+            val effVolume = (curSettings.globalVoiceVolume * voice.volume).coerceIn(0.2f, 2.0f)
             val outcome = withContext(Dispatchers.IO) {
                 app.downstreamClient.synthesizeSegmentWithDiagnostics(
                     text = "你好，我是${cleanName}，正在为你智能配音朗读小说。",

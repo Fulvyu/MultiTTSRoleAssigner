@@ -413,7 +413,8 @@ class AttributionCoordinator(
                 .map { it.utteranceText }
         }
 
-        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(400L, 4000L)
+        val maxTimeout = if (settings.inferenceMode == InferenceMode.SMART_HYBRID) 1200L else 4000L
+        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(400L, maxTimeout)
         return withTimeoutOrNull(timeoutMs) {
             backend.chooseSpeaker(
                 recentAnnotatedLines = historyForPrompt,

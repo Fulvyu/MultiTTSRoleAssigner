@@ -35,6 +35,7 @@ class LegadoHttpTtsServer(
     private val coordinator: AttributionCoordinator,
     private val downstream: MultiTtsDownstreamClient,
     private val diagnostics: ProxyDiagnosticsTracker = ProxyDiagnosticsTracker(),
+    private val audioPreloader: ChapterAudioPreloader? = null,
     private val settingsProvider: () -> ProxySettings
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -129,26 +130,51 @@ class LegadoHttpTtsServer(
                             textPreview = text
                         )
 
-                        val wavBytes = runBlocking {
-                            synthesisOrderMutex.withLock {
-                                val settings = settingsProvider()
-                                val decisions = coordinator.attributeParagraph(
-                                    bookName = book,
-                                    paragraph = text,
-                                    settings = settings,
-                                    lookaheadParagraph = lookahead,
-                                    recordToLiveLog = true
-                                )
-                                val wavChunks = downstream.synthesizeDecisionsWav(
-                                    decisions = decisions,
-                                    bookKey = resolvedBook,
-                                    speed = speed,
-                                    settings = settings,
-                                    roleRegistry = coordinator.roleRegistry,
-                                    diagnostics = diagnostics,
-                                    originalParagraph = text
-                                )
-                                wavChunks.wavBytes
+                        val settings = settingsProvider()
+                        // 0ms 快路径：若整章音频预读引擎已提前合成该段 WAV，直接秒返，零卡顿！
+                        val preloadedWav = audioPreloader?.lookupCachedWav(resolvedBook, text, settings)
+                        val wavBytes = if (preloadedWav != null && preloadedWav.size > 44) {
+                            audioPreloader.onParagraphServed(resolvedBook, text, settings)
+                            // 异步推进实时日志与上下文窗口，绝不阻塞音频返回
+                            scope.launch {
+                                runCatching {
+                                    coordinator.attributeParagraph(
+                                        bookName = book,
+                                        paragraph = text,
+                                        settings = settings,
+                                        lookaheadParagraph = lookahead,
+                                        recordToLiveLog = true
+                                    )
+                                }
+                            }
+                            preloadedWav
+                        } else {
+                            audioPreloader?.onLiveRequestStart()
+                            try {
+                                runBlocking {
+                                    synthesisOrderMutex.withLock {
+                                        val decisions = coordinator.attributeParagraph(
+                                            bookName = book,
+                                            paragraph = text,
+                                            settings = settings,
+                                            lookaheadParagraph = lookahead,
+                                            recordToLiveLog = true
+                                        )
+                                        val wavChunks = downstream.synthesizeDecisionsWav(
+                                            decisions = decisions,
+                                            bookKey = resolvedBook,
+                                            speed = speed,
+                                            settings = settings,
+                                            roleRegistry = coordinator.roleRegistry,
+                                            diagnostics = diagnostics,
+                                            originalParagraph = text
+                                        )
+                                        wavChunks.wavBytes
+                                    }
+                                }
+                            } finally {
+                                audioPreloader?.onLiveRequestEnd()
+                                audioPreloader?.onParagraphServed(resolvedBook, text, settings)
                             }
                         }
                         writeResponse(sock, 200, "audio/wav", wavBytes)

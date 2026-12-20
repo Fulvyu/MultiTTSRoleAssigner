@@ -563,12 +563,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             repo.updateVoiceAudioParams(voiceId, speed, pitch, volume)
+            (getApplication<Application>() as? MultiTtsApp)?.chapterAudioPreloader?.invalidateCache()
         }
     }
 
     fun resetAllVoiceAudioParams() {
         viewModelScope.launch {
             repo.resetAllVoiceAudioParams()
+            (getApplication<Application>() as? MultiTtsApp)?.chapterAudioPreloader?.invalidateCache()
             _toastEvent.tryEmit("已重置全部音色的独立语速/音调/音量")
         }
     }
