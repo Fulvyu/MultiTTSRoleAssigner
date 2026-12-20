@@ -1460,7 +1460,18 @@ fun VoicesScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { onToggleBlacklist(liveTarget.id, !liveTarget.isBlacklisted) },
+                                .clickable {
+                                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                    val nextBlacklisted = !liveTarget.isBlacklisted
+                                    onToggleBlacklist(liveTarget.id, nextBlacklisted)
+                                    if (nextBlacklisted && liveTarget.isPendingReview) {
+                                        onApproveNewVoice(
+                                            liveTarget.id,
+                                            VoiceProfile.cleanShortName(liveTarget.displayName, liveTarget.speakerCode)
+                                        )
+                                    }
+                                    specialSlotTarget = null
+                                },
                             shape = RoundedCornerShape(12.dp),
                             color = if (liveTarget.isBlacklisted) palette.danger else palette.nestedTile
                         ) {
@@ -1490,7 +1501,6 @@ fun VoicesScreen(
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
-                                    specialSlotTarget = null
                                     regroupDialogTarget = liveTarget
                                 },
                             shape = RoundedCornerShape(12.dp),
