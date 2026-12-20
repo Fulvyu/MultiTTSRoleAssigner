@@ -16,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 27
-        versionName = "7.9.3"
+        versionCode = 28
+        versionName = "7.9.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

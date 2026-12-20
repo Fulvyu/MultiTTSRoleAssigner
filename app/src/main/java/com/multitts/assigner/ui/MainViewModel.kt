@@ -101,10 +101,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             repo.ensureSeeded()
-            val savedDirUri = settingsStore.settings.value.multiTtsDirUri
-            if (savedDirUri.isNotBlank()) {
-                syncMultiTtsDirectory(Uri.parse(savedDirUri), silentOnNoChange = true)
-            }
         }
     }
 
@@ -451,9 +447,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveVoiceToTier(poolName: String, voiceId: String, targetTier: VoiceTier) {
         viewModelScope.launch {
+            val wasPendingReview = voices.value.firstOrNull { it.id == voiceId }?.isPendingReview == true
             val newRank = repo.moveVoiceToTier(poolName, voiceId, targetTier)
             if (newRank > 0) {
-                _toastEvent.tryEmit("已调整为 ${targetTier.badge} 级（池内第 #$newRank 名）")
+                if (wasPendingReview) {
+                    _toastEvent.tryEmit("已评为 ${targetTier.badge} 级并移入声音池")
+                } else {
+                    _toastEvent.tryEmit("已调整为 ${targetTier.badge} 级")
+                }
             } else {
                 _toastEvent.tryEmit("当前音色已被禁用或拉黑，暂不参与池内分级")
             }

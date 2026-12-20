@@ -1323,12 +1323,14 @@ class AppRepository(
             voiceParams = res.voiceParams
         )
 
-        val existingMap = db.voiceDao().getAll().associateBy { it.id }
+        val existingList = db.voiceDao().getAll()
+        val existingMap = existingList.associateBy { it.id }
+        val existingByLowerId = existingList.associateBy { it.id.lowercase() }
         val now = System.currentTimeMillis()
         val scannedIds = HashSet<String>(scanned.size)
         val entities = scanned.map { profile ->
             scannedIds.add(profile.id)
-            val old = existingMap[profile.id]
+            val old = existingMap[profile.id] ?: existingByLowerId[profile.id.lowercase()]
             val srcPath = res.voiceSourcePaths[profile.id].orEmpty()
             VoiceProfileEntity.fromProfile(
                 profile = profile.copy(isCustomImported = true),

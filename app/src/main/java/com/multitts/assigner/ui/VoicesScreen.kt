@@ -491,7 +491,7 @@ fun VoicesScreen(
                             )
                             Text(
                                 text = if (linkedMultiTtsDirName.isNotBlank()) {
-                                    "启动时自动同步 · 新音色自动进 NEW 栏"
+                                    "手动刷新同步 · 新音色自动进 NEW 栏"
                                 } else {
                                     "授权 MultiTTS 目录后可自动同步与删源文件"
                                 },
@@ -1272,7 +1272,11 @@ fun VoicesScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
+                                        onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
                                         onMoveVoiceToTier(liveTarget.pool, liveTarget.id, t)
+                                        if (liveTarget.isPendingReview) {
+                                            specialSlotTarget = null
+                                        }
                                     },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (selected) bg else palette.nestedTile,

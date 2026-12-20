@@ -123,6 +123,66 @@ class ShizukuLiveMirrorSyncTest {
         assertEquals(setOf("isstts_xiaoyan", "bdetts_along"), ids)
     }
 
+    @Test
+    fun filtersVirtualSetAndNamelessOpaqueIdsWhileExtractingPlainFeatures() {
+        val liveSnapshots = listOf(
+            // MultiTTS 硬编码虚拟“跟随设置”语音，必须过滤
+            ShizukuMultiTtsBridge.LiveTtsVoiceSnapshot(
+                name = "SET",
+                isNetworkRequired = false,
+                features = setOf("跟随设置")
+            ),
+            // 音效/音频条目，必须过滤
+            ShizukuMultiTtsBridge.LiveTtsVoiceSnapshot(
+                name = "4-1684922056958381",
+                isNetworkRequired = false,
+                features = setOf("敲门声", "音频", "未知")
+            ),
+            // 无有效中文名的纯数字时间戳内部 ID，必须过滤
+            ShizukuMultiTtsBridge.LiveTtsVoiceSnapshot(
+                name = "4-1684922056958383",
+                isNetworkRequired = false,
+                features = setOf("离线", "男")
+            ),
+            // 带真实中文名的内部 ID（MultiTTS 原生纯字符串 HashSet features），应保留并还原中文名与性别
+            ShizukuMultiTtsBridge.LiveTtsVoiceSnapshot(
+                name = "4-1684922056958389",
+                isNetworkRequired = false,
+                features = setOf("离线", "女", "沈瑶", "温柔御姐女声")
+            ),
+            // 无 config.yaml 的标准引擎，使用 MultiTTS 原生纯字符串 features 提取中文名与性别
+            ShizukuMultiTtsBridge.LiveTtsVoiceSnapshot(
+                name = "isstts_zhuoyuan",
+                isNetworkRequired = false,
+                features = setOf("离线", "男", "卓沅", "沉稳青年男声")
+            )
+        )
+
+        val merged = ShizukuMultiTtsBridge.mergeLiveVoicesWithDiskMetadata(
+            liveVoices = liveSnapshots,
+            configVoices = emptyMap(),
+            poolMetaVoices = emptyMap(),
+            engineMetaByCode = emptyMap(),
+            rootDeclaredEngineCodes = emptySet()
+        )
+
+        val ids = merged.map { it.id }.toSet()
+        assertEquals(setOf("4-1684922056958389", "isstts_zhuoyuan"), ids)
+        assertFalse(ids.contains("SET"))
+        assertFalse(ids.contains("4-1684922056958381"))
+        assertFalse(ids.contains("4-1684922056958383"))
+
+        val shenYao = merged.first { it.id == "4-1684922056958389" }
+        assertEquals("沈瑶", shenYao.displayName)
+        assertEquals(Gender.FEMALE, shenYao.gender)
+        assertEquals("温柔御姐女声", shenYao.desc)
+
+        val zhuoYuan = merged.first { it.id == "isstts_zhuoyuan" }
+        assertEquals("卓沅", zhuoYuan.displayName)
+        assertEquals(Gender.MALE, zhuoYuan.gender)
+        assertEquals("IssTTS", zhuoYuan.engineName)
+    }
+
     private fun dummyVoice(
         id: String,
         engineCode: String,

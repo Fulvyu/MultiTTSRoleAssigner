@@ -355,13 +355,22 @@ object ShizukuMultiTtsBridge {
             for (lv in liveVoices) {
                 val rawName = lv.name.trim()
                 if (rawName.isBlank()) continue
+                // 过滤 MultiTTS TTSService.onGetVoices 硬编码的虚拟“跟随设置”条目（非真实发音人）
+                if (isVirtualMultiTtsVoice(rawName)) continue
+
                 val splitIdx = rawName.indexOf('_')
                 val parsedEngineCode = if (splitIdx > 0) rawName.substring(0, splitIdx) else "multitts"
                 val parsedSpeakerCode = if (splitIdx > 0) rawName.substring(splitIdx + 1) else rawName
                 if (parsedEngineCode.equals("audios", ignoreCase = true) ||
                     parsedEngineCode.equals("audio", ignoreCase = true) ||
-                    parsedEngineCode.equals("sfx", ignoreCase = true)
+                    parsedEngineCode.equals("sfx", ignoreCase = true) ||
+                    parsedEngineCode.equals("sound", ignoreCase = true) ||
+                    parsedEngineCode.equals("sounds", ignoreCase = true) ||
+                    parsedEngineCode.equals("effects", ignoreCase = true)
                 ) continue
+
+                val parsedFeatures = parseMultiTtsVoiceFeatures(lv.features, rawName)
+                if (parsedFeatures.isAudioEffect) continue
 
                 val diskHit = configByLowerId[rawName.lowercase()]
                     ?: poolByLowerId[rawName.lowercase()]
@@ -371,7 +380,7 @@ object ShizukuMultiTtsBridge {
                     val realEngineName = meta?.engineName?.takeIf { it.isNotBlank() }
                         ?: diskHit.engineName.takeIf { it.isNotBlank() && !it.equals(parsedEngineCode, ignoreCase = true) }
                         ?: VoicePackImporter.resolveReadableEngineName(parsedEngineCode)
-                    val realOnline = diskHit.isOnline || lv.isNetworkRequired || (meta?.isOnline == true)
+                    val realOnline = diskHit.isOnline || lv.isNetworkRequired || parsedFeatures.isOnline || (meta?.isOnline == true)
                     out.putIfAbsent(
                         diskHit.id,
                         diskHit.copy(
@@ -381,22 +390,21 @@ object ShizukuMultiTtsBridge {
                         )
                     )
                 } else {
-                    // 磁盘上没有对应 config.yaml（如 IssTTS/Samsung/Vocalizer 或导入后清除了 yaml 的引擎），直接从活体 Voice 构建
-                    val featureName = extractFeatureValue(lv.features, listOf("name=", "displayName=", "speakerName="))
-                    val featureDesc = extractFeatureValue(lv.features, listOf("desc=", "description=", "group="))
-                    val featureGender = extractFeatureValue(lv.features, listOf("gender="))
-                    val displayName = featureName?.takeIf { it.isNotBlank() } ?: parsedSpeakerCode
-                    val desc = featureDesc.orEmpty()
+                    // 磁盘上没有对应 config.yaml（如 IssTTS/Samsung/Vocalizer 或自定义/内置条目），从活体 Voice.features 提取真实信息
+                    val extractedName = parsedFeatures.displayName?.takeIf { it.isNotBlank() && !isOpaqueInternalId(it) }
+                    // 对无标准引擎前缀的纯数字/时间戳内部 ID（如 4-1684922056958383），若无法提取出真实可读名称则过滤
+                    if (isOpaqueInternalId(rawName) && extractedName == null) continue
+
+                    val displayName = extractedName ?: parsedSpeakerCode
+                    val desc = parsedFeatures.desc.orEmpty()
                     val engineName = meta?.engineName?.takeIf { it.isNotBlank() }
                         ?: VoicePackImporter.resolveReadableEngineName(parsedEngineCode)
                     val isOnline = lv.isNetworkRequired ||
+                        parsedFeatures.isOnline ||
                         (meta?.isOnline == true) ||
                         OnlineEngineConfigStore.inferIsOnline(parsedEngineCode, "", null, "")
-                    val gender = when (featureGender) {
-                        "0", "female", "FEMALE" -> Gender.FEMALE
-                        "1", "male", "MALE" -> Gender.MALE
-                        else -> VoicePackImporter.inferGenderFromDesc(displayName, desc)
-                    }
+                    val gender = parsedFeatures.gender
+                        ?: VoicePackImporter.inferGenderFromDesc(displayName, desc)
                     val pool = VoicePackImporter.classifyPool(parsedEngineCode, parsedSpeakerCode, displayName, desc, gender)
                     val isNarrator = displayName.contains("🎙") || desc.contains("旁白")
                     out.putIfAbsent(
@@ -448,6 +456,107 @@ object ShizukuMultiTtsBridge {
         }
 
         return emptyList()
+    }
+
+    private data class ParsedLiveFeatures(
+        val displayName: String? = null,
+        val desc: String? = null,
+        val gender: Gender? = null,
+        val isOnline: Boolean = false,
+        val isAudioEffect: Boolean = false
+    )
+
+    private val OPAQUE_NUMERIC_ID_REGEX = Regex("""^(\d+-\d{6,}|\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$""")
+
+    private val AUDIO_EFFECT_FEATURE_TOKENS = setOf(
+        "音频", "音效", "音频文件", "本地音频", "audio", "audios", "sfx", "sound", "effect", "effects"
+    )
+
+    private val ENGINE_TYPE_FEATURE_TOKENS = setOf(
+        "离线", "在线", "本地", "网络", "系统", "插件", "外置", "内置", "默认", "跟随设置", "跟随软件设置",
+        "offline", "online", "local", "network", "system", "plugin", "inner", "default", "set"
+    )
+
+    private val FEMALE_FEATURE_TOKENS = setOf("女", "女性", "女声", "female", "f", "0")
+    private val MALE_FEATURE_TOKENS = setOf("男", "男性", "男声", "male", "m", "1")
+    private val NEUTRAL_GENDER_FEATURE_TOKENS = setOf("未知", "中性", "不限", "unknown", "neutral")
+
+    private fun isVirtualMultiTtsVoice(rawName: String): Boolean {
+        val trimmed = rawName.trim()
+        return trimmed.equals("SET", ignoreCase = true) ||
+            trimmed.equals("DEFAULT", ignoreCase = true)
+    }
+
+    private fun isOpaqueInternalId(value: String): Boolean {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty() || trimmed.contains('_')) return false
+        return OPAQUE_NUMERIC_ID_REGEX.matches(trimmed)
+    }
+
+    /**
+     * 解析 MultiTTS TTSService.onGetVoices 返回的 Voice.features：
+     *   - 兼容 key=value 格式（如 name=小燕、gender=0、desc=温柔女声、type=4）；
+     *   - 兼容原版 MultiTTS Speaker.getFeatures() 的纯字符串 HashSet（包含 speaker.name、类型文案、性别文案、可选 desc）。
+     */
+    private fun parseMultiTtsVoiceFeatures(features: Set<String>, rawVoiceName: String): ParsedLiveFeatures {
+        if (features.isEmpty()) return ParsedLiveFeatures()
+
+        val kvName = extractFeatureValue(features, listOf("name=", "displayName=", "speakerName="))
+        val kvDesc = extractFeatureValue(features, listOf("desc=", "description=", "group="))
+        val kvGender = extractFeatureValue(features, listOf("gender="))
+        val kvType = extractFeatureValue(features, listOf("type="))
+
+        var gender: Gender? = when (kvGender?.lowercase()) {
+            "0", "female", "女", "女性" -> Gender.FEMALE
+            "1", "male", "男", "男性" -> Gender.MALE
+            else -> null
+        }
+        var isOnline = kvType?.lowercase() in setOf("1", "online", "在线", "网络")
+        var isAudioEffect = kvType?.lowercase() in setOf("4", "audio", "audios", "sfx", "音频", "音效")
+
+        val plainCandidates = ArrayList<String>()
+        for (raw in features) {
+            val token = raw.trim()
+            if (token.isEmpty() || token.contains('=')) continue
+            val lower = token.lowercase()
+            when {
+                lower in AUDIO_EFFECT_FEATURE_TOKENS -> isAudioEffect = true
+                lower in FEMALE_FEATURE_TOKENS -> if (gender == null) gender = Gender.FEMALE
+                lower in MALE_FEATURE_TOKENS -> if (gender == null) gender = Gender.MALE
+                lower in NEUTRAL_GENDER_FEATURE_TOKENS -> Unit
+                lower in ENGINE_TYPE_FEATURE_TOKENS -> {
+                    if (lower == "在线" || lower == "网络" || lower == "online" || lower == "network") {
+                        isOnline = true
+                    }
+                }
+                token.equals(rawVoiceName, ignoreCase = true) -> Unit
+                else -> plainCandidates.add(token)
+            }
+        }
+
+        var resolvedName = kvName?.takeIf { it.isNotBlank() }
+        var resolvedDesc = kvDesc?.takeIf { it.isNotBlank() }
+
+        if (resolvedName == null && plainCandidates.isNotEmpty()) {
+            // HashSet 无序：通常 speaker.name 比 desc 更短（1~14 字且不含长句标点），优先取较短项作为展示名
+            val sorted = plainCandidates.sortedWith(
+                compareBy<String>({ it.length > 16 }, { it.length }, { it })
+            )
+            resolvedName = sorted.first()
+            if (resolvedDesc == null && sorted.size > 1) {
+                resolvedDesc = sorted.drop(1).joinToString(" · ")
+            }
+        } else if (resolvedDesc == null && plainCandidates.isNotEmpty()) {
+            resolvedDesc = plainCandidates.firstOrNull { !it.equals(resolvedName, ignoreCase = true) }
+        }
+
+        return ParsedLiveFeatures(
+            displayName = resolvedName,
+            desc = resolvedDesc,
+            gender = gender,
+            isOnline = isOnline,
+            isAudioEffect = isAudioEffect
+        )
     }
 
     private fun extractFeatureValue(features: Set<String>, prefixes: List<String>): String? {
