@@ -593,6 +593,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val res = com.multitts.assigner.engine.ShizukuMultiTtsBridge.readMultiTtsVoices(getApplication())
                         if (res.success && res.voices.isNotEmpty()) {
                             val (synced, removed) = repo.syncShizukuVoicesMirror(res)
+                            getApplication<MultiTtsApp>().downstreamClient.clearCachedVoiceCatalog()
                             val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
                             _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
                         } else {
@@ -632,6 +633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
             if (res.success && res.voices.isNotEmpty()) {
                 val (synced, removed) = repo.syncShizukuVoicesMirror(res)
+                getApplication<MultiTtsApp>().downstreamClient.clearCachedVoiceCatalog()
                 val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
                 _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
             } else {

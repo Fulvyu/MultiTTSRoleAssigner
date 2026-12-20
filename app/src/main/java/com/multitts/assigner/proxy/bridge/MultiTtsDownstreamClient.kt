@@ -968,6 +968,11 @@ class MultiTtsDownstreamClient(
         }
     }
 
+    fun clearCachedVoiceCatalog() {
+        cachedRoleVoices = null
+        lastRoleVoiceApplied = null
+    }
+
     private fun getOrFetchVoiceCatalog(tts: TextToSpeech): Set<Voice> {
         cachedRoleVoices?.let { return it }
         val loaded = runCatching { tts.voices }.getOrNull().orEmpty()

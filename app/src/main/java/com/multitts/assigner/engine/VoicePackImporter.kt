@@ -573,11 +573,32 @@ object VoicePackImporter {
                 continue
             }
 
-            // Speaker 条目起始
-            if (trimmed.startsWith("- !!org.nobody.multitts.tts.speaker.Speaker")) {
+            // Speaker 条目起始：兼容带 Java class tag（- !!org.nobody.multitts...）与纯 YAML 列表项（- code: / - name: / - avatar: 等）
+            if (trimmed.startsWith("- !!org.nobody.multitts")) {
                 flushSpeaker()
                 currentFields = LinkedHashMap()
                 continue
+            }
+            if (trimmed.startsWith("- ") && (currentEngineCode.isNotBlank() || currentFields != null)) {
+                val afterDash = trimmed.removePrefix("- ").trim()
+                val dashColon = afterDash.indexOf(':')
+                if (dashColon > 0) {
+                    val k = afterDash.substring(0, dashColon).trim()
+                    val rawVal = afterDash.substring(dashColon + 1).trim()
+                    if (k in SPEAKER_ENTRY_START_KEYS) {
+                        flushSpeaker()
+                        currentFields = LinkedHashMap()
+                        if (rawVal == "|" || rawVal == "|-" || rawVal == ">" || rawVal == ">-") {
+                            multilineKey = k
+                            multilineIndent = indent + 4
+                            multilineBuf.clear()
+                        } else {
+                            val v = stripYamlQuote(rawVal)
+                            currentFields!![k] = if (v == "null") "" else v
+                        }
+                        continue
+                    }
+                }
             }
 
             val fields = currentFields ?: continue
@@ -668,21 +689,34 @@ object VoicePackImporter {
         )
     }
 
-    private fun resolveReadableEngineName(engineCode: String, fallbackGroup: String): String {
+    private val SPEAKER_ENTRY_START_KEYS = setOf(
+        "code", "name", "avatar", "desc", "gender", "locale", "param",
+        "pitch", "sampleRate", "speed", "type", "volume", "id", "group", "note", "extendUI"
+    )
+
+    internal fun resolveReadableEngineName(engineCode: String, fallbackGroup: String = ""): String {
         return when (engineCode.lowercase()) {
-            "microsoft" -> "微软离线"
-            "mstrans", "edge", "edge_tts", "ms_edge", "azure" -> "微软在线"
-            "bytedance", "volcengine", "doubao" -> "字节语音"
-            "bdetts", "baidu" -> "百度离线"
+            "microsoft" -> "微软语音"
+            "edgetts", "edge", "edge_tts", "ms_edge" -> "Edge接口"
+            "mstrans", "azure" -> "微软在线"
+            "bytedance", "volcengine", "doubao" -> "字节跳动"
+            "bdetts", "baidu" -> "BDeTTS"
             "sougou", "sogou" -> "搜狗离线"
+            "isstts" -> "IssTTS"
+            "msctts" -> "MscTTS"
+            "vcstts" -> "VcsTTS"
+            "weread" -> "WeRead"
+            "larktts" -> "LarkTTS"
+            "samsung" -> "Samsung"
+            "vocalizer" -> "Vocalizer"
             "xiaomi", "miai" -> "小米语音"
             "sherpa", "sherpa_onnx", "vits", "kokoro" -> "本地模型"
             "cosyvoice", "fish", "minimax", "openai", "elevenlabs" -> engineCode
-            else -> engineCode.ifBlank { "自定义引擎" }
+            else -> engineCode.ifBlank { fallbackGroup.ifBlank { "自定义引擎" } }
         }
     }
 
-    private fun inferGenderFromDesc(displayName: String, desc: String): Gender {
+    internal fun inferGenderFromDesc(displayName: String, desc: String): Gender {
         val combined = "$displayName $desc"
         return when {
             combined.contains("女") || combined.contains("娘") || combined.contains("姐") ||

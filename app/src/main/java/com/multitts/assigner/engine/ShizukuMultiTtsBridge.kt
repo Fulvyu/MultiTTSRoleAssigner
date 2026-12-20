@@ -3,10 +3,16 @@ package com.multitts.assigner.engine
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.speech.tts.TextToSpeech
+import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.data.repo.OnlineEngineConfigStore
 import com.multitts.assigner.data.repo.OnlineEngineMeta
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
@@ -168,132 +174,321 @@ object ShizukuMultiTtsBridge {
         return segments.any { it in EXCLUDED_DIR_SEGMENTS }
     }
 
+    /** 从原版 MultiTTS 的 Android TextToSpeechService 实时读取的单个活跃音色快照 */
+    data class LiveTtsVoiceSnapshot(
+        val name: String,
+        val isNetworkRequired: Boolean = false,
+        val features: Set<String> = emptySet()
+    )
+
     /**
-     * 通过 Shizuku / Root 精准读取原版 MultiTTS 的真实活跃音色库：
-     *   - 彻底排除 Audios 音效库、cache、backup 等无关目录；
-     *   - 先扫描非音效目录的 engines.yaml + config.yaml 获取真实引擎名、在线属性与源文件路径；
-     *   - 若存在 voice_pool.yaml，则严格以 voice_pool.yaml 中的活跃音色为唯一镜像真源（与 MultiTTS 界面 100% 一致）；
-     *   - 若不存在 voice_pool.yaml，则以扫描到的非音效 config.yaml 音色为镜像真源。
+     * 通过「原版 MultiTTS 实时活体接口 (TTSService.onGetVoices -> AppDatabase) + Shizuku/Root 磁盘配置元信息」
+     * 执行真正与 MultiTTS 主界面 100% 一致的镜像同步：
+     *   1. 优先绑定 org.nobody.multitts 读取其 AppDatabase 当前真正存活的全部 Voice 列表：
+     *      - 彻底杜绝残留旧 voice_pool.yaml 或已卸载目录里的幽灵引擎（如旧残留的在线配置）混入；
+     *      - 彻底杜绝已装在 MultiTTS 数据库里但 files/ 下无 config.yaml 的引擎（如 IssTTS/Samsung/Vocalizer 等）漏导；
+     *   2. 用 Shizuku 扫描到的 engines.yaml + config.yaml 为活体音色补全中文名、描述、采样率、性别与文件路径；
+     *   3. 仅当 Binder 1MB 上限或进程休眠导致实时枚举为空时，回退到 config.yaml（若有根 engines.yaml 则以其声明引擎为准），
+     *      绝不再让旧 voice_pool.yaml 覆盖丢弃 config.yaml！
      */
     suspend fun readMultiTtsVoices(context: Context): ShizukuReadResult = withContext(Dispatchers.IO) {
         val status = inspectStatus(context)
-        if (!status.canDirectRead) {
+        val liveTtsVoices = queryLiveMultiTtsVoices(context)
+
+        val activeRoot = if (status.canDirectRead) findActiveMultiTtsRoot() else null
+        val engineMetaByCode = LinkedHashMap<String, OnlineEngineMeta>()
+        val onlineIds = LinkedHashSet<String>()
+        val voiceParams = LinkedHashMap<String, String>()
+        val voiceSourcePaths = LinkedHashMap<String, String>()
+        val configVoices = LinkedHashMap<String, VoiceProfile>()
+        val poolMetaVoices = LinkedHashMap<String, VoiceProfile>()
+        val rootDeclaredEngineCodes = LinkedHashSet<String>()
+        var scannedCount = 0
+
+        if (activeRoot != null) {
+            val findCmd = "find '$activeRoot' -maxdepth 5 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' -o -name 'engines.yaml' \\) 2>/dev/null"
+            val (rc, out) = execPrivilegedShell(findCmd)
+            if (rc == 0 && out.isNotBlank()) {
+                val allPaths = out.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) }
+                    .toList()
+
+                // 先读根目录 engines.yaml（如果存在，用于记录 MultiTTS 引擎管理的正式声明）
+                val rootEnginesPath = allPaths.firstOrNull { it == "$activeRoot/engines.yaml" }
+                if (rootEnginesPath != null) {
+                    val rootEngText = execPrivilegedShell("cat '$rootEnginesPath'").second
+                    if (rootEngText.isNotBlank()) {
+                        scannedCount++
+                        val decls = runCatching {
+                            VoicePackImporter.parseAllEngineHeaders(rootEngText, "")
+                        }.getOrDefault(emptyList())
+                        for (d in decls) {
+                            if (d.code.equals("audios", ignoreCase = true)) continue
+                            rootDeclaredEngineCodes.add(d.code.lowercase())
+                            val isOnline = OnlineEngineConfigStore.inferIsOnline(d.code, d.type, null, d.param)
+                            engineMetaByCode[d.code] = VoicePackImporter.buildOnlineEngineMeta(d, isOnline)
+                        }
+                    }
+                }
+
+                // Step 1: 扫描非音效目录的全部 engines.yaml + config.yaml，拿到真实引擎名、中文名、在线属性与源路径
+                val byParent = allPaths.groupBy { it.substringBeforeLast('/', "") }
+                for ((_, groupPaths) in byParent) {
+                    val cfgPath = groupPaths.firstOrNull { it.endsWith("/config.yaml") } ?: continue
+                    val engPath = groupPaths.firstOrNull { it.endsWith("/engines.yaml") }
+                    val cfgText = execPrivilegedShell("cat '$cfgPath'").second
+                    if (cfgText.isBlank()) continue
+                    val engText = engPath?.let { execPrivilegedShell("cat '$it'").second }
+                    scannedCount++
+                    val pack = runCatching {
+                        VoicePackImporter.parseYamlPairRich(engText, cfgText)
+                    }.getOrNull() ?: continue
+
+                    for (meta in pack.engines) {
+                        if (meta.engineCode.equals("audios", ignoreCase = true)) continue
+                        engineMetaByCode.putIfAbsent(meta.engineCode, meta)
+                    }
+                    voiceParams.putAll(pack.voiceParams)
+                    for (v in pack.voices) {
+                        if (v.engineCode.equals("audios", ignoreCase = true)) continue
+                        if (v.isOnline) onlineIds.add(v.id)
+                        voiceSourcePaths.putIfAbsent(v.id, cfgPath)
+                        configVoices.putIfAbsent(v.id, v)
+                    }
+                }
+
+                // Step 2: voice_pool.yaml 仅作为次级展示名/描述补全字典，绝不作为主名单覆盖 config.yaml 或活体数据库
+                val poolPaths = allPaths.filter { it.endsWith("/voice_pool.yaml") || it == "$activeRoot/voice_pool.yaml" }
+                for (p in poolPaths) {
+                    val content = execPrivilegedShell("cat '$p'").second
+                    if (content.isBlank()) continue
+                    scannedCount++
+                    val pack = runCatching {
+                        VoicePackImporter.parseVoicePoolYamlRich(content)
+                    }.getOrNull() ?: continue
+                    for (v in pack.voices) {
+                        if (v.engineCode.equals("audios", ignoreCase = true)) continue
+                        poolMetaVoices.putIfAbsent(v.id, v)
+                    }
+                }
+            }
+        }
+
+        if (liveTtsVoices.isEmpty() && configVoices.isEmpty() && !status.canDirectRead) {
             return@withContext ShizukuReadResult(
                 success = false,
                 message = status.summary
             )
         }
 
-        val activeRoot = findActiveMultiTtsRoot() ?: return@withContext ShizukuReadResult(
-            success = false,
-            message = "未找到原版 MultiTTS 数据目录，请确认已安装并至少打开过一次 MultiTTS"
+        val merged = mergeLiveVoicesWithDiskMetadata(
+            liveVoices = liveTtsVoices,
+            configVoices = configVoices,
+            poolMetaVoices = poolMetaVoices,
+            engineMetaByCode = engineMetaByCode,
+            rootDeclaredEngineCodes = rootDeclaredEngineCodes
         )
 
-        val findCmd = "find '$activeRoot' -maxdepth 4 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' -o -name 'engines.yaml' \\) 2>/dev/null"
-        val (rc, out) = execPrivilegedShell(findCmd)
-        if (rc != 0 || out.isBlank()) {
-            return@withContext ShizukuReadResult(
-                success = false,
-                sourceRoot = activeRoot,
-                message = "已连接 $activeRoot，但未扫描到 voice_pool.yaml 或 config.yaml"
-            )
-        }
-
-        val allPaths = out.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) }
-            .toList()
-
-        val byParent = allPaths.groupBy { it.substringBeforeLast('/', "") }
-        val engineMetaByCode = LinkedHashMap<String, OnlineEngineMeta>()
-        val onlineIds = LinkedHashSet<String>()
-        val voiceParams = LinkedHashMap<String, String>()
-        val voiceSourcePaths = LinkedHashMap<String, String>()
-        val configVoices = LinkedHashMap<String, VoiceProfile>()
-        var scannedCount = 0
-
-        // Step 1: 扫描非音效目录的 engines.yaml + config.yaml，拿到真实引擎名、在线标识与源路径
-        for ((_, groupPaths) in byParent) {
-            val cfgPath = groupPaths.firstOrNull { it.endsWith("/config.yaml") } ?: continue
-            val engPath = groupPaths.firstOrNull { it.endsWith("/engines.yaml") }
-            val cfgText = execPrivilegedShell("cat '$cfgPath'").second
-            if (cfgText.isBlank()) continue
-            val engText = engPath?.let { execPrivilegedShell("cat '$it'").second }
-            scannedCount++
-            val pack = runCatching {
-                VoicePackImporter.parseYamlPairRich(engText, cfgText)
-            }.getOrNull() ?: continue
-
-            for (meta in pack.engines) {
-                if (meta.engineCode.equals("audios", ignoreCase = true)) continue
-                engineMetaByCode[meta.engineCode] = meta
-            }
-            voiceParams.putAll(pack.voiceParams)
-            for (v in pack.voices) {
-                if (v.engineCode.equals("audios", ignoreCase = true)) continue
-                if (v.isOnline) onlineIds.add(v.id)
-                voiceSourcePaths.putIfAbsent(v.id, cfgPath)
-                configVoices.putIfAbsent(v.id, v)
-            }
-        }
-
-        // Step 2: 若存在 voice_pool.yaml，严格以它作为 MultiTTS 界面当前活跃音色的镜像真源
-        val poolPaths = allPaths.filter { it.endsWith("/voice_pool.yaml") || it == "$activeRoot/voice_pool.yaml" }
-        val poolVoices = LinkedHashMap<String, VoiceProfile>()
-        for (p in poolPaths) {
-            val content = execPrivilegedShell("cat '$p'").second
-            if (content.isBlank()) continue
-            scannedCount++
-            val pack = runCatching {
-                VoicePackImporter.parseVoicePoolYamlRich(content)
-            }.getOrNull() ?: continue
-
-            for (meta in pack.engines) {
-                if (meta.engineCode.equals("audios", ignoreCase = true)) continue
-                engineMetaByCode.putIfAbsent(meta.engineCode, meta)
-            }
-            for (v in pack.voices) {
-                if (v.engineCode.equals("audios", ignoreCase = true)) continue
-                val realMeta = engineMetaByCode[v.engineCode]
-                val realEngineName = realMeta?.engineName?.takeIf { it.isNotBlank() } ?: v.engineName
-                val realOnline = v.isOnline || (v.id in onlineIds) || (realMeta?.isOnline == true)
-                if (realOnline) onlineIds.add(v.id)
-                val enriched = v.copy(
-                    engineName = realEngineName,
-                    speakerName = "$realEngineName•${v.displayName}",
-                    isOnline = realOnline
-                )
-                poolVoices.putIfAbsent(enriched.id, enriched)
-                voiceSourcePaths.putIfAbsent(enriched.id, p)
-            }
-        }
-
-        val finalVoices = if (poolVoices.isNotEmpty()) {
-            poolVoices.values.toList()
-        } else {
-            configVoices.values.toList()
-        }
-
-        if (finalVoices.isEmpty()) {
+        if (merged.isEmpty()) {
             return@withContext ShizukuReadResult(
                 success = false,
                 scannedFiles = scannedCount,
-                sourceRoot = activeRoot,
-                message = "读取了 $scannedCount 个配置文件，但未解析出有效音色"
+                sourceRoot = activeRoot.orEmpty(),
+                message = if (activeRoot == null && liveTtsVoices.isEmpty()) {
+                    "未读取到原版 MultiTTS 活跃音色，请先打开一次 MultiTTS 确认已有音色后重试"
+                } else {
+                    "读取了 $scannedCount 个配置文件，但未解析出有效音色"
+                }
             )
+        }
+
+        val activeEngineCodes = merged.map { it.engineCode }.toSet()
+        val finalEngines = activeEngineCodes.map { code ->
+            engineMetaByCode[code] ?: OnlineEngineMeta(
+                engineCode = code,
+                engineName = merged.firstOrNull { it.engineCode == code }?.engineName ?: code,
+                engineType = if (merged.any { it.engineCode == code && it.isOnline }) "online" else "inner",
+                isOnline = merged.any { it.engineCode == code && it.isOnline }
+            )
+        }
+        val finalOnlineIds = merged.filter { it.isOnline }.mapTo(LinkedHashSet()) { it.id }
+
+        val sourceLabel = if (liveTtsVoices.isNotEmpty()) {
+            "已与 MultiTTS 实时数据库镜像同步 ${merged.size} 个活跃音色（${activeEngineCodes.size} 个引擎）"
+        } else {
+            "已从 MultiTTS 配置同步 ${merged.size} 个音色（${activeEngineCodes.size} 个引擎，自动排除音效库）"
         }
 
         ShizukuReadResult(
             success = true,
-            voices = finalVoices,
-            onlineEngines = engineMetaByCode.values.toList(),
-            onlineVoiceIds = onlineIds,
-            voiceParams = voiceParams,
-            voiceSourcePaths = voiceSourcePaths,
+            voices = merged,
+            onlineEngines = finalEngines,
+            onlineVoiceIds = finalOnlineIds,
+            voiceParams = voiceParams.filterKeys { k -> merged.any { it.id == k } },
+            voiceSourcePaths = voiceSourcePaths.filterKeys { k -> merged.any { it.id == k } },
             scannedFiles = scannedCount,
-            sourceRoot = activeRoot,
-            message = "已从 MultiTTS 读取 ${finalVoices.size} 个活跃音色（自动排除音效库）"
+            sourceRoot = activeRoot.orEmpty(),
+            message = sourceLabel
         )
+    }
+
+    /**
+     * 核心对账逻辑（纯函数，便于单元测试）：
+     *   - 当 MultiTTS 实时活体音色列表（TTSService.onGetVoices）非空时，严格以活体名单为唯一真源：
+     *     既自动剔除磁盘残留的已卸载/旧 voice_pool 幽灵引擎，又确保所有数据库内活跃引擎（含无 config.yaml 的引擎）100% 不漏导；
+     *   - 当实时枚举为空（如超 1MB Binder 上限）时，以 config.yaml 为主（若有根 engines.yaml 声明则按声明引擎过滤），绝不让旧 voice_pool.yaml 覆盖 config.yaml。
+     */
+    internal fun mergeLiveVoicesWithDiskMetadata(
+        liveVoices: List<LiveTtsVoiceSnapshot>,
+        configVoices: Map<String, VoiceProfile>,
+        poolMetaVoices: Map<String, VoiceProfile>,
+        engineMetaByCode: Map<String, OnlineEngineMeta>,
+        rootDeclaredEngineCodes: Set<String>
+    ): List<VoiceProfile> {
+        val configByLowerId = configVoices.values.associateBy { it.id.lowercase() }
+        val poolByLowerId = poolMetaVoices.values.associateBy { it.id.lowercase() }
+        val engineMetaByLowerCode = engineMetaByCode.entries.associate { it.key.lowercase() to it.value }
+
+        if (liveVoices.isNotEmpty()) {
+            val out = LinkedHashMap<String, VoiceProfile>()
+            for (lv in liveVoices) {
+                val rawName = lv.name.trim()
+                if (rawName.isBlank()) continue
+                val splitIdx = rawName.indexOf('_')
+                val parsedEngineCode = if (splitIdx > 0) rawName.substring(0, splitIdx) else "multitts"
+                val parsedSpeakerCode = if (splitIdx > 0) rawName.substring(splitIdx + 1) else rawName
+                if (parsedEngineCode.equals("audios", ignoreCase = true) ||
+                    parsedEngineCode.equals("audio", ignoreCase = true) ||
+                    parsedEngineCode.equals("sfx", ignoreCase = true)
+                ) continue
+
+                val diskHit = configByLowerId[rawName.lowercase()]
+                    ?: poolByLowerId[rawName.lowercase()]
+                val meta = engineMetaByLowerCode[parsedEngineCode.lowercase()]
+
+                if (diskHit != null) {
+                    val realEngineName = meta?.engineName?.takeIf { it.isNotBlank() }
+                        ?: diskHit.engineName.takeIf { it.isNotBlank() && !it.equals(parsedEngineCode, ignoreCase = true) }
+                        ?: VoicePackImporter.resolveReadableEngineName(parsedEngineCode)
+                    val realOnline = diskHit.isOnline || lv.isNetworkRequired || (meta?.isOnline == true)
+                    out.putIfAbsent(
+                        diskHit.id,
+                        diskHit.copy(
+                            engineName = realEngineName,
+                            speakerName = "$realEngineName•${diskHit.displayName}",
+                            isOnline = realOnline
+                        )
+                    )
+                } else {
+                    // 磁盘上没有对应 config.yaml（如 IssTTS/Samsung/Vocalizer 或导入后清除了 yaml 的引擎），直接从活体 Voice 构建
+                    val featureName = extractFeatureValue(lv.features, listOf("name=", "displayName=", "speakerName="))
+                    val featureDesc = extractFeatureValue(lv.features, listOf("desc=", "description=", "group="))
+                    val featureGender = extractFeatureValue(lv.features, listOf("gender="))
+                    val displayName = featureName?.takeIf { it.isNotBlank() } ?: parsedSpeakerCode
+                    val desc = featureDesc.orEmpty()
+                    val engineName = meta?.engineName?.takeIf { it.isNotBlank() }
+                        ?: VoicePackImporter.resolveReadableEngineName(parsedEngineCode)
+                    val isOnline = lv.isNetworkRequired ||
+                        (meta?.isOnline == true) ||
+                        OnlineEngineConfigStore.inferIsOnline(parsedEngineCode, "", null, "")
+                    val gender = when (featureGender) {
+                        "0", "female", "FEMALE" -> Gender.FEMALE
+                        "1", "male", "MALE" -> Gender.MALE
+                        else -> VoicePackImporter.inferGenderFromDesc(displayName, desc)
+                    }
+                    val pool = VoicePackImporter.classifyPool(parsedEngineCode, parsedSpeakerCode, displayName, desc, gender)
+                    val isNarrator = displayName.contains("🎙") || desc.contains("旁白")
+                    out.putIfAbsent(
+                        rawName,
+                        VoiceProfile(
+                            id = rawName,
+                            engineCode = parsedEngineCode,
+                            engineName = engineName,
+                            speakerCode = parsedSpeakerCode,
+                            displayName = displayName,
+                            speakerName = "$engineName•$displayName",
+                            desc = desc,
+                            sampleRate = 24000,
+                            gender = gender,
+                            pool = pool,
+                            isNarrator = isNarrator,
+                            isDuplicateLowQuality = false,
+                            tier = VoiceTier.C,
+                            naturalnessScore = 80.0,
+                            isCustomImported = true,
+                            isOnline = isOnline
+                        )
+                    )
+                }
+            }
+            if (out.isNotEmpty()) {
+                return out.values.toList()
+            }
+        }
+
+        // 兜底：实时枚举不可用时，严格以 config.yaml 为主（若有根 engines.yaml 声明则按声明引擎过滤，绝不让旧 voice_pool.yaml 覆盖）
+        if (configVoices.isNotEmpty()) {
+            val filtered = if (rootDeclaredEngineCodes.isNotEmpty()) {
+                val matched = configVoices.values.filter { it.engineCode.lowercase() in rootDeclaredEngineCodes }
+                if (matched.isNotEmpty()) matched else configVoices.values.toList()
+            } else {
+                configVoices.values.toList()
+            }
+            return filtered.map { v ->
+                val meta = engineMetaByLowerCode[v.engineCode.lowercase()]
+                val realEngineName = meta?.engineName?.takeIf { it.isNotBlank() }
+                    ?: v.engineName.takeIf { it.isNotBlank() && !it.equals(v.engineCode, ignoreCase = true) }
+                    ?: VoicePackImporter.resolveReadableEngineName(v.engineCode)
+                v.copy(
+                    engineName = realEngineName,
+                    speakerName = "$realEngineName•${v.displayName}"
+                )
+            }
+        }
+
+        return emptyList()
+    }
+
+    private fun extractFeatureValue(features: Set<String>, prefixes: List<String>): String? {
+        for (p in prefixes) {
+            val hit = features.firstOrNull { it.startsWith(p, ignoreCase = true) }
+            if (hit != null) return hit.substring(p.length).trim()
+        }
+        return null
+    }
+
+    /** 直接绑定原版 org.nobody.multitts 的 TextToSpeechService，获取其 AppDatabase 实时活跃音色表 */
+    private suspend fun queryLiveMultiTtsVoices(context: Context): List<LiveTtsVoiceSnapshot> {
+        val installed = runCatching {
+            context.packageManager.getPackageInfo("org.nobody.multitts", 0)
+            true
+        }.getOrDefault(false)
+        if (!installed) return emptyList()
+
+        val ready = CompletableDeferred<Boolean>()
+        var tts: TextToSpeech? = null
+        return try {
+            tts = TextToSpeech(
+                context.applicationContext,
+                { status -> ready.complete(status == TextToSpeech.SUCCESS) },
+                "org.nobody.multitts"
+            )
+            val ok = withTimeoutOrNull(6000L) { ready.await() } == true
+            if (!ok) return emptyList()
+            val rawVoices = runCatching { tts.voices }.getOrNull().orEmpty()
+            rawVoices.map { v ->
+                LiveTtsVoiceSnapshot(
+                    name = v.name.orEmpty(),
+                    isNetworkRequired = v.isNetworkConnectionRequired,
+                    features = v.features.orEmpty()
+                )
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            runCatching { tts?.shutdown() }
+        }
     }
 
     /**
