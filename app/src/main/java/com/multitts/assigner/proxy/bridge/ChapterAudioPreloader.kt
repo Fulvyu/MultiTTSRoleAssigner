@@ -54,18 +54,16 @@ class ChapterAudioPreloader(
     private val liveRequestsInFlight = AtomicInteger(0)
     private val cacheEpoch = AtomicLong(1L)
 
-    // 有界 LRU WAV 内存缓存（上限 28 MB / 90 段，足以完整装下一整章网文）
+    // 有界 LRU WAV 内存缓存（容量随用户设置的预加载章节数 1~5 章动态伸缩，最高 96 MB / 350 段）
     private val cacheLock = Any()
-    private val audioCache = LinkedHashMap<String, CachedAudioEntry>(96, 0.75f, true)
+    private val audioCache = LinkedHashMap<String, CachedAudioEntry>(128, 0.75f, true)
     private var totalCachedBytes: Long = 0L
-    private val maxCacheBytes: Long = 28L * 1024L * 1024L
-    private val maxCacheEntries: Int = 90
 
     // 本地已抽取段落文件与章节索引缓存
     private val extractedBookFiles = ConcurrentHashMap<Long, File>()
     private val chapterIndexCache = ConcurrentHashMap<Long, ParagraphFileChapterIndex>()
 
-    // 当前活跃章节内存镜像（O(1) 定位当前播放段，避免反复扫盘）
+    // 当前活跃章节及后续预读章节内存镜像（O(1) 定位当前播放段，避免反复扫盘）
     @Volatile
     private var activeBookKey: String = ""
     @Volatile
@@ -73,7 +71,9 @@ class ChapterAudioPreloader(
     @Volatile
     private var activeChapterParagraphs: List<String> = emptyList()
     @Volatile
-    private var nextChapterParagraphs: List<String> = emptyList()
+    private var upcomingChapters: List<List<String>> = emptyList()
+    @Volatile
+    private var loadedUpcomingTargetCount: Int = 0
     @Volatile
     private var playbackCursor: Int = -1
 
@@ -93,9 +93,10 @@ class ChapterAudioPreloader(
         if (next < 0) liveRequestsInFlight.set(0)
     }
 
-    /** 任何调音/音色/角色变更后立即失效旧 WAV 缓存 */
+    /** 任何调音/音色/角色/预加载章数变更后立即失效旧 WAV 缓存 */
     fun invalidateCache() {
         cacheEpoch.incrementAndGet()
+        prebuildJob?.cancel()
         synchronized(cacheLock) {
             audioCache.clear()
             totalCachedBytes = 0L
@@ -104,6 +105,7 @@ class ChapterAudioPreloader(
 
     /** 0ms 查询已提前合成好的整段 WAV 音频 */
     fun lookupCachedWav(bookKey: String, paragraph: String, settings: ProxySettings): ByteArray? {
+        if (settings.preloadChapterCount <= 0) return null
         val norm = normalizeForAudioKey(paragraph)
         if (norm.length < 2) return null
         val sig = buildTuningSignature(settings)
@@ -115,30 +117,46 @@ class ChapterAudioPreloader(
     }
 
     /**
-     * 实时 /tts 返回后异步调用：推进游标并确保当前整章（及下一章开头）在后台持续预合成。
+     * 实时 /tts 返回后异步调用：推进游标并确保按用户设置的预加载章节数（0~5 章）在后台持续预合成。
      */
     fun onParagraphServed(bookKey: String, paragraph: String, settings: ProxySettings) {
+        val preloadCount = settings.preloadChapterCount.coerceIn(0, 5)
+        if (preloadCount <= 0) {
+            prebuildJob?.cancel()
+            return
+        }
         val norm = normalizeForAudioKey(paragraph)
         if (norm.length < 4) return
+
+        val neededUpcoming = (preloadCount - 1).coerceAtLeast(0)
 
         // 1. 快路径：命中当前已加载的章节段落，直接推进游标
         if (bookKey == activeBookKey && activeChapterParagraphs.isNotEmpty()) {
             val hitIdx = findParagraphIndexInList(activeChapterParagraphs, norm, playbackCursor)
             if (hitIdx >= 0) {
                 playbackCursor = hitIdx
-                ensurePrebuildRunning(bookKey, settings)
+                // 若用户调大了预加载章数且后续章尚未补齐，顺手拉取缺失的后续章
+                if (activeChapterIdx >= 0 && loadedUpcomingTargetCount < neededUpcoming) {
+                    launchChapterLocateAndPrebuild(bookKey, norm, settings, preloadNextOnly = true)
+                } else {
+                    ensurePrebuildRunning(bookKey, settings)
+                }
                 return
             }
-            // 若命中了已预读的下一章，平滑切换为当前章
-            if (nextChapterParagraphs.isNotEmpty()) {
-                val nextHit = findParagraphIndexInList(nextChapterParagraphs, norm, 0)
-                if (nextHit >= 0) {
-                    activeChapterIdx = if (activeChapterIdx >= 0) activeChapterIdx + 1 else -1
-                    activeChapterParagraphs = nextChapterParagraphs
-                    nextChapterParagraphs = emptyList()
-                    playbackCursor = nextHit
-                    launchChapterLocateAndPrebuild(bookKey, norm, settings, preloadNextOnly = true)
-                    return
+            // 若命中了已预读的后续某章，平滑推进章节窗口并补齐尾部章节
+            val upcomingSnap = upcomingChapters
+            if (upcomingSnap.isNotEmpty()) {
+                for (uIdx in upcomingSnap.indices) {
+                    val nextHit = findParagraphIndexInList(upcomingSnap[uIdx], norm, 0)
+                    if (nextHit >= 0) {
+                        activeChapterIdx = if (activeChapterIdx >= 0) activeChapterIdx + uIdx + 1 else -1
+                        activeChapterParagraphs = upcomingSnap[uIdx]
+                        upcomingChapters = upcomingSnap.drop(uIdx + 1)
+                        loadedUpcomingTargetCount = upcomingChapters.size
+                        playbackCursor = nextHit
+                        launchChapterLocateAndPrebuild(bookKey, norm, settings, preloadNextOnly = true)
+                        return
+                    }
                 }
             }
         }
@@ -157,6 +175,11 @@ class ChapterAudioPreloader(
         settings: ProxySettings,
         preloadNextOnly: Boolean
     ) {
+        val targetChapters = settings.preloadChapterCount.coerceIn(0, 5)
+        if (targetChapters <= 0) {
+            prebuildJob?.cancel()
+            return
+        }
         val oldJob = prebuildJob
         prebuildJob = scope.launch {
             oldJob?.cancel()
@@ -166,7 +189,7 @@ class ChapterAudioPreloader(
                     lastLocateFailAtMs = System.currentTimeMillis()
                     return@launch
                 }
-                val loaded = loadCurrentAndNextChapter(book, normParagraph, preloadNextOnly)
+                val loaded = loadChaptersWindow(book, normParagraph, preloadNextOnly, targetChapters)
                 if (!loaded) {
                     lastLocateFailAtMs = System.currentTimeMillis()
                     return@launch
@@ -178,6 +201,10 @@ class ChapterAudioPreloader(
     }
 
     private fun ensurePrebuildRunning(bookKey: String, settings: ProxySettings) {
+        if (settings.preloadChapterCount <= 0) {
+            prebuildJob?.cancel()
+            return
+        }
         if (prebuildJob?.isActive == true && activeBookKey == bookKey) return
         prebuildJob = scope.launch {
             runCatching {
@@ -187,8 +214,8 @@ class ChapterAudioPreloader(
     }
 
     /**
-     * 核心后台整章预合成循环：
-     * 从 playbackCursor + 1 起，持续预合成当前章剩余全部段落 + 下一章开头 12 段。
+     * 核心后台多章预合成循环：
+     * 从 playbackCursor + 1 起，按用户设置的预加载章数（1~5 章）持续预合成后续段落。
      */
     private suspend fun runPrebuildLoop(bookKey: String, initialSettings: ProxySettings) {
         val startEpoch = cacheEpoch.get()
@@ -196,6 +223,10 @@ class ChapterAudioPreloader(
         var synthIdx = currentCursor + 1
 
         while (scope.isActive && activeBookKey == bookKey && cacheEpoch.get() == startEpoch) {
+            val curSettings = settingsProvider()
+            val preloadCount = curSettings.preloadChapterCount.coerceIn(0, 5)
+            if (preloadCount <= 0) break
+
             // 若用户跳到更后面，自动快进到用户当前位置之后
             val latestCursor = playbackCursor
             if (latestCursor > currentCursor) {
@@ -205,20 +236,26 @@ class ChapterAudioPreloader(
                 }
             }
 
-            // 构造当前章剩余 + 下一章开头 12 段的连续视窗（单次最多提前缓存 65 段，覆盖完整一章）
+            // 构造当前章剩余 + 后续 (preloadCount - 1) 章的连续视窗
             val curList = activeChapterParagraphs
-            val nextList = nextChapterParagraphs.take(12)
-            val totalAvailable = curList.size + nextList.size
-            val maxAheadIdx = minOf(totalAvailable - 1, currentCursor + 65)
+            val extraCount = (preloadCount - 1).coerceAtLeast(0)
+            val upcomingFlat = if (extraCount > 0) {
+                upcomingChapters.take(extraCount).flatten()
+            } else {
+                emptyList()
+            }
+            val totalAvailable = curList.size + upcomingFlat.size
+            val maxAhead = maxAheadParagraphsFor(preloadCount)
+            val maxAheadIdx = minOf(totalAvailable - 1, currentCursor + maxAhead)
             if (synthIdx > maxAheadIdx || synthIdx < 0) {
-                // 本章及下一章开头已全部预合成完毕，安静退出
+                // 目标预加载窗口已全部预合成完毕，安静退出
                 break
             }
 
-            val para = if (synthIdx < curList.size) curList[synthIdx] else nextList[synthIdx - curList.size]
+            val para = if (synthIdx < curList.size) curList[synthIdx] else upcomingFlat[synthIdx - curList.size]
             val lookahead = when {
                 synthIdx + 1 < curList.size -> curList[synthIdx + 1]
-                synthIdx + 1 < totalAvailable -> nextList[synthIdx + 1 - curList.size]
+                synthIdx + 1 < totalAvailable -> upcomingFlat[synthIdx + 1 - curList.size]
                 else -> null
             }
             synthIdx++
@@ -226,7 +263,6 @@ class ChapterAudioPreloader(
             val norm = normalizeForAudioKey(para)
             if (norm.length < 2) continue
 
-            val curSettings = settingsProvider()
             val sig = buildTuningSignature(curSettings)
             val key = buildAudioKey(bookKey, norm, sig)
             val alreadyCached = synchronized(cacheLock) { audioCache.containsKey(key) }
@@ -272,7 +308,7 @@ class ChapterAudioPreloader(
 
             val wav = synthResult?.wavBytes
             if (wav != null && wav.size > 44 && cacheEpoch.get() == startEpoch) {
-                putAudioCache(key, wav)
+                putAudioCache(key, wav, preloadCount)
             }
 
             // 温和节流，保持手机不发烫且随时可被实时请求抢占
@@ -281,12 +317,15 @@ class ChapterAudioPreloader(
         }
     }
 
-    private suspend fun loadCurrentAndNextChapter(
+    private suspend fun loadChaptersWindow(
         book: BookProjectEntity,
         normParagraph: String,
-        preloadNextOnly: Boolean
+        preloadNextOnly: Boolean,
+        targetChapterCount: Int
     ): Boolean {
-        // 1. 优先从本地持久化书库文件读取（0 网络延迟、支持整章与下一章秒读）
+        val neededUpcoming = (targetChapterCount - 1).coerceIn(0, 4)
+
+        // 1. 优先从本地持久化书库文件读取（0 网络延迟、支持多章秒读）
         if (!book.sourceUri.isNullOrBlank()) {
             val paraFile = ensureLocalParagraphFile(book)
             if (paraFile != null) {
@@ -295,24 +334,36 @@ class ChapterAudioPreloader(
                 }
                 if (index.chapters.isNotEmpty()) {
                     if (preloadNextOnly && activeChapterIdx in index.chapters.indices) {
-                        val nextIdx = activeChapterIdx + 1
-                        nextChapterParagraphs = if (nextIdx in index.chapters.indices) {
-                            val span = index.chapters[nextIdx]
-                            readChapterParagraphs(paraFile, span.startLine, span.endLineExclusive)
-                        } else emptyList()
+                        val loadedUpcoming = buildList {
+                            for (offset in 1..neededUpcoming) {
+                                val nextIdx = activeChapterIdx + offset
+                                if (nextIdx in index.chapters.indices) {
+                                    val span = index.chapters[nextIdx]
+                                    add(readChapterParagraphs(paraFile, span.startLine, span.endLineExclusive))
+                                }
+                            }
+                        }
+                        upcomingChapters = loadedUpcoming
+                        loadedUpcomingTargetCount = neededUpcoming
                         return true
                     }
                     val matchedCh = locateChapterIndexInFile(paraFile, index, normParagraph, activeChapterIdx)
                     if (matchedCh in index.chapters.indices) {
                         val span = index.chapters[matchedCh]
                         val curParas = readChapterParagraphs(paraFile, span.startLine, span.endLineExclusive)
-                        val nextParas = if (matchedCh + 1 in index.chapters.indices) {
-                            val nextSpan = index.chapters[matchedCh + 1]
-                            readChapterParagraphs(paraFile, nextSpan.startLine, nextSpan.endLineExclusive)
-                        } else emptyList()
+                        val loadedUpcoming = buildList {
+                            for (offset in 1..neededUpcoming) {
+                                val nextIdx = matchedCh + offset
+                                if (nextIdx in index.chapters.indices) {
+                                    val nextSpan = index.chapters[nextIdx]
+                                    add(readChapterParagraphs(paraFile, nextSpan.startLine, nextSpan.endLineExclusive))
+                                }
+                            }
+                        }
                         activeChapterIdx = matchedCh
                         activeChapterParagraphs = curParas
-                        nextChapterParagraphs = nextParas
+                        upcomingChapters = loadedUpcoming
+                        loadedUpcomingTargetCount = neededUpcoming
                         playbackCursor = findParagraphIndexInList(curParas, normParagraph, 0).coerceAtLeast(0)
                         return curParas.isNotEmpty()
                     }
@@ -320,7 +371,7 @@ class ChapterAudioPreloader(
             }
         }
 
-        // 2. 其次从 Legado 阅读 Web 服务拉取当前章与下一章
+        // 2. 其次从 Legado 阅读 Web 服务拉取当前章及后续 (targetChapterCount - 1) 章
         val bookUrl = book.legadoBookUrl.takeIf { it.isNotBlank() } ?: return false
         val legadoCfg = legadoConfigProvider()
         val chapters = runCatching {
@@ -329,13 +380,21 @@ class ChapterAudioPreloader(
         if (chapters.isEmpty()) return false
 
         if (preloadNextOnly && activeChapterIdx in chapters.indices) {
-            val nextIdx = activeChapterIdx + 1
-            nextChapterParagraphs = if (nextIdx in chapters.indices) {
-                val raw = runCatching {
-                    LegadoClient.fetchChapterContent(context, legadoCfg, bookUrl, chapters[nextIdx].index, null).getOrNull()
-                }.getOrNull().orEmpty()
-                LegadoClient.splitContentToParagraphs(raw)
-            } else emptyList()
+            val existing = upcomingChapters.take(neededUpcoming)
+            val loadedUpcoming = ArrayList<List<String>>(neededUpcoming)
+            loadedUpcoming.addAll(existing)
+            for (offset in (existing.size + 1)..neededUpcoming) {
+                val nextIdx = activeChapterIdx + offset
+                if (nextIdx in chapters.indices) {
+                    val raw = runCatching {
+                        LegadoClient.fetchChapterContent(context, legadoCfg, bookUrl, chapters[nextIdx].index, null).getOrNull()
+                    }.getOrNull().orEmpty()
+                    val paras = LegadoClient.splitContentToParagraphs(raw)
+                    if (paras.isNotEmpty()) loadedUpcoming.add(paras)
+                }
+            }
+            upcomingChapters = loadedUpcoming
+            loadedUpcomingTargetCount = neededUpcoming
             return true
         }
 
@@ -369,16 +428,23 @@ class ChapterAudioPreloader(
         if (matchedIdx < 0) return false
 
         val curParas = fetchedMap[matchedIdx].orEmpty()
-        val nextParas = if (matchedIdx + 1 in chapters.indices) {
-            fetchedMap[matchedIdx + 1] ?: runCatching {
-                val raw = LegadoClient.fetchChapterContent(context, legadoCfg, bookUrl, chapters[matchedIdx + 1].index, null).getOrNull().orEmpty()
-                LegadoClient.splitContentToParagraphs(raw)
-            }.getOrNull().orEmpty()
-        } else emptyList()
+        val loadedUpcoming = buildList {
+            for (offset in 1..neededUpcoming) {
+                val nextIdx = matchedIdx + offset
+                if (nextIdx in chapters.indices) {
+                    val paras = fetchedMap[nextIdx] ?: runCatching {
+                        val raw = LegadoClient.fetchChapterContent(context, legadoCfg, bookUrl, chapters[nextIdx].index, null).getOrNull().orEmpty()
+                        LegadoClient.splitContentToParagraphs(raw)
+                    }.getOrNull().orEmpty()
+                    if (paras.isNotEmpty()) add(paras)
+                }
+            }
+        }
 
         activeChapterIdx = matchedIdx
         activeChapterParagraphs = curParas
-        nextChapterParagraphs = nextParas
+        upcomingChapters = loadedUpcoming
+        loadedUpcomingTargetCount = neededUpcoming
         playbackCursor = findParagraphIndexInList(curParas, normParagraph, 0).coerceAtLeast(0)
         return curParas.isNotEmpty()
     }
@@ -492,13 +558,15 @@ class ChapterAudioPreloader(
         return false
     }
 
-    private fun putAudioCache(key: String, wavBytes: ByteArray) {
+    private fun putAudioCache(key: String, wavBytes: ByteArray, preloadCount: Int) {
+        val maxBytes = maxCacheBytesFor(preloadCount)
+        val maxEntries = maxCacheEntriesFor(preloadCount)
         synchronized(cacheLock) {
             audioCache.remove(key)?.let { old -> totalCachedBytes -= old.wavBytes.size }
             audioCache[key] = CachedAudioEntry(wavBytes)
             totalCachedBytes += wavBytes.size
             val iter = audioCache.entries.iterator()
-            while ((totalCachedBytes > maxCacheBytes || audioCache.size > maxCacheEntries) && iter.hasNext()) {
+            while ((totalCachedBytes > maxBytes || audioCache.size > maxEntries) && iter.hasNext()) {
                 val oldest = iter.next()
                 if (oldest.key == key) break
                 totalCachedBytes -= oldest.value.wavBytes.size
@@ -506,6 +574,15 @@ class ChapterAudioPreloader(
             }
         }
     }
+
+    private fun maxCacheBytesFor(preloadCount: Int): Long =
+        (20L * preloadCount).coerceIn(20L, 96L) * 1024L * 1024L
+
+    private fun maxCacheEntriesFor(preloadCount: Int): Int =
+        (70 * preloadCount).coerceIn(70, 350)
+
+    private fun maxAheadParagraphsFor(preloadCount: Int): Int =
+        (65 * preloadCount).coerceIn(65, 320)
 
     private fun buildTuningSignature(settings: ProxySettings): String {
         val gSpd = (settings.globalVoiceSpeed * 100).toInt()

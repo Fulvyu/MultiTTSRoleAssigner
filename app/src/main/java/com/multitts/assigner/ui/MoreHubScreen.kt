@@ -205,6 +205,39 @@ fun MoreHubScreen(
             )
         }
 
+        // 听书音频预加载章节数（0 ~ 5 章可调，默认 2 章）
+        BentoCard {
+            val preloadOptions = listOf(0, 1, 2, 3, 4, 5)
+            val currentPreload = settings.preloadChapterCount.coerceIn(0, 5)
+            Text(
+                text = "听书音频预加载章节数",
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = palette.textPrimary
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = when (currentPreload) {
+                    0 -> "已关闭音频预加载（仅实时合成当前句，内存占用最低）"
+                    1 -> "提前预加载当前章剩余段落（纯内存缓冲，实时听书优先抢占）"
+                    else -> "提前预加载当前章 + 后续 ${currentPreload - 1} 章（共 $currentPreload 章，纯内存缓冲，实时听书优先抢占）"
+                },
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            BentoSegmentedBar(
+                items = preloadOptions,
+                selected = currentPreload,
+                labelProvider = { c ->
+                    if (c == 0) "关闭" else "${c}章"
+                },
+                onSelect = { c ->
+                    viewModel.updateSettings { it.copy(preloadChapterCount = c) }
+                }
+            )
+        }
+
         BentoCard(contentPadding = PaddingValues(0.dp)) {
             BentoMenuItemRow(
                 icon = Icons.Default.Memory,

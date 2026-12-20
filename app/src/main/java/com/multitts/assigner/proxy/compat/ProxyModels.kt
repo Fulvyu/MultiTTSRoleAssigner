@@ -347,7 +347,9 @@ data class ProxySettings(
     /** 全局基准音量增益 (0.3x ~ 1.5x)，与单音色音量相乘生效 */
     val globalVoiceVolume: Float = 1.0f,
     /** MultiTTS 音色库连接模式：DIRECTORY_SAF（免 Root 目录同步）或 SHIZUKU_DIRECT（Shizuku 权限直读直写） */
-    val voiceSyncMode: VoiceSyncMode = VoiceSyncMode.DIRECTORY_SAF
+    val voiceSyncMode: VoiceSyncMode = VoiceSyncMode.DIRECTORY_SAF,
+    /** 听书音频预加载章节数：0=关闭，1=仅当前章，2=当前章+下1章，最高 5 章（默认 2 章） */
+    val preloadChapterCount: Int = 2
 )
 
 /** MultiTTS 音色库同步连接模式 */

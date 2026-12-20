@@ -75,6 +75,10 @@ class ChapterDialoguePreloader(
 
     /** 实时听书每播放一段时调用，节流触发后台滑动预读（增强精准与智能切换模式均生效） */
     fun onParagraphPlayed(bookKey: String, paragraph: String, settings: ProxySettings) {
+        if (settings.preloadChapterCount <= 0) {
+            activeJob?.cancel()
+            return
+        }
         if (settings.inferenceMode != InferenceMode.ENHANCED_LOCAL_LLM &&
             settings.inferenceMode != InferenceMode.SMART_HYBRID
         ) return
@@ -152,7 +156,8 @@ class ChapterDialoguePreloader(
         lastLocatedChapterIdx = matchedChapterIdx
 
         val doneSet = preloadedChapters.getOrPut(bookKey) { ConcurrentHashMap.newKeySet() }
-        val targetEnd = minOf(index.chapters.lastIndex, matchedChapterIdx + windowAheadChapters)
+        val aheadChapters = (settings.preloadChapterCount.coerceIn(1, 5) - 1)
+        val targetEnd = minOf(index.chapters.lastIndex, matchedChapterIdx + aheadChapters)
         for (chIdx in matchedChapterIdx..targetEnd) {
             if (chIdx in doneSet) continue
             val span = index.chapters[chIdx]
@@ -208,7 +213,8 @@ class ChapterDialoguePreloader(
 
         lastLocatedChapterIdx = matchedIdx
         val doneSet = preloadedChapters.getOrPut(bookKey) { ConcurrentHashMap.newKeySet() }
-        val targetEnd = minOf(chapters.lastIndex, matchedIdx + windowAheadChapters)
+        val aheadChapters = (settings.preloadChapterCount.coerceIn(1, 5) - 1)
+        val targetEnd = minOf(chapters.lastIndex, matchedIdx + aheadChapters)
         for (chIdx in matchedIdx..targetEnd) {
             if (chIdx in doneSet) continue
             val paras = fetchedMap[chIdx] ?: runCatching {
