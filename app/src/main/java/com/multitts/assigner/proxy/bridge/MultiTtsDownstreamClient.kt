@@ -18,8 +18,10 @@ import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.VoiceTier
 import com.multitts.assigner.proxy.rules.AudioEffectDecoder
 import com.multitts.assigner.proxy.rules.SoundAndRuleRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -109,6 +111,18 @@ class MultiTtsDownstreamClient(
     private var defaultVoiceSnapshot: Voice? = null
     private var cachedRoleVoices: Set<Voice>? = null
     private var lastRoleVoiceApplied: String? = null
+
+    // 正在执行中的合成句柄，供用户点击停止或切换试听音色时立即中断
+    @Volatile
+    private var activeTtsForCancel: TextToSpeech? = null
+    @Volatile
+    private var activeSynthDone: CompletableDeferred<Boolean>? = null
+
+    /** 立即中断正在等待底层 MultiTTS 返回的合成任务（用于试听切换/停止，免等超时） */
+    fun cancelActiveSynthesis() {
+        activeSynthDone?.complete(false)
+        runCatching { activeTtsForCancel?.stop() }
+    }
 
     suspend fun probeStatus(settings: ProxySettings): DownstreamProbeResult = withContext(Dispatchers.IO) {
         val baseUrl = "http://${settings.downstreamHost}:${settings.downstreamPort}"
@@ -610,7 +624,15 @@ class MultiTtsDownstreamClient(
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                val wav = synthesizeOnInstance(narInst, annotatedText, speed, pitch, volume)
+                var wav = synthesizeOnInstance(narInst, annotatedText, speed, pitch, volume)
+                if ((wav == null || wav.size <= 44) && !isTtsConnectionAlive(narInst)) {
+                    teardownAllTtsConnections()
+                    delay(200L)
+                    val retryNar = ensureNarratorTts(ctx)
+                    if (retryNar != null) {
+                        wav = synthesizeOnInstance(retryNar, annotatedText, speed, pitch, volume)
+                    }
+                }
                 if (wav != null && wav.size > 44) {
                     val tagSummary = injectedTags.distinct().take(3).joinToString("、")
                     val detail = if (tagSummary.isNotBlank()) "标注直通($tagSummary)" else "旁白→MultiTTS主音色"
@@ -639,7 +661,15 @@ class MultiTtsDownstreamClient(
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                val wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                var wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                if ((wav == null || wav.size <= 44) && !isTtsConnectionAlive(narInst)) {
+                    teardownAllTtsConnections()
+                    delay(200L)
+                    val retryNar = ensureNarratorTts(ctx)
+                    if (retryNar != null) {
+                        wav = synthesizeOnInstance(retryNar, text, speed, pitch, volume)
+                    }
+                }
                 if (wav != null && wav.size > 44) {
                     return@withLock SynthesisOutcome(
                         wavBytes = wav,
@@ -691,7 +721,8 @@ class MultiTtsDownstreamClient(
         fallbackAnchorTag: String? = null,
         allowDefaultFallback: Boolean = true,
         pitch: Float = 1.0f,
-        volume: Float = 1.0f
+        volume: Float = 1.0f,
+        synthTimeoutMs: Long = if (allowDefaultFallback) DEFAULT_SYNTH_TIMEOUT_MS else AUDITION_SYNTH_TIMEOUT_MS
     ): SynthesisOutcome = synthMutex.withLock {
         if (text.isBlank()) {
             return@withLock SynthesisOutcome(
@@ -789,39 +820,74 @@ class MultiTtsDownstreamClient(
                 }
             } else {
                 // 3a) 先尝试从 MultiTTS tts.voices 真实目录或直构 Voice 精准切音
-                val roleInst = ensureRoleTts(ctx)
+                var roleInst = ensureRoleTts(ctx)
                 var switchDetail = "MultiTTS 未匹配到目标音色"
                 if (roleInst != null) {
-                    val (switchStatus, detail) = applyVoiceOnRoleTts(
+                    var (switchStatus, detail) = applyVoiceOnRoleTts(
                         tts = roleInst,
                         voiceId = voiceId,
                         voiceCode = voiceCode,
                         voiceDisplayName = voiceDisplayName
                     )
+                    // 若 setVoice 返回未命中且底层 MultiTTS Binder 已断开（例如前一个故障音色导致 MultiTTS 崩溃），立即自动重连一次
+                    if (switchStatus == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK && !isTtsConnectionAlive(roleInst)) {
+                        teardownAllTtsConnections()
+                        delay(250L)
+                        roleInst = ensureRoleTts(ctx)
+                        if (roleInst != null) {
+                            val reapplied = applyVoiceOnRoleTts(
+                                tts = roleInst,
+                                voiceId = voiceId,
+                                voiceCode = voiceCode,
+                                voiceDisplayName = voiceDisplayName
+                            )
+                            switchStatus = reapplied.first
+                            detail = reapplied.second
+                        }
+                    }
                     switchDetail = detail
-                    if (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
-                        switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
+                    if (roleInst != null &&
+                        (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
+                            switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK)
                     ) {
-                        var wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume)
+                        var wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume, synthTimeoutMs)
                         if (wav == null || wav.size <= 44) {
-                            // 首次合成失败时重置 roleTts 连接并重新切音重试一次，避免偶发 Binder 断开导致空音频
-                            runCatching { roleTts?.shutdown() }
-                            roleTts = null
-                            roleReady = null
-                            lastRoleVoiceApplied = null
-                            val retryInst = ensureRoleTts(ctx)
-                            if (retryInst != null) {
-                                val (retryStatus, _) = applyVoiceOnRoleTts(
-                                    tts = retryInst,
-                                    voiceId = voiceId,
-                                    voiceCode = voiceCode,
-                                    voiceDisplayName = voiceDisplayName
-                                )
-                                if (retryStatus == VoiceSwitchStatus.CATALOG_MATCH ||
-                                    retryStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
-                                ) {
-                                    wav = synthesizeOnInstance(retryInst, text, speed, pitch, volume)
+                            val aliveAfterFirst = isTtsConnectionAlive(roleInst)
+                            if (!aliveAfterFirst) {
+                                // 关键修复：该音色导致 MultiTTS 进程崩溃/断连，立即销毁全部僵尸句柄防止牵连后续所有正常音色；
+                                // 不再拿同一个致崩音色二次轰炸 MultiTTS
+                                teardownAllTtsConnections()
+                                switchDetail = "MultiTTS 合成该音色时崩溃或断连（已自动重置连接，不影响其他音色）"
+                            } else if (allowDefaultFallback) {
+                                // 听书链路偶发空音频且 MultiTTS 仍存活时，允许重置 roleTts 重试一次
+                                teardownRoleTts()
+                                val retryInst = ensureRoleTts(ctx)
+                                if (retryInst != null) {
+                                    val (retryStatus, _) = applyVoiceOnRoleTts(
+                                        tts = retryInst,
+                                        voiceId = voiceId,
+                                        voiceCode = voiceCode,
+                                        voiceDisplayName = voiceDisplayName
+                                    )
+                                    if (retryStatus == VoiceSwitchStatus.CATALOG_MATCH ||
+                                        retryStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
+                                    ) {
+                                        wav = synthesizeOnInstance(retryInst, text, speed, pitch, volume, synthTimeoutMs)
+                                    }
+                                    if ((wav == null || wav.size <= 44) && !isTtsConnectionAlive(retryInst)) {
+                                        teardownAllTtsConnections()
+                                    }
                                 }
+                                if (wav == null || wav.size <= 44) {
+                                    switchDetail = "已匹配($detail)，但 MultiTTS 返回空音频（请确认该音色在 MultiTTS 内可正常发声）"
+                                }
+                            } else {
+                                // 试听链路：单次超时或空音频直接快速失败并重置默认音色，避免二次等待拉长卡顿
+                                resetRoleTtsDefaultVoice(roleInst)
+                                if (!isTtsConnectionAlive(roleInst)) {
+                                    teardownAllTtsConnections()
+                                }
+                                switchDetail = "已匹配($detail)，但 MultiTTS 返回空音频或超时（该音色在原版 MultiTTS 内可能已损坏）"
                             }
                         }
                         if (wav != null && wav.size > 44) {
@@ -831,7 +897,6 @@ class MultiTtsDownstreamClient(
                                 detail = detail
                             )
                         }
-                        switchDetail = "已匹配($detail)，但 MultiTTS 返回空音频（请确认该音色在 MultiTTS 内可正常发声）"
                     }
                 }
 
@@ -1011,7 +1076,8 @@ class MultiTtsDownstreamClient(
         text: String,
         speed: Int,
         pitch: Float = 1.0f,
-        volume: Float = 1.0f
+        volume: Float = 1.0f,
+        timeoutMs: Long = DEFAULT_SYNTH_TIMEOUT_MS
     ): ByteArray? =
         withContext(Dispatchers.IO) {
             val ctx = context ?: return@withContext null
@@ -1048,30 +1114,77 @@ class MultiTtsDownstreamClient(
                 tempFile.delete()
                 return@withContext null
             }
-            val resCode = runCatching {
-                tts.synthesizeToFile(sanitizedText, Bundle(), tempFile, uttId)
-            }.getOrDefault(TextToSpeech.ERROR)
-            if (resCode != TextToSpeech.SUCCESS) {
-                tempFile.delete()
-                return@withContext null
-            }
+            activeTtsForCancel = tts
+            activeSynthDone = done
+            try {
+                val resCode = runCatching {
+                    tts.synthesizeToFile(sanitizedText, Bundle(), tempFile, uttId)
+                }.getOrDefault(TextToSpeech.ERROR)
+                if (resCode != TextToSpeech.SUCCESS) {
+                    return@withContext null
+                }
 
-            val ok = withTimeoutOrNull(18000L) { done.await() } ?: false
-            val rawBytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
-            tempFile.delete()
-            rawBytes?.let {
-                WavAudioUtils.applyAudioTuning(
-                    wavBytes = it,
-                    speed = speedMul,
-                    pitch = safePitch,
-                    volume = safeVolume
-                )
+                val ok = withTimeoutOrNull(timeoutMs.coerceIn(2500L, 25000L)) { done.await() } ?: false
+                if (!ok) {
+                    runCatching { tts.stop() }
+                }
+                val rawBytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
+                rawBytes?.let {
+                    WavAudioUtils.applyAudioTuning(
+                        wavBytes = it,
+                        speed = speedMul,
+                        pitch = safePitch,
+                        volume = safeVolume
+                    )
+                }
+            } catch (ce: CancellationException) {
+                runCatching { tts.stop() }
+                throw ce
+            } finally {
+                if (activeSynthDone === done) activeSynthDone = null
+                if (activeTtsForCancel === tts) activeTtsForCancel = null
+                runCatching { tempFile.delete() }
             }
         }
 
+    /** 探测 Android TextToSpeech 与原版 MultiTTS 的底层 Binder 是否仍存活 */
+    private fun isTtsConnectionAlive(tts: TextToSpeech): Boolean {
+        val defVoice = runCatching { tts.defaultVoice }.getOrNull()
+        if (defVoice != null) return true
+        val langRes = runCatching { tts.isLanguageAvailable(Locale.CHINA) }.getOrDefault(TextToSpeech.ERROR)
+        return langRes >= TextToSpeech.LANG_AVAILABLE
+    }
+
+    private fun teardownRoleTts() {
+        runCatching { roleTts?.stop() }
+        runCatching { roleTts?.shutdown() }
+        roleTts = null
+        roleReady = null
+        cachedRoleVoices = null
+        defaultVoiceSnapshot = null
+        lastRoleVoiceApplied = null
+    }
+
+    private fun teardownNarratorTts() {
+        runCatching { narratorTts?.stop() }
+        runCatching { narratorTts?.shutdown() }
+        narratorTts = null
+        narratorReady = null
+    }
+
+    private fun teardownAllTtsConnections() {
+        teardownRoleTts()
+        teardownNarratorTts()
+    }
+
     private suspend fun ensureNarratorTts(ctx: Context): TextToSpeech? {
-        narratorTts?.let {
-            if (narratorReady?.isCompleted == true) return it
+        narratorTts?.let { existing ->
+            val initOk = narratorReady?.isCompleted == true &&
+                runCatching { narratorReady?.getCompleted() == true }.getOrDefault(false)
+            if (initOk && isTtsConnectionAlive(existing)) {
+                return existing
+            }
+            teardownNarratorTts()
         }
         val deferred = CompletableDeferred<Boolean>()
         narratorReady = deferred
@@ -1086,13 +1199,19 @@ class MultiTtsDownstreamClient(
             instance
         } else {
             runCatching { instance.shutdown() }
+            narratorReady = null
             null
         }
     }
 
     private suspend fun ensureRoleTts(ctx: Context): TextToSpeech? {
-        roleTts?.let {
-            if (roleReady?.isCompleted == true) return it
+        roleTts?.let { existing ->
+            val initOk = roleReady?.isCompleted == true &&
+                runCatching { roleReady?.getCompleted() == true }.getOrDefault(false)
+            if (initOk && isTtsConnectionAlive(existing)) {
+                return existing
+            }
+            teardownRoleTts()
         }
         val deferred = CompletableDeferred<Boolean>()
         roleReady = deferred
@@ -1110,6 +1229,7 @@ class MultiTtsDownstreamClient(
             instance
         } else {
             runCatching { instance.shutdown() }
+            roleReady = null
             null
         }
     }
@@ -1192,6 +1312,9 @@ class MultiTtsDownstreamClient(
     }
 
     companion object {
+        const val DEFAULT_SYNTH_TIMEOUT_MS = 12000L
+        const val AUDITION_SYNTH_TIMEOUT_MS = 7500L
+
         internal fun buildCandidateVoiceNames(voiceId: String, voiceCode: String): List<String> {
             val list = ArrayList<String>(3)
             val idTrim = voiceId.trim()

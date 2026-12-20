@@ -174,6 +174,18 @@ class DownstreamAndServerCompatTest {
         }
     }
 
+    @Test
+    fun test_audition_timeout_and_cancel_active_synthesis_safe() {
+        assertTrue(
+            "试听超时应显著短于默认听书超时，防止故障音色长时间卡死",
+            MultiTtsDownstreamClient.AUDITION_SYNTH_TIMEOUT_MS < MultiTtsDownstreamClient.DEFAULT_SYNTH_TIMEOUT_MS
+        )
+        val downstream = MultiTtsDownstreamClient(null)
+        // 空闲态调用 cancelActiveSynthesis 应安全无异常
+        downstream.cancelActiveSynthesis()
+        downstream.release()
+    }
+
     private fun sendRawHttp(port: Int, rawRequest: String): ByteArray {
         Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 10000

@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
                 val shizukuStatus by viewModel.shizukuStatus.collectAsState()
                 val proxySettings by proxyViewModel.settings.collectAsState()
                 val auditioningVoiceId by proxyViewModel.auditioningVoiceId.collectAsState()
+                val failedAuditionPrompt by proxyViewModel.failedAuditionPrompt.collectAsState()
                 val userSoundEffects by proxyViewModel.userSoundEffects.collectAsState()
                 val packAudioAssets by proxyViewModel.packAudioAssets.collectAsState()
                 val pendingNewVoiceCount = remember(voices) { voices.count { it.isPendingReview } }
@@ -469,6 +470,8 @@ class MainActivity : ComponentActivity() {
                                         excludeAllNarrators = settings.excludeAllNarrators,
                                         tierCutoffs = settings.tierCutoffs,
                                         auditioningVoiceId = auditioningVoiceId,
+                                        failedAuditionPrompt = failedAuditionPrompt,
+                                        onDismissFailedAuditionPrompt = { proxyViewModel.dismissFailedAuditionPrompt() },
                                         proxySettings = proxySettings,
                                         linkedMultiTtsDirName = settings.multiTtsDirName,
                                         isSyncingMultiTtsDir = isSyncingMultiTtsDir,

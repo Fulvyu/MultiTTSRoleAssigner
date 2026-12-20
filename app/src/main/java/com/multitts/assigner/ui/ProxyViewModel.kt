@@ -46,7 +46,9 @@ import com.multitts.assigner.proxy.rules.ImportedPackKind
 import com.multitts.assigner.proxy.rules.SoundAndRuleStats
 import com.multitts.assigner.proxy.rules.TextPipelinePreview
 import com.multitts.assigner.proxy.rules.UserSoundEffectItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,6 +75,12 @@ data class RecommendedGgufModel(
     val spec: String,
     val officialUrl: String,
     val mirrorUrl: String
+)
+
+data class FailedAuditionPrompt(
+    val voiceId: String,
+    val displayName: String,
+    val reason: String
 )
 
 class ProxyViewModel(application: Application) : AndroidViewModel(application) {
@@ -118,6 +126,16 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _diagnosticReport = MutableStateFlow<String?>(null)
     val diagnosticReport: StateFlow<String?> = _diagnosticReport.asStateFlow()
+
+    private val _failedAuditionPrompt = MutableStateFlow<FailedAuditionPrompt?>(null)
+    val failedAuditionPrompt: StateFlow<FailedAuditionPrompt?> = _failedAuditionPrompt.asStateFlow()
+
+    private var auditionJob: Job? = null
+    private val auditionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun dismissFailedAuditionPrompt() {
+        _failedAuditionPrompt.value = null
+    }
 
     private val _statusMessage = MutableStateFlow("准备就绪，一键启动即可配合阅读 MD3 听书。")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -491,7 +509,13 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 真声试听单个发音人 */
     fun auditionSingleVoice(voice: VoiceSpeaker) {
-        viewModelScope.launch {
+        val gen = auditionGeneration.incrementAndGet()
+        auditionJob?.cancel()
+        app.downstreamClient.cancelActiveSynthesis()
+        AuditionPlayer.stop()
+        _failedAuditionPrompt.value = null
+
+        auditionJob = viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = voice.id
             val cleanName = VoiceProfile.cleanShortName(voice.displayName, voice.speakerCode)
@@ -505,20 +529,26 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(25, 100)
             val effPitch = (curSettings.globalVoicePitch * voice.pitch).coerceIn(0.5f, 2.0f)
             val effVolume = (curSettings.globalVoiceVolume * voice.volume).coerceIn(0.2f, 2.0f)
-            val outcome = withContext(Dispatchers.IO) {
-                app.downstreamClient.synthesizeSegmentWithDiagnostics(
-                    text = "你好，我是${cleanName}，正在为你智能配音朗读小说。",
-                    voiceId = voice.id,
-                    voiceCode = voice.effectiveVoiceKey(),
-                    voiceDisplayName = voice.displayName,
-                    isNarration = false,
-                    speed = effSpeed,
-                    settings = curSettings,
-                    allowDefaultFallback = false,
-                    pitch = effPitch,
-                    volume = effVolume
-                )
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    app.downstreamClient.synthesizeSegmentWithDiagnostics(
+                        text = "你好，我是${cleanName}，正在为你智能配音朗读小说。",
+                        voiceId = voice.id,
+                        voiceCode = voice.effectiveVoiceKey(),
+                        voiceDisplayName = voice.displayName,
+                        isNarration = false,
+                        speed = effSpeed,
+                        settings = curSettings,
+                        allowDefaultFallback = false,
+                        pitch = effPitch,
+                        volume = effVolume,
+                        synthTimeoutMs = com.multitts.assigner.proxy.bridge.MultiTtsDownstreamClient.AUDITION_SYNTH_TIMEOUT_MS
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
             }
+            if (gen != auditionGeneration.get()) return@launch
             if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK || outcome.wavBytes.size <= 120) {
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
@@ -527,11 +557,17 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     outcome.detail.isNotBlank() -> "「$cleanName」试听失败：${outcome.detail}"
                     else -> "未收到音频响应，请先打开一次原版 MultiTTS 确认已安装该语音包"
                 }
-                postNotice(reason, showToast = true)
+                postNotice(reason, showToast = false)
+                _failedAuditionPrompt.value = FailedAuditionPrompt(
+                    voiceId = voice.id,
+                    displayName = cleanName,
+                    reason = reason
+                )
                 return@launch
             }
             postNotice("「$cleanName」${outcome.detail}，正在播放...")
             AuditionPlayer.playWavBytes(app, outcome.wavBytes) { ok, err ->
+                if (gen != auditionGeneration.get()) return@playWavBytes
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
                 if (!ok && err != null) {
@@ -673,6 +709,10 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAudition() {
+        auditionGeneration.incrementAndGet()
+        auditionJob?.cancel()
+        auditionJob = null
+        app.downstreamClient.cancelActiveSynthesis()
         AuditionPlayer.stop()
         _isAuditioning.value = false
         _auditioningVoiceId.value = null

@@ -132,6 +132,8 @@ fun VoicesScreen(
     excludeAllNarrators: Boolean,
     tierCutoffs: TierCutoffs,
     auditioningVoiceId: String? = null,
+    failedAuditionPrompt: FailedAuditionPrompt? = null,
+    onDismissFailedAuditionPrompt: () -> Unit = {},
     proxySettings: ProxySettings = ProxySettings(),
     linkedMultiTtsDirName: String = "",
     isSyncingMultiTtsDir: Boolean = false,
@@ -1766,6 +1768,100 @@ fun VoicesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteSourceDialogTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 故障/致崩音色试听失败快捷处理弹窗（防听书时再次撞坑）
+    failedAuditionPrompt?.let { prompt ->
+        val matchedEntity = remember(voices, prompt.voiceId) {
+            voices.firstOrNull { it.id == prompt.voiceId }
+        }
+        val isShizukuReady = shizukuStatus?.canDirectRead == true
+        val canDeleteMultiTts = isShizukuReady || linkedMultiTtsDirName.isNotBlank()
+        var alsoDeleteSource by remember(prompt.voiceId, isShizukuReady) { mutableStateOf(isShizukuReady) }
+        AlertDialog(
+            onDismissRequest = onDismissFailedAuditionPrompt,
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    text = "音色「${prompt.displayName}」无法发声",
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = prompt.reason,
+                        fontSize = 13.sp,
+                        color = palette.danger,
+                        lineHeight = 19.sp
+                    )
+                    Text(
+                        text = "已自动重置 MultiTTS 连接，不会影响其他正常音色。建议立即移除或屏蔽该故障音色，避免听书配音时再撞坑。",
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary,
+                        lineHeight = 18.sp
+                    )
+                    if (canDeleteMultiTts && matchedEntity != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.accentSoft)
+                                .clickable { alsoDeleteSource = !alsoDeleteSource }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = alsoDeleteSource,
+                                onCheckedChange = { alsoDeleteSource = it }
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "同时从 MultiTTS 彻底删除该音色",
+                                fontSize = 12.5.sp,
+                                color = palette.textPrimary
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (matchedEntity != null) {
+                        TextButton(onClick = {
+                            onToggleBlacklist(prompt.voiceId, true)
+                            if (matchedEntity.isPendingReview) {
+                                onApproveNewVoice(prompt.voiceId, prompt.displayName)
+                            }
+                            onDismissFailedAuditionPrompt()
+                        }) {
+                            Text(
+                                text = "拉黑屏蔽",
+                                color = Color(0xFFD97706),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        TextButton(onClick = {
+                            onDeleteVoice(prompt.voiceId, canDeleteMultiTts && alsoDeleteSource)
+                            onDismissFailedAuditionPrompt()
+                        }) {
+                            Text(
+                                text = if (canDeleteMultiTts && alsoDeleteSource) "双向删除" else "删除音色",
+                                color = palette.danger,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissFailedAuditionPrompt) {
+                    Text("暂不处理")
+                }
             }
         )
     }
