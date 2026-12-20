@@ -16,8 +16,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "7.7.4"
+        versionCode = 22
+        versionName = "7.7.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -121,6 +121,11 @@ dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
     implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Shizuku 官方 SDK（用于免 Root 弹窗授权与直读 MultiTTS 私有目录）
+    val shizukuVersion = "13.1.5"
+    implementation("dev.rikka.shizuku:api:$shizukuVersion")
+    implementation("dev.rikka.shizuku:provider:$shizukuVersion")
 
     // 单元测试（含桌面端 ONNX Runtime 真模型实测）
     testImplementation("junit:junit:4.13.2")

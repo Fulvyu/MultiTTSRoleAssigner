@@ -1,53 +1,72 @@
 package com.multitts.assigner.engine
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Binder
-import android.os.Bundle
-import android.os.IBinder
-import android.os.Parcel
-import android.os.ParcelFileDescriptor
 import com.multitts.assigner.data.model.VoiceProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 零外部依赖的 Shizuku / Root 直连原版 MultiTTS 桥接器：
- *   1. 通过标准 Shizuku Provider (`content://moe.shizuku.manager.api`) 探测并获取 Shizuku Binder，
- *      检查或发起授权，支持直接读取 `/sdcard/Android/data/org.nobody.multitts/files/` 下的语音包与声音池；
- *   2. 若设备拥有 Root (`su`) 权限，也可作为备选提权通道；
- *   3. 支持将调音后的 [语速/音调/音量] 导出为兼容配置，并在授权后安全回写（自动备份 `.bak`）。
+ * 基于官方 Shizuku SDK (dev.rikka.shizuku:api + provider 13.1.5) 的直连原版 MultiTTS 桥接器：
+ *   1. 通过官方 ShizukuProvider 与 Binder 回调机制，正常弹出系统 Shizuku 授权窗口并出现在 Shizuku 授权列表中；
+ *   2. 授权后可直接读取 `/sdcard/Android/data/org.nobody.multitts/files/` 下的语音包与声音池；
+ *   3. 若设备拥有 Root (`su`) 权限，也可作为备选提权通道；
+ *   4. 支持将调音后的 [语速/音调/音量] 导出为兼容配置，并在授权后安全回写（自动备份 `.bak`）。
  */
 object ShizukuMultiTtsBridge {
 
     private const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
-    private const val SHIZUKU_AUTHORITY = "moe.shizuku.manager.api"
-    private const val SHIZUKU_DESCRIPTOR = "moe.shizuku.server.IShizukuService"
-    private const val REMOTE_PROCESS_DESCRIPTOR = "moe.shizuku.server.IRemoteProcess"
-
-    // Shizuku v13+ IShizukuService AIDL transaction codes
-    private const val TRANSACT_GET_VERSION = IBinder.FIRST_CALL_TRANSACTION + 2
-    private const val TRANSACT_GET_UID = IBinder.FIRST_CALL_TRANSACTION + 3
-    private const val TRANSACT_NEW_PROCESS = IBinder.FIRST_CALL_TRANSACTION + 7
-    private const val TRANSACT_CHECK_SELF_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 14
-    private const val TRANSACT_REQUEST_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 15
-
-    // IRemoteProcess AIDL transaction codes
-    private const val PROC_GET_INPUT_STREAM = IBinder.FIRST_CALL_TRANSACTION + 1
-    private const val PROC_GET_ERROR_STREAM = IBinder.FIRST_CALL_TRANSACTION + 2
-    private const val PROC_WAIT_FOR = IBinder.FIRST_CALL_TRANSACTION + 3
-    private const val PROC_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 5
+    const val PERMISSION_REQUEST_CODE = 7740
 
     private val MULTITTS_CANDIDATE_DIRS = listOf(
         "/sdcard/Android/data/org.nobody.multitts/files",
         "/storage/emulated/0/Android/data/org.nobody.multitts/files",
         "/data/user/0/org.nobody.multitts/files"
     )
+
+    private val listenersRegistered = AtomicBoolean(false)
+    @Volatile
+    private var onBinderChangedCallback: (() -> Unit)? = null
+    @Volatile
+    private var onPermissionResultCallback: ((Boolean) -> Unit)? = null
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        onBinderChangedCallback?.invoke()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        onBinderChangedCallback?.invoke()
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == PERMISSION_REQUEST_CODE) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            onPermissionResultCallback?.invoke(granted)
+        }
+    }
+
+    /** 注册 Shizuku Binder 与授权结果回调（幂等，可重复调用以更新回调引用） */
+    fun registerCallbacks(
+        onBinderChanged: () -> Unit,
+        onPermissionResult: (granted: Boolean) -> Unit
+    ) {
+        onBinderChangedCallback = onBinderChanged
+        onPermissionResultCallback = onPermissionResult
+        if (listenersRegistered.compareAndSet(false, true)) {
+            runCatching {
+                Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            }
+        }
+    }
 
     data class ShizukuStatus(
         val shizukuInstalled: Boolean,
@@ -73,14 +92,19 @@ object ShizukuMultiTtsBridge {
             true
         }.getOrDefault(false)
 
-        val binder = if (installed) acquireShizukuBinder(context) else null
-        val running = binder != null && binder.pingBinder()
-        val authorized = if (running && binder != null) checkShizukuPermission(binder) else false
+        val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val authorized = if (running) {
+            runCatching {
+                !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+        } else {
+            false
+        }
         val rootOk = if (!authorized) probeRootShell() else false
 
         val summary = when {
             authorized -> "Shizuku 已运行并授权，可直接读取 MultiTTS 数据目录"
-            running -> "Shizuku 服务已运行，点击「申请授权」即可直连 MultiTTS"
+            running -> "Shizuku 服务已运行，点击「授权」即可弹出系统授权窗"
             rootOk -> "已检测到 Root (su) 权限，可直接读取 MultiTTS 数据目录"
             installed -> "已安装 Shizuku，请先打开 Shizuku 启动服务后再试"
             else -> "未检测到 Shizuku（可安装 Shizuku 后开启，或继续使用免 Root 目录同步）"
@@ -94,28 +118,39 @@ object ShizukuMultiTtsBridge {
         )
     }
 
-    /** 触发 Shizuku 授权弹窗；若服务未运行则尝试拉起 Shizuku 主界面 */
-    suspend fun requestPermissionOrOpenManager(context: Context, requestCode: Int = 7740): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            val binder = acquireShizukuBinder(context)
-            if (binder != null && binder.pingBinder()) {
-                if (checkShizukuPermission(binder)) {
-                    return@withContext true to "Shizuku 已获得授权"
-                }
-                val sent = sendRequestPermission(binder, requestCode)
-                if (sent) {
-                    return@withContext true to "已向 Shizuku 发起授权请求，请在系统弹窗中点击「始终允许」"
-                }
+    /** 触发官方 Shizuku 授权弹窗；若服务未运行则拉起 Shizuku 主界面 */
+    suspend fun requestPermissionOrOpenManager(
+        context: Context,
+        requestCode: Int = PERMISSION_REQUEST_CODE
+    ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (running) {
+            if (runCatching { Shizuku.isPreV11() }.getOrDefault(false)) {
+                return@withContext false to "当前 Shizuku 版本过低（< v11），请升级 Shizuku 后重试"
             }
-            val launch = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PKG)
-            if (launch != null) {
-                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { context.startActivity(launch) }
-                false to "已为你打开 Shizuku，请先启动服务并授权本应用"
-            } else {
-                false to "未安装 Shizuku，请先安装 Shizuku 或使用免 Root 目录同步模式"
+            val alreadyGranted = runCatching {
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+            if (alreadyGranted) {
+                return@withContext true to "Shizuku 已获得授权"
+            }
+            val requested = runCatching {
+                Shizuku.requestPermission(requestCode)
+                true
+            }.getOrDefault(false)
+            if (requested) {
+                return@withContext true to "已向 Shizuku 发起授权请求，请在弹窗中点击「始终允许」"
             }
         }
+        val launch = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PKG)
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(launch) }
+            false to "Shizuku 服务未就绪，已为你打开 Shizuku，请确认服务正在运行后返回重试"
+        } else {
+            false to "未安装 Shizuku，请先安装 Shizuku 或使用免 Root 目录同步模式"
+        }
+    }
 
     /** 通过 Shizuku / Root 直接扫描并解析原版 MultiTTS 私有目录中的音色列表 */
     suspend fun readMultiTtsVoices(context: Context): ShizukuReadResult = withContext(Dispatchers.IO) {
@@ -128,7 +163,7 @@ object ShizukuMultiTtsBridge {
         }
 
         val activeRoot = MULTITTS_CANDIDATE_DIRS.firstOrNull { dir ->
-            val check = execPrivilegedShell(context, "test -d '$dir' && echo OK")
+            val check = execPrivilegedShell("test -d '$dir' && echo OK")
             check.first == 0 && check.second.contains("OK")
         } ?: return@withContext ShizukuReadResult(
             success = false,
@@ -136,7 +171,7 @@ object ShizukuMultiTtsBridge {
         )
 
         val findCmd = "find '$activeRoot' -maxdepth 4 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' -o -name 'engines.yaml' \\) 2>/dev/null"
-        val (rc, out) = execPrivilegedShell(context, findCmd)
+        val (rc, out) = execPrivilegedShell(findCmd)
         if (rc != 0 || out.isBlank()) {
             return@withContext ShizukuReadResult(
                 success = false,
@@ -152,7 +187,7 @@ object ShizukuMultiTtsBridge {
 
         // 1. 优先解析 voice_pool.yaml（最接近 MultiTTS 界面当前声音列表）
         for (p in paths.filter { it.endsWith("voice_pool.yaml") }) {
-            val content = execPrivilegedShell(context, "cat '$p'").second
+            val content = execPrivilegedShell("cat '$p'").second
             if (content.isNotBlank()) {
                 scannedCount++
                 val parsed = runCatching {
@@ -169,9 +204,9 @@ object ShizukuMultiTtsBridge {
         for ((_, groupPaths) in byParent) {
             val cfgPath = groupPaths.firstOrNull { it.endsWith("/config.yaml") } ?: continue
             val engPath = groupPaths.firstOrNull { it.endsWith("/engines.yaml") }
-            val cfgText = execPrivilegedShell(context, "cat '$cfgPath'").second
+            val cfgText = execPrivilegedShell("cat '$cfgPath'").second
             if (cfgText.isBlank()) continue
-            val engText = engPath?.let { execPrivilegedShell(context, "cat '$it'").second }
+            val engText = engPath?.let { execPrivilegedShell("cat '$it'").second }
             scannedCount++
             val parsed = runCatching {
                 VoicePackImporter.parseYamlPair(engText, cfgText)
@@ -193,7 +228,7 @@ object ShizukuMultiTtsBridge {
             voices = discovered.values.toList(),
             scannedFiles = scannedCount,
             sourceRoot = activeRoot,
-            message = "通过权限直连从 MultiTTS 读取到 ${discovered.size} 个音色（扫描 $scannedCount 份配置）"
+            message = "通过 Shizuku 直连从 MultiTTS 读取到 ${discovered.size} 个音色（扫描 $scannedCount 份配置）"
         )
     }
 
@@ -216,7 +251,7 @@ object ShizukuMultiTtsBridge {
         for (v in voices) {
             val effSpeed = (v.speed * globalSpeed).coerceIn(0.4f, 2.5f)
             val effPitch = (v.pitch * globalPitch).coerceIn(0.5f, 2.0f)
-            val effVol = (v.volume * globalVolume).coerceIn(0.2f, 1.5f)
+            val effVol = (v.volume * globalVolume).coerceIn(0.2f, 2.0f)
             if (kotlin.math.abs(effSpeed - 1.0f) < 0.01f &&
                 kotlin.math.abs(effPitch - 1.0f) < 0.01f &&
                 kotlin.math.abs(effVol - 1.0f) < 0.01f
@@ -240,7 +275,7 @@ object ShizukuMultiTtsBridge {
             return@withContext false to status.summary
         }
         val activeRoot = MULTITTS_CANDIDATE_DIRS.firstOrNull { dir ->
-            val check = execPrivilegedShell(context, "test -d '$dir' && echo OK")
+            val check = execPrivilegedShell("test -d '$dir' && echo OK")
             check.first == 0 && check.second.contains("OK")
         } ?: return@withContext false to "未找到 MultiTTS 数据目录"
 
@@ -250,7 +285,7 @@ object ShizukuMultiTtsBridge {
         )
         val targetFile = "$activeRoot/assigner_audio_tuning.yaml"
         val cmd = "if [ -f '$targetFile' ]; then cp '$targetFile' '${targetFile}.bak'; fi && echo '$b64' | base64 -d > '$targetFile'"
-        val (rc, err) = execPrivilegedShell(context, cmd)
+        val (rc, err) = execPrivilegedShell(cmd)
         if (rc == 0) {
             true to "已通过权限直连同步调音配置至 $targetFile（同时本 App 代理已实时生效）"
         } else {
@@ -258,138 +293,37 @@ object ShizukuMultiTtsBridge {
         }
     }
 
-    private fun acquireShizukuBinder(context: Context): IBinder? {
-        return runCatching {
-            val uri = Uri.parse("content://$SHIZUKU_AUTHORITY")
-            val reply: Bundle? = context.contentResolver.call(uri, "getBinder", null, null)
-            reply?.classLoader = Binder::class.java.classLoader
-            @Suppress("DEPRECATION")
-            val binderContainer = reply?.getParcelable<android.os.Parcelable>("moe.shizuku.privileged.api.intent.extra.BINDER")
-            if (binderContainer != null) {
-                val field = binderContainer.javaClass.getDeclaredField("binder").apply { isAccessible = true }
-                field.get(binderContainer) as? IBinder
-            } else {
-                reply?.getBinder("moe.shizuku.privileged.api.intent.extra.BINDER")
-            }
-        }.getOrNull()
-    }
-
-    private fun checkShizukuPermission(binder: IBinder): Boolean {
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
-        return try {
-            data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-            binder.transact(TRANSACT_CHECK_SELF_PERMISSION, data, reply, 0)
-            reply.readException()
-            reply.readInt() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
-        } finally {
-            data.recycle()
-            reply.recycle()
-        }
-    }
-
-    private fun sendRequestPermission(binder: IBinder, requestCode: Int): Boolean {
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
-        return try {
-            data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-            data.writeInt(requestCode)
-            binder.transact(TRANSACT_REQUEST_PERMISSION, data, reply, 0)
-            reply.readException()
-            true
-        } catch (_: Throwable) {
-            false
-        } finally {
-            data.recycle()
-            reply.recycle()
-        }
-    }
-
-    private fun execPrivilegedShell(context: Context, shellCmd: String): Pair<Int, String> {
-        val binder = acquireShizukuBinder(context)
-        if (binder != null && binder.pingBinder() && checkShizukuPermission(binder)) {
-            val res = execViaShizukuBinder(binder, arrayOf("sh", "-c", shellCmd))
+    private fun execPrivilegedShell(shellCmd: String): Pair<Int, String> {
+        val shizukuReady = runCatching {
+            Shizuku.pingBinder() &&
+                !Shizuku.isPreV11() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (shizukuReady) {
+            val res = execViaShizuku(arrayOf("sh", "-c", shellCmd))
             if (res != null) return res
         }
         return execViaSu(shellCmd)
     }
 
-    private fun execViaShizukuBinder(binder: IBinder, cmd: Array<String>): Pair<Int, String>? {
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
-        var procBinder: IBinder? = null
+    private fun execViaShizuku(cmd: Array<String>): Pair<Int, String>? {
+        var proc: Process? = null
         return try {
-            data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-            data.writeStringArray(cmd)
-            data.writeStringArray(null)
-            data.writeString(null)
-            binder.transact(TRANSACT_NEW_PROCESS, data, reply, 0)
-            reply.readException()
-            procBinder = reply.readStrongBinder() ?: return null
-
-            val stdoutPfd = readRemotePfd(procBinder, PROC_GET_INPUT_STREAM)
-            val stderrPfd = readRemotePfd(procBinder, PROC_GET_ERROR_STREAM)
-            val outText = stdoutPfd?.use { pfd ->
-                BufferedReader(InputStreamReader(ParcelFileDescriptor.AutoCloseInputStream(pfd), StandardCharsets.UTF_8)).readText()
-            }.orEmpty()
-            val errText = stderrPfd?.use { pfd ->
-                BufferedReader(InputStreamReader(ParcelFileDescriptor.AutoCloseInputStream(pfd), StandardCharsets.UTF_8)).readText()
-            }.orEmpty()
-            val exitCode = waitRemoteProcess(procBinder)
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            proc = method.invoke(null, cmd, null, null) as? Process ?: return null
+            val outText = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
+            val errText = BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)).use { it.readText() }
+            val exitCode = proc.waitFor()
             exitCode to (outText.ifBlank { errText })
         } catch (_: Throwable) {
             null
         } finally {
-            procBinder?.let { destroyRemoteProcess(it) }
-            data.recycle()
-            reply.recycle()
-        }
-    }
-
-    private fun readRemotePfd(procBinder: IBinder, code: Int): ParcelFileDescriptor? {
-        val d = Parcel.obtain()
-        val r = Parcel.obtain()
-        return try {
-            d.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-            procBinder.transact(code, d, r, 0)
-            r.readException()
-            if (r.readInt() != 0) ParcelFileDescriptor.CREATOR.createFromParcel(r) else null
-        } catch (_: Throwable) {
-            null
-        } finally {
-            d.recycle()
-            r.recycle()
-        }
-    }
-
-    private fun waitRemoteProcess(procBinder: IBinder): Int {
-        val d = Parcel.obtain()
-        val r = Parcel.obtain()
-        return try {
-            d.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-            procBinder.transact(PROC_WAIT_FOR, d, r, 0)
-            r.readException()
-            r.readInt()
-        } catch (_: Throwable) {
-            -1
-        } finally {
-            d.recycle()
-            r.recycle()
-        }
-    }
-
-    private fun destroyRemoteProcess(procBinder: IBinder) {
-        val d = Parcel.obtain()
-        val r = Parcel.obtain()
-        try {
-            d.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-            procBinder.transact(PROC_DESTROY, d, r, 0)
-        } catch (_: Throwable) {
-        } finally {
-            d.recycle()
-            r.recycle()
+            runCatching { proc?.destroy() }
         }
     }
 

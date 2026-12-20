@@ -30,3 +30,9 @@
 -keep class com.multitts.assigner.proxy.inference.LlamaNativeBridge { *; }
 -keep class dev.ffmpegkit.llama.** { *; }
 -keep class ai.onnxruntime.** { *; }
+
+# Shizuku 官方 SDK（保留 ShizukuProvider、AIDL 与 newProcess 反射入口）
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
