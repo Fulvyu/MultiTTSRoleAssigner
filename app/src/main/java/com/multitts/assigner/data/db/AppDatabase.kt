@@ -151,6 +151,9 @@ interface VoiceDao {
     @Query("DELETE FROM voices WHERE engineCode = :engineCode AND isCustomImported = 1")
     suspend fun deleteCustomVoicesByEngine(engineCode: String): Int
 
+    @Query("UPDATE voices SET tier = :tier WHERE id = :id")
+    suspend fun setVoiceTier(id: String, tier: String)
+
     @Query("DELETE FROM voices")
     suspend fun deleteAllVoices(): Int
 

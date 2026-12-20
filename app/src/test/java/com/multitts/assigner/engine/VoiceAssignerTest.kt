@@ -53,9 +53,16 @@ class VoiceAssignerTest {
         )
 
         val assignedMap = result.roles.associateBy { it.name }
-        assertEquals("microsoft_zh-CN-YunxiNeural", assignedMap["男主"]?.speakerId)
-        assertEquals("bytedance_BV119_24k", assignedMap["男二"]?.speakerId)
-        assertEquals("microsoft_zh-CN-XiaoxiaoNeural", assignedMap["女主"]?.speakerId)
+        val male1Voice = assignedMap["男主"]?.speakerId?.let { voiceMap[it] }
+        val male2Voice = assignedMap["男二"]?.speakerId?.let { voiceMap[it] }
+        val femaleVoice = assignedMap["女主"]?.speakerId?.let { voiceMap[it] }
+        assertNotNull(male1Voice)
+        assertNotNull(male2Voice)
+        assertNotNull(femaleVoice)
+        assertEquals(VoiceTier.S, male1Voice?.tier)
+        assertEquals(VoiceTier.S, male2Voice?.tier)
+        assertEquals(VoiceTier.S, femaleVoice?.tier)
+        assertFalse("男主与男二不应撞声", male1Voice?.id == male2Voice?.id)
         // 低于阈值的龙套暂不分配
         assertEquals(null, assignedMap["龙套"]?.speakerId)
 
@@ -159,23 +166,28 @@ class VoiceAssignerTest {
     }
 
     @Test
-    fun customPoolOrderOverridesDefaultNaturalnessRanking() {
-        val voices = loadCatalog()
-        val prefs = mapOf(
-            "bdetts_zhanshuangli" to VoicePreference("bdetts_zhanshuangli", customOrder = 0),
-            "bytedance_BV123_24k" to VoicePreference("bytedance_BV123_24k", customOrder = 1),
-            "microsoft_zh-CN-YunxiNeural" to VoicePreference("microsoft_zh-CN-YunxiNeural", customOrder = 2)
-        )
+    fun explicitTierPriorityAndPinnedVoicesPrecedence() {
+        val voices = buildTestPoolVoices()
         val roles = listOf(
             RoleItem(name = "男一", dialogueCount = 300, totalCount = 500, gender = Gender.MALE, ageGroup = AgeGroup.YOUNG),
             RoleItem(name = "男二", dialogueCount = 200, totalCount = 400, gender = Gender.MALE, ageGroup = AgeGroup.YOUNG),
-            RoleItem(name = "男三", dialogueCount = 100, totalCount = 200, gender = Gender.MALE, ageGroup = AgeGroup.YOUNG)
+            RoleItem(name = "男三", dialogueCount = 100, totalCount = 200, gender = Gender.MALE, ageGroup = AgeGroup.YOUNG),
+            RoleItem(name = "男四", dialogueCount = 50, totalCount = 100, gender = Gender.MALE, ageGroup = AgeGroup.YOUNG)
         )
-        val res = VoiceAssigner.assign(roles, voices, prefs, AssignOptions())
+        val res = VoiceAssigner.assign(roles, voices, emptyMap(), AssignOptions())
         val byName = res.roles.associateBy { it.name }
-        assertEquals("bdetts_zhanshuangli", byName["男一"]?.speakerId)
-        assertEquals("bytedance_BV123_24k", byName["男二"]?.speakerId)
-        assertEquals("microsoft_zh-CN-YunxiNeural", byName["男三"]?.speakerId)
+        // 按 S → A → B → C 严格优先级分配
+        assertEquals("test_s", byName["男一"]?.speakerId)
+        assertEquals("test_a", byName["男二"]?.speakerId)
+        assertEquals("test_b", byName["男三"]?.speakerId)
+        assertEquals("test_c", byName["男四"]?.speakerId)
+    }
+
+    @Test
+    fun cleanShortNameStripsEnginePrefixesAndEmojis() {
+        assertEquals("清妍", VoiceProfile.cleanShortName("百度离线•BDeTTS•★👸清妍", "bdetts_qingyan111"))
+        assertEquals("芷嫣", VoiceProfile.cleanShortName("百度离线•BDeTTS•★👸芷嫣", "bdetts_zhiyan"))
+        assertEquals("云希", VoiceProfile.cleanShortName("微软语音•云希", "yunxi"))
     }
 
     private fun buildTestPoolVoices(): List<VoiceProfile> = listOf(

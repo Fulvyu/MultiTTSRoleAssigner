@@ -789,7 +789,28 @@ class MultiTtsDownstreamClient(
                     if (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
                         switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
                     ) {
-                        val wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume)
+                        var wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume)
+                        if (wav == null || wav.size <= 44) {
+                            // 首次合成失败时重置 roleTts 连接并重新切音重试一次，避免偶发 Binder 断开导致空音频
+                            runCatching { roleTts?.shutdown() }
+                            roleTts = null
+                            roleReady = null
+                            lastRoleVoiceApplied = null
+                            val retryInst = ensureRoleTts(ctx)
+                            if (retryInst != null) {
+                                val (retryStatus, _) = applyVoiceOnRoleTts(
+                                    tts = retryInst,
+                                    voiceId = voiceId,
+                                    voiceCode = voiceCode,
+                                    voiceDisplayName = voiceDisplayName
+                                )
+                                if (retryStatus == VoiceSwitchStatus.CATALOG_MATCH ||
+                                    retryStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
+                                ) {
+                                    wav = synthesizeOnInstance(retryInst, text, speed, pitch, volume)
+                                }
+                            }
+                        }
                         if (wav != null && wav.size > 44) {
                             return@withLock SynthesisOutcome(
                                 wavBytes = wav,
@@ -797,6 +818,7 @@ class MultiTtsDownstreamClient(
                                 detail = detail
                             )
                         }
+                        switchDetail = "已匹配($detail)，但 MultiTTS 返回空音频（请确认该音色在 MultiTTS 内可正常发声）"
                     }
                 }
 
@@ -1000,8 +1022,13 @@ class MultiTtsDownstreamClient(
                 }
             })
 
+            val sanitizedText = sanitizeForOfflineTts(text)
+            if (sanitizedText.isBlank()) {
+                tempFile.delete()
+                return@withContext null
+            }
             val resCode = runCatching {
-                tts.synthesizeToFile(text, Bundle(), tempFile, uttId)
+                tts.synthesizeToFile(sanitizedText, Bundle(), tempFile, uttId)
             }.getOrDefault(TextToSpeech.ERROR)
             if (resCode != TextToSpeech.SUCCESS) {
                 tempFile.delete()
@@ -1172,6 +1199,24 @@ class MultiTtsDownstreamClient(
                 }
             }
             return null
+        }
+
+        internal fun sanitizeForOfflineTts(text: String): String {
+            val sb = StringBuilder(text.length)
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                val isEmoji = cp in 0x1F000..0x1FAFF ||
+                    cp in 0x2600..0x27BF ||
+                    cp in 0x2300..0x23FF ||
+                    cp == 0xFE0F || cp == 0x200D
+                if (!isEmoji) {
+                    sb.appendCodePoint(cp)
+                }
+                i += charCount
+            }
+            return sb.toString().replace("•", " ").replace("★", "").replace("☆", "").trim()
         }
 
         internal fun isValidWavBytes(bytes: ByteArray): Boolean {

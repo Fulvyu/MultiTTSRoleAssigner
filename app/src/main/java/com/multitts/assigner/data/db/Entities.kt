@@ -179,9 +179,13 @@ data class VoiceProfileEntity(
             existing: VoiceProfileEntity? = null,
             isPendingReviewOverride: Boolean? = null,
             sourceRelativePathOverride: String? = null,
-            discoveredAtMsOverride: Long? = null
+            discoveredAtMsOverride: Long? = null,
+            tierOverride: String? = null
         ): VoiceProfileEntity {
             val keepGrouping = existing?.isUserRegrouped == true
+            val resolvedTier = tierOverride
+                ?: existing?.tier?.takeIf { it.isNotBlank() }
+                ?: profile.tier.name
             return VoiceProfileEntity(
                 id = profile.id,
                 engineCode = profile.engineCode,
@@ -195,7 +199,7 @@ data class VoiceProfileEntity(
                 pool = if (keepGrouping) existing!!.pool else profile.pool.name,
                 isNarrator = if (keepGrouping) existing!!.isNarrator else profile.isNarrator,
                 isDuplicateLowQuality = profile.isDuplicateLowQuality,
-                tier = profile.tier.name,
+                tier = resolvedTier,
                 naturalnessScore = profile.naturalnessScore,
                 isCustomImported = profile.isCustomImported,
                 isEnabled = pref?.isEnabled ?: existing?.isEnabled ?: true,

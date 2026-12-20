@@ -80,7 +80,14 @@ object VoiceTierResolver {
     }
 
     /**
-     * 为分配引擎计算分池内全部可用音色的动态等级映射（voiceId -> VoiceTier）。
+     * 读取单个音色实体的显式 S/A/B/C/D 梯队分组（取消排名制度后直接以用户手动归组为准）。
+     */
+    fun resolveEntityTier(entity: VoiceProfileEntity): VoiceTier {
+        return runCatching { VoiceTier.valueOf(entity.tier) }.getOrDefault(VoiceTier.C)
+    }
+
+    /**
+     * 为分配引擎计算分池内全部可用音色的等级映射（直接读取各音色显式 S/A/B/C/D 分组）。
      */
     fun resolveRankedPoolTiers(
         rankedByPool: Map<VoicePool, List<RankedVoice>>,
@@ -88,9 +95,8 @@ object VoiceTierResolver {
     ): Map<String, VoiceTier> {
         val result = HashMap<String, VoiceTier>()
         for ((_, list) in rankedByPool) {
-            val total = list.size
-            list.forEachIndexed { idx, rv ->
-                result[rv.profile.id] = resolveTierForIndex(idx, total, cutoffs)
+            for (rv in list) {
+                result[rv.profile.id] = rv.profile.tier
             }
         }
         return result
@@ -110,10 +116,9 @@ object VoiceTierResolver {
         return true
     }
 
-    val entityComparator: Comparator<VoiceProfileEntity> = compareByDescending<VoiceProfileEntity> { it.isPinned }
-        .thenBy { if (it.customOrder >= 0) 0 else 1 }
-        .thenBy { if (it.customOrder >= 0) it.customOrder else Int.MAX_VALUE }
-        .thenByDescending { it.naturalnessScore + (if (it.isPinned) 200.0 else 0.0) + it.customBoost }
+    val entityComparator: Comparator<VoiceProfileEntity> = compareBy<VoiceProfileEntity> { resolveEntityTier(it).ordinal }
+        .thenByDescending { it.isPinned }
+        .thenBy { com.multitts.assigner.data.model.VoiceProfile.cleanShortName(it.displayName, it.speakerCode) }
         .thenBy { it.id }
 
     /**
@@ -139,8 +144,7 @@ object VoiceTierResolver {
     }
 
     /**
-     * 为 UI 界面（音色库、角色卡片、音色选择器）计算全库每个音色的实时动态等级。
-     * 被禁用、拉黑或排除的音色不占用池内 S/A/B/C 名额，统一标为 D 级。
+     * 为 UI 界面（音色库、角色卡片、音色选择器）返回全库每个音色的显式 S/A/B/C/D 分组。
      */
     fun resolveEntityTiers(
         voices: List<VoiceProfileEntity>,
@@ -149,16 +153,8 @@ object VoiceTierResolver {
         cutoffs: TierCutoffs = TierCutoffs()
     ): Map<String, VoiceTier> {
         val result = HashMap<String, VoiceTier>(voices.size)
-        val byPool = voices.groupBy { it.pool }
-        for ((_, list) in byPool) {
-            val (eligible, ineligible) = orderedPoolEntities(list, enabledEngines, excludeAllNarrators)
-            val total = eligible.size
-            eligible.forEachIndexed { idx, entity ->
-                result[entity.id] = resolveTierForIndex(idx, total, cutoffs)
-            }
-            for (entity in ineligible) {
-                result[entity.id] = VoiceTier.D
-            }
+        for (entity in voices) {
+            result[entity.id] = resolveEntityTier(entity)
         }
         return result
     }

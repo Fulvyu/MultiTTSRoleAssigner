@@ -493,11 +493,12 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = voice.id
+            val cleanName = VoiceProfile.cleanShortName(voice.displayName, voice.speakerCode)
             val resolvedOnline = voice.isOnline ||
                 app.onlineEngineConfigStore.isVoiceOnline(voice.id, voice.engineCode, voice.speakerCode)
             postNotice(
-                if (resolvedOnline) "正在通过原生在线引擎合成「${voice.displayName}」..."
-                else "正在通过原版 MultiTTS 合成「${voice.displayName}」..."
+                if (resolvedOnline) "正在通过原生在线引擎合成「$cleanName」..."
+                else "正在通过原版 MultiTTS 合成「$cleanName」..."
             )
             val curSettings = settings.value
             val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(20, 200)
@@ -505,7 +506,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             val effVolume = (curSettings.globalVoiceVolume * voice.volume).coerceIn(0.2f, 1.5f)
             val outcome = withContext(Dispatchers.IO) {
                 app.downstreamClient.synthesizeSegmentWithDiagnostics(
-                    text = "你好，我是${voice.displayName}，正在为你智能配音朗读小说。",
+                    text = "你好，我是${cleanName}，正在为你智能配音朗读小说。",
                     voiceId = voice.id,
                     voiceCode = voice.effectiveVoiceKey(),
                     voiceDisplayName = voice.displayName,
@@ -522,20 +523,20 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 _auditioningVoiceId.value = null
                 val reason = when {
                     resolvedOnline -> "在线引擎暂无响应，请检查网络连接或引擎配置"
-                    outcome.detail.isNotBlank() -> "「${voice.displayName}」试听失败：${outcome.detail}"
+                    outcome.detail.isNotBlank() -> "「$cleanName」试听失败：${outcome.detail}"
                     else -> "未收到音频响应，请先打开一次原版 MultiTTS 确认已安装该语音包"
                 }
                 postNotice(reason, showToast = true)
                 return@launch
             }
-            postNotice("「${voice.displayName}」${outcome.detail}，正在播放...")
+            postNotice("「$cleanName」${outcome.detail}，正在播放...")
             AuditionPlayer.playWavBytes(app, outcome.wavBytes) { ok, err ->
                 _isAuditioning.value = false
                 _auditioningVoiceId.value = null
                 if (!ok && err != null) {
                     postNotice("试听播放失败：$err", showToast = true)
                 } else if (outcome.status != VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
-                    postNotice("「${voice.displayName}」试听完成（${outcome.detail}）")
+                    postNotice("「$cleanName」试听完成（${outcome.detail}）")
                 }
             }
         }

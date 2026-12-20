@@ -183,8 +183,8 @@ fun VoicesScreen(
     var tabFilter by remember { mutableStateOf(VoiceTabFilter.POOL) }
     var selectedPool by remember { mutableStateOf<VoicePool?>(VoicePool.YOUNG_MALE) }
     var selectedSourceScope by remember { mutableStateOf(VoiceSourceScope.ALL) }
+    var selectedTierFilter by remember { mutableStateOf<VoiceTier?>(null) }
     var searchQuery by remember { mutableStateOf("") }
-    var rankDialogTarget by remember { mutableStateOf<Pair<VoiceProfileEntity, Int>?>(null) }
     var tierDialogTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
     var specialSlotTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
     var regroupDialogTarget by remember { mutableStateOf<VoiceProfileEntity?>(null) }
@@ -193,13 +193,18 @@ fun VoicesScreen(
     var showCutoffsDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
 
-    val pendingNewCount = remember(voices) { voices.count { it.isPendingReview } }
-    val excludedCount = remember(voices) { voices.count { it.isBlacklisted && !it.isPendingReview } }
-    val totalSoundEffectCount = userSoundEffects.size + packAudioAssets.size
-
     val enabledEngineSet = remember(engines) {
         engines.filter { it.isEnabled }.map { it.engineCode }.toSet()
     }
+
+    // 取消勾选的引擎直接从列表隐藏，不再变灰排在底部
+    val engineVisibleVoices = remember(voices, engines, enabledEngineSet) {
+        if (engines.isEmpty()) voices else voices.filter { it.engineCode in enabledEngineSet }
+    }
+
+    val pendingNewCount = remember(engineVisibleVoices) { engineVisibleVoices.count { it.isPendingReview } }
+    val excludedCount = remember(engineVisibleVoices) { engineVisibleVoices.count { it.isBlacklisted && !it.isPendingReview } }
+    val totalSoundEffectCount = userSoundEffects.size + packAudioAssets.size
 
     val dynamicTierMap = remember(voices, enabledEngineSet, excludeAllNarrators, tierCutoffs) {
         VoiceTierResolver.resolveEntityTiers(
@@ -210,8 +215,8 @@ fun VoicesScreen(
         )
     }
 
-    val filteredVoices = remember(voices, tabFilter, selectedPool, selectedSourceScope, onlineVoiceIds, searchQuery, enabledEngineSet, excludeAllNarrators) {
-        voices.filter { v ->
+    val baseFilteredVoices = remember(engineVisibleVoices, tabFilter, selectedPool, selectedSourceScope, onlineVoiceIds, searchQuery) {
+        engineVisibleVoices.filter { v ->
             val isOnline = v.id in onlineVoiceIds
             val matchScope = when (selectedSourceScope) {
                 VoiceSourceScope.ALL -> true
@@ -228,121 +233,33 @@ fun VoicesScreen(
             matchScope &&
                 matchTab &&
                 (searchQuery.isBlank() ||
+                    VoiceProfile.cleanShortName(v.displayName, v.speakerCode).contains(searchQuery, ignoreCase = true) ||
                     v.speakerName.contains(searchQuery, ignoreCase = true) ||
                     v.displayName.contains(searchQuery, ignoreCase = true) ||
                     v.desc.contains(searchQuery, ignoreCase = true) ||
                     v.id.contains(searchQuery, ignoreCase = true))
+        }
+    }
+
+    val tierCounts = remember(baseFilteredVoices, dynamicTierMap) {
+        VoiceTier.entries.associateWith { tier ->
+            baseFilteredVoices.count { v -> (dynamicTierMap[v.id] ?: VoiceTier.C) == tier }
+        }
+    }
+
+    val filteredVoices = remember(baseFilteredVoices, selectedTierFilter, dynamicTierMap, tabFilter) {
+        baseFilteredVoices.filter { v ->
+            selectedTierFilter == null || (dynamicTierMap[v.id] ?: VoiceTier.C) == selectedTierFilter
         }.sortedWith(
             if (tabFilter == VoiceTabFilter.NEW_PENDING) {
                 compareByDescending<VoiceProfileEntity> { it.discoveredAtMs }.thenBy { it.id }
             } else {
-                compareBy<VoiceProfileEntity> {
-                    !VoiceTierResolver.isEntityEligible(it, enabledEngineSet, excludeAllNarrators)
-                }.then(VoiceTierResolver.entityComparator)
+                VoiceTierResolver.entityComparator
             }
         )
     }
 
-    val canReorder = tabFilter == VoiceTabFilter.POOL && selectedPool != null &&
-        selectedSourceScope == VoiceSourceScope.ALL && searchQuery.isBlank()
-    val hasCustomOrder = remember(filteredVoices) { filteredVoices.any { it.customOrder >= 0 } }
-
     val listState = rememberLazyListState()
-    val localVoices = remember { mutableStateListOf<VoiceProfileEntity>() }
-    var draggingId by remember { mutableStateOf<String?>(null) }
-    var pointerY by remember { mutableFloatStateOf(0f) }
-    var grabOffsetY by remember { mutableFloatStateOf(0f) }
-    var draggedItemHeight by remember { mutableFloatStateOf(0f) }
-    val latestOnSavePoolOrder by rememberUpdatedState(onSavePoolOrder)
-
-    // 仅在数据源实际更新且当前未在拖拽时同步列表，避免松手瞬间闪回旧顺序
-    LaunchedEffect(filteredVoices) {
-        if (draggingId == null) {
-            localVoices.clear()
-            localVoices.addAll(filteredVoices)
-        }
-    }
-
-    fun checkAndPerformSwap() {
-        val id = draggingId ?: return
-        val curIdx = localVoices.indexOfFirst { it.id == id }
-        if (curIdx < 0) return
-
-        val visible = listState.layoutInfo.visibleItemsInfo
-        if (visible.isEmpty()) return
-        val currentInfo = visible.firstOrNull { it.key == id }
-        if (currentInfo != null && currentInfo.index != curIdx) {
-            // 等待上一轮换位完成重排后再判断是否继续换位，杜绝乒乓抖动
-            return
-        }
-
-        val draggedTop = pointerY - grabOffsetY
-        val draggedCenter = draggedTop + draggedItemHeight / 2f
-
-        var targetIdx = curIdx
-        if (currentInfo == null) {
-            val midViewport = listState.layoutInfo.viewportSize.height / 2f
-            targetIdx = if (pointerY < midViewport) visible.first().index else visible.last().index
-        } else {
-            for (item in visible) {
-                val itemIdx = item.index
-                if (itemIdx == curIdx) continue
-                val itemCenter = item.offset + item.size / 2f
-                if (itemIdx > curIdx && draggedCenter > itemCenter) {
-                    if (itemIdx > targetIdx) targetIdx = itemIdx
-                } else if (itemIdx < curIdx && draggedCenter < itemCenter) {
-                    if (targetIdx == curIdx || itemIdx < targetIdx) targetIdx = itemIdx
-                }
-            }
-        }
-
-        val clamped = targetIdx.coerceIn(0, localVoices.lastIndex)
-        if (clamped != curIdx) {
-            val firstIdx = listState.firstVisibleItemIndex
-            val firstOff = listState.firstVisibleItemScrollOffset
-            val moved = localVoices.removeAt(curIdx)
-            localVoices.add(clamped, moved)
-            // 首可见项被移走或顶替时锁住视口滚动锚点，彻底杜绝拖第 1 名时列表狂跳
-            if (curIdx == firstIdx || clamped == firstIdx) {
-                listState.requestScrollToItem(firstIdx, firstOff)
-            }
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        }
-    }
-
-    // 拖拽进入顶部/底部边缘热区时才触发平滑自动翻页
-    LaunchedEffect(draggingId) {
-        val activeId = draggingId ?: return@LaunchedEffect
-        val edgeZonePx = with(density) { 68.dp.toPx() }
-        val maxSpeedPxPerSec = with(density) { 520.dp.toPx() }
-        var lastFrameNanos = 0L
-        while (draggingId == activeId) {
-            withFrameNanos { frameNanos ->
-                if (lastFrameNanos != 0L) {
-                    val dtSec = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    val viewportH = listState.layoutInfo.viewportSize.height.toFloat()
-                    if (viewportH > 1f) {
-                        val effectiveEdge = minOf(edgeZonePx, viewportH * 0.22f)
-                        val scrollDir = when {
-                            pointerY > viewportH - effectiveEdge && listState.canScrollForward -> {
-                                ((pointerY - (viewportH - effectiveEdge)) / effectiveEdge).coerceIn(0f, 1f)
-                            }
-                            pointerY < effectiveEdge && listState.canScrollBackward -> {
-                                -((effectiveEdge - pointerY) / effectiveEdge).coerceIn(0f, 1f)
-                            }
-                            else -> 0f
-                        }
-                        if (scrollDir != 0f) {
-                            val delta = scrollDir * maxSpeedPxPerSec * dtSec
-                            listState.dispatchRawDelta(delta)
-                            checkAndPerformSwap()
-                        }
-                    }
-                }
-                lastFrameNanos = frameNanos
-            }
-        }
-    }
 
     Column(
         modifier = Modifier
@@ -674,15 +591,15 @@ fun VoicesScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 离线 / 在线 筛选胶囊
+        // 离线 / 在线 筛选胶囊（仅统计当前已勾选引擎）
         BentoSegmentedBar(
             items = VoiceSourceScope.entries,
             selected = selectedSourceScope,
             labelProvider = { scope ->
                 when (scope) {
-                    VoiceSourceScope.ALL -> "全部(${voices.size})"
-                    VoiceSourceScope.OFFLINE_ONLY -> "仅离线(${voices.count { it.id !in onlineVoiceIds }})"
-                    VoiceSourceScope.ONLINE_ONLY -> "仅在线(${voices.count { it.id in onlineVoiceIds }})"
+                    VoiceSourceScope.ALL -> "全部(${engineVisibleVoices.size})"
+                    VoiceSourceScope.OFFLINE_ONLY -> "仅离线(${engineVisibleVoices.count { it.id !in onlineVoiceIds }})"
+                    VoiceSourceScope.ONLINE_ONLY -> "仅在线(${engineVisibleVoices.count { it.id in onlineVoiceIds }})"
                 }
             },
             onSelect = { selectedSourceScope = it }
@@ -722,7 +639,9 @@ fun VoicesScreen(
             }
             item {
                 val selected = tabFilter == VoiceTabFilter.ALL
-                val activeCount = remember(voices) { voices.count { !it.isPendingReview && !it.isBlacklisted } }
+                val activeCount = remember(engineVisibleVoices) {
+                    engineVisibleVoices.count { !it.isPendingReview && !it.isBlacklisted }
+                }
                 Surface(
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -743,8 +662,8 @@ fun VoicesScreen(
                 }
             }
             items(VoicePool.entries.toTypedArray()) { pool ->
-                val cnt = remember(voices, pool) {
-                    voices.count { !it.isPendingReview && !it.isBlacklisted && it.pool == pool.name }
+                val cnt = remember(engineVisibleVoices, pool) {
+                    engineVisibleVoices.count { !it.isPendingReview && !it.isBlacklisted && it.pool == pool.name }
                 }
                 val selected = tabFilter == VoiceTabFilter.POOL && selectedPool == pool
                 Surface(
@@ -833,38 +752,48 @@ fun VoicesScreen(
             }
         }
 
-        if (canReorder) {
+        // S / A / B / C / D 分组筛选条（点左侧徽章或卡片可直接归入对应分组，分配时按 S→A→B→C→D 优先随机抽取）
+        if (tabFilter != VoiceTabFilter.NEW_PENDING) {
             Spacer(modifier = Modifier.height(8.dp))
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = palette.accentSoft
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "按住 = 手柄或长按卡片拖动 · 拖到顶/底翻页",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (hasCustomOrder) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item {
+                    val selected = selectedTierFilter == null
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { selectedTierFilter = null },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) palette.accentSoft else palette.card,
+                        border = if (selected) BorderStroke(1.dp, palette.accent) else BorderStroke(1.dp, palette.border)
+                    ) {
                         Text(
-                            text = "恢复默认",
+                            text = "全部梯队(${baseFilteredVoices.size})",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) palette.accent else palette.textSecondary
+                        )
+                    }
+                }
+                items(VoiceTier.entries.toTypedArray()) { tier ->
+                    val selected = selectedTierFilter == tier
+                    val cnt = tierCounts[tier] ?: 0
+                    val badgeBg = tierContainerColor(tier, palette.isDark)
+                    val badgeFg = tierTextColor(tier, palette.isDark)
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { selectedTierFilter = if (selected) null else tier },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) badgeBg else palette.card,
+                        border = if (selected) BorderStroke(1.5.dp, badgeFg) else BorderStroke(1.dp, palette.border)
+                    ) {
+                        Text(
+                            text = "${tier.badge} ($cnt)",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = palette.accent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { selectedPool?.let { onResetPoolOrder(it.name) } }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                            color = if (selected) badgeFg else palette.textSecondary
                         )
                     }
                 }
@@ -905,62 +834,12 @@ fun VoicesScreen(
 
         LazyColumn(
             state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(canReorder) {
-                    if (!canReorder) return@pointerInput
-                    val handleWidthPx = with(density) { 52.dp.toPx() }
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val hitInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
-                            down.position.y >= item.offset && down.position.y <= item.offset + item.size
-                        } ?: return@awaitEachGesture
-                        val hitKey = hitInfo.key as? String ?: return@awaitEachGesture
-                        val isOnHandle = down.position.x >= (size.width - handleWidthPx)
-
-                        val startChange = if (isOnHandle) {
-                            down.consume()
-                            down
-                        } else {
-                            awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                        }
-
-                        val activeInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == hitKey }
-                            ?: return@awaitEachGesture
-                        val initialOrder = localVoices.map { it.id }
-
-                        draggingId = hitKey
-                        draggedItemHeight = activeInfo.size.toFloat()
-                        pointerY = startChange.position.y
-                        grabOffsetY = (startChange.position.y - activeInfo.offset.toFloat())
-                            .coerceIn(0f, draggedItemHeight)
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-
-                        try {
-                            drag(startChange.id) { change ->
-                                change.consume()
-                                pointerY = change.position.y
-                                checkAndPerformSwap()
-                            }
-                        } finally {
-                            if (draggingId == hitKey) {
-                                draggingId = null
-                                val finalOrder = localVoices.map { it.id }
-                                if (finalOrder != initialOrder) {
-                                    latestOnSavePoolOrder(finalOrder)
-                                }
-                            }
-                        }
-                    }
-                },
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            userScrollEnabled = (draggingId == null)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            itemsIndexed(localVoices, key = { _, v -> v.id }) { idx, voice ->
-                val isDragging = draggingId == voice.id
-                val dragActive = draggingId != null
-                val dynamicTier = dynamicTierMap[voice.id] ?: VoiceTier.D
+            items(filteredVoices, key = { it.id }) { voice ->
+                val dynamicTier = dynamicTierMap[voice.id] ?: VoiceTier.C
                 val isEligible = VoiceTierResolver.isEntityEligible(voice, enabledEngineSet, excludeAllNarrators)
                 val specialTags = buildList {
                     if (proxySettings.narratorSpeakerId == voice.id || proxySettings.narratorSpeakerId == voice.speakerCode) add("旁白")
@@ -970,38 +849,24 @@ fun VoicesScreen(
                 VoiceRowCard(
                     modifier = Modifier.animateItem(
                         fadeInSpec = null,
-                        placementSpec = if (isDragging) null else spring(
+                        placementSpec = spring(
                             stiffness = Spring.StiffnessMediumLow,
                             visibilityThreshold = IntOffset.VisibilityThreshold
                         ),
                         fadeOutSpec = null
                     ),
-                    rank = idx + 1,
                     voice = voice,
                     isOnlineVoice = (voice.id in onlineVoiceIds),
                     dynamicTier = dynamicTier,
                     isEligible = isEligible,
-                    engineEnabled = voice.engineCode in enabledEngineSet,
-                    canReorder = canReorder,
-                    dragActive = dragActive,
-                    isDragging = isDragging,
+                    showPoolInSubtitle = (tabFilter != VoiceTabFilter.POOL),
                     isAuditioningThis = (auditioningVoiceId == voice.id),
                     specialTags = specialTags,
-                    listState = listState,
-                    pointerYProvider = { pointerY },
-                    grabOffsetYProvider = { grabOffsetY },
-                    onClickBody = { if (draggingId == null) specialSlotTarget = voice },
+                    onClickBody = { specialSlotTarget = voice },
                     onToggleAudition = {
-                        if (draggingId == null) {
-                            if (auditioningVoiceId == voice.id) onStopAudition() else onAuditionVoice(voice.toProfile())
-                        }
+                        if (auditioningVoiceId == voice.id) onStopAudition() else onAuditionVoice(voice.toProfile())
                     },
-                    onClickRank = {
-                        if (canReorder && draggingId == null) rankDialogTarget = voice to (idx + 1)
-                    },
-                    onClickTier = {
-                        if (isEligible && draggingId == null) tierDialogTarget = voice
-                    }
+                    onClickTier = { tierDialogTarget = voice }
                 )
             }
         }
@@ -1019,102 +884,17 @@ fun VoicesScreen(
         )
     }
 
-    // 点击名次直达插队弹窗
-    rankDialogTarget?.let { (targetVoice, curRank) ->
-        var inputRank by remember(targetVoice.id) { mutableStateOf(curRank.toString()) }
-        val maxRank = localVoices.size.coerceAtLeast(1)
-        AlertDialog(
-            onDismissRequest = { rankDialogTarget = null },
-            containerColor = palette.card,
-            shape = RoundedCornerShape(22.dp),
-            title = {
-                Text(
-                    "调整「${targetVoice.displayName}」顺序",
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "当前在池内排第 #$curRank 名（共 $maxRank 个），输入目标名次后自动插队：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary
-                    )
-                    OutlinedTextField(
-                        value = inputRank,
-                        onValueChange = { v -> inputRank = v.filter { it.isDigit() } },
-                        singleLine = true,
-                        label = { Text("目标名次 (1~$maxRank)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    onMoveVoiceToRank(localVoices.toList(), targetVoice.id, 1)
-                                    rankDialogTarget = null
-                                },
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.accentSoft
-                        ) {
-                            Text(
-                                "直接插到 #1",
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                color = palette.accent,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    onMoveVoiceToRank(localVoices.toList(), targetVoice.id, maxRank)
-                                    rankDialogTarget = null
-                                },
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.nestedTile
-                        ) {
-                            Text(
-                                "移到最后 #$maxRank",
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                color = palette.textSecondary,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val targetNum = inputRank.toIntOrNull()?.coerceIn(1, maxRank) ?: curRank
-                    onMoveVoiceToRank(localVoices.toList(), targetVoice.id, targetNum)
-                    rankDialogTarget = null
-                }) {
-                    Text("确定插队", color = palette.accent, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { rankDialogTarget = null }) {
-                    Text("取消")
-                }
-            }
-        )
-    }
-
-    // 点击 S/A/B/C/D 徽章直改目标等级弹窗
+    // 点击 S/A/B/C/D 徽章直接归入对应分组弹窗
     tierDialogTarget?.let { targetVoice ->
-        val currentTier = dynamicTierMap[targetVoice.id] ?: VoiceTier.D
+        val currentTier = dynamicTierMap[targetVoice.id] ?: VoiceTier.C
+        val shortTitle = VoiceProfile.cleanShortName(targetVoice.displayName, targetVoice.speakerCode)
         AlertDialog(
             onDismissRequest = { tierDialogTarget = null },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    "设置「${targetVoice.displayName}」等级",
+                    "设置「$shortTitle」分组",
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -1122,7 +902,7 @@ fun VoicesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "选中后将自动移入对应池内梯队首位，并与分配及回收权重即时联动：",
+                        "直接归入 S/A/B/C/D 分组（无固定排名；自动配音将优先从高级分组中随机抽取）：",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
@@ -1288,17 +1068,6 @@ fun VoicesScreen(
                         checked = excludeAllNarrators,
                         onCheckedChange = onToggleExcludeNarrators
                     )
-                    Text(
-                        text = "S/A/B/C/D 等级百分比切线",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
-                    TierCutoffsEditorContent(
-                        cutoffs = tierCutoffs,
-                        onChange = onUpdateTierCutoffs,
-                        onResetDefault = { onUpdateTierCutoffs(TierCutoffs()) }
-                    )
                 }
             },
             confirmButton = {
@@ -1459,15 +1228,15 @@ fun VoicesScreen(
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
+                val shortTitle = VoiceProfile.cleanShortName(liveTarget.displayName, liveTarget.speakerCode)
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = liveTarget.speakerName,
+                        text = shortTitle,
                         fontWeight = FontWeight.Bold,
                         color = palette.textPrimary
                     )
                     Text(
-                        text = "${liveTarget.engineName} · ${liveTarget.sampleRate / 1000}k" +
-                            if (liveTarget.desc.isNotBlank()) " · ${liveTarget.desc}" else "",
+                        text = liveTarget.engineName,
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary,
                         maxLines = 1,
@@ -1476,12 +1245,54 @@ fun VoicesScreen(
                 }
             },
             text = {
+                val liveTier = dynamicTierMap[liveTarget.id] ?: VoiceTier.C
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // 0. 直接归入 S / A / B / C / D 分组
+                    Text(
+                        text = "所属分组（优先从高级分组随机抽取）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        VoiceTier.entries.forEach { t ->
+                            val selected = t == liveTier
+                            val bg = tierContainerColor(t, palette.isDark)
+                            val fg = tierTextColor(t, palette.isDark)
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        onMoveVoiceToTier(liveTarget.pool, liveTarget.id, t)
+                                    },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) bg else palette.nestedTile,
+                                border = if (selected) BorderStroke(1.5.dp, fg) else null
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = t.badge,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) fg else palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // 1. 独立调音（语速 / 音色(音调) / 音量）
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1758,7 +1569,11 @@ fun VoicesScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (linkedMultiTtsDirName.isNotBlank()) "删除音色 / 删 MultiTTS 源文件" else "删除音色",
+                            text = if (shizukuStatus?.canDirectRead == true || linkedMultiTtsDirName.isNotBlank()) {
+                                "删除音色（同步删除 MultiTTS）"
+                            } else {
+                                "删除音色"
+                            },
                             color = palette.danger
                         )
                     }
@@ -1797,7 +1612,7 @@ fun VoicesScreen(
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    text = "重新分组「${target.displayName}」",
+                    text = "重新分组「${VoiceProfile.cleanShortName(target.displayName, target.speakerCode)}」",
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -1871,17 +1686,19 @@ fun VoicesScreen(
         )
     }
 
-    // 手动删除音色确认弹窗（默认仅删本软件本地记录，可选同步删除 MultiTTS 目录源文件）
+    // 手动删除音色确认弹窗（Shizuku 已授权时默认勾选同步删除 MultiTTS 对应声音）
     deleteSourceDialogTarget?.let { target ->
-        val hasLinkedDir = linkedMultiTtsDirName.isNotBlank()
-        var alsoDeleteSource by remember(target.id) { mutableStateOf(false) }
+        val isShizukuReady = shizukuStatus?.canDirectRead == true
+        val canDeleteMultiTts = isShizukuReady || linkedMultiTtsDirName.isNotBlank()
+        val shortTitle = VoiceProfile.cleanShortName(target.displayName, target.speakerCode)
+        var alsoDeleteSource by remember(target.id, isShizukuReady) { mutableStateOf(isShizukuReady) }
         AlertDialog(
             onDismissRequest = { deleteSourceDialogTarget = null },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    text = "删除音色「${target.displayName}」？",
+                    text = "删除音色「$shortTitle」？",
                     fontWeight = FontWeight.Bold,
                     color = palette.danger
                 )
@@ -1889,7 +1706,11 @@ fun VoicesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "确认后将立即从本软件音色库移除「${target.displayName}」。若它仍在已链接的 MultiTTS 目录中，下次刷新目录会重新发现。",
+                        text = if (isShizukuReady) {
+                            "确认后将从本软件移除「$shortTitle」。勾选下方选项将通过 Shizuku 同步删除 MultiTTS 中的该声音配置，保持两边音色库完全一致。"
+                        } else {
+                            "确认后将立即从本软件音色库移除「$shortTitle」。若它仍在已链接的 MultiTTS 目录中，下次刷新目录会重新发现。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textPrimary
                     )
@@ -1900,7 +1721,7 @@ fun VoicesScreen(
                             color = palette.textSecondary
                         )
                     }
-                    if (hasLinkedDir) {
+                    if (canDeleteMultiTts) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1915,7 +1736,11 @@ fun VoicesScreen(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = "同时删除 MultiTTS 目录中的源文件（不可撤销）",
+                                text = if (isShizukuReady) {
+                                    "同时删除 MultiTTS 中的该声音（Shizuku 双向同步）"
+                                } else {
+                                    "同时删除 MultiTTS 目录中的源文件（不可撤销）"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (alsoDeleteSource) palette.danger else palette.textSecondary
                             )
@@ -1929,7 +1754,7 @@ fun VoicesScreen(
                     deleteSourceDialogTarget = null
                 }) {
                     Text(
-                        text = if (alsoDeleteSource) "删除音色及源文件" else "确认删除",
+                        text = if (alsoDeleteSource) "双向同步删除" else "仅从本软件删除",
                         color = palette.danger,
                         fontWeight = FontWeight.Bold
                     )
@@ -1945,165 +1770,105 @@ fun VoicesScreen(
 @Composable
 private fun VoiceRowCard(
     modifier: Modifier = Modifier,
-    rank: Int,
     voice: VoiceProfileEntity,
     isOnlineVoice: Boolean = false,
     dynamicTier: VoiceTier,
     isEligible: Boolean,
-    engineEnabled: Boolean,
-    canReorder: Boolean,
-    dragActive: Boolean,
-    isDragging: Boolean,
+    showPoolInSubtitle: Boolean,
     isAuditioningThis: Boolean,
     specialTags: List<String>,
-    listState: LazyListState,
-    pointerYProvider: () -> Float,
-    grabOffsetYProvider: () -> Float,
     onClickBody: () -> Unit,
     onToggleAudition: () -> Unit,
-    onClickRank: () -> Unit,
     onClickTier: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val tier = dynamicTier
     val pool = runCatching { VoicePool.valueOf(voice.pool) }.getOrNull()
-    val dimmed = !engineEnabled || voice.isBlacklisted || voice.isNarratorExcluded
-    val hasCustomRank = voice.customOrder >= 0
+    val dimmed = voice.isBlacklisted || voice.isNarratorExcluded
+    val shortTitle = remember(voice.displayName, voice.speakerCode) {
+        VoiceProfile.cleanShortName(voice.displayName, voice.speakerCode)
+    }
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .zIndex(if (isDragging) 10f else 0f)
-            .graphicsLayer {
-                if (isDragging) {
-                    val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == voice.id }
-                    val desiredTop = pointerYProvider() - grabOffsetYProvider()
-                    translationY = if (info != null) desiredTop - info.offset.toFloat() else 0f
-                    scaleX = 1.02f
-                    scaleY = 1.02f
-                    shadowElevation = 14.dp.toPx()
-                }
-            }
-    ) {
+    Box(modifier = modifier.fillMaxWidth()) {
         BentoCard(
             modifier = Modifier.fillMaxWidth(),
             cornerRadius = 18.dp,
-            borderColor = if (isDragging) palette.accent else null,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 左侧名次徽章（池模式下可点击直达插队）
+                // 左侧 S/A/B/C/D 分组徽章（点击直接切换所属分组）
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .let { if (canReorder) it.clickable(enabled = !dragActive, onClick = onClickRank) else it },
-                    shape = RoundedCornerShape(10.dp),
-                    color = when {
-                        hasCustomRank -> palette.accent
-                        canReorder -> palette.accentSoft
-                        else -> palette.nestedTile
-                    }
-                ) {
-                    Text(
-                        text = "#$rank",
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = when {
-                            hasCustomRank -> Color.White
-                            canReorder -> palette.accent
-                            else -> palette.textSecondary
-                        }
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .let { if (isEligible) it.clickable(enabled = !dragActive, onClick = onClickTier) else it },
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClickTier),
                     color = tierContainerColor(tier, palette.isDark),
-                    shape = RoundedCornerShape(7.dp)
+                    shape = RoundedCornerShape(8.dp)
                 ) {
                     Text(
                         text = tier.badge,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         color = tierTextColor(tier, palette.isDark),
                         fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelMedium
+                        style = MaterialTheme.typography.labelLarge
                     )
                 }
 
                 Spacer(modifier = Modifier.width(10.dp))
 
-                // 中间音色名称与精简副标题（点击打开整合管理与调音面板）
+                // 中间纯净音色名 + 单行精简副标题（点击打开整合管理与调音面板）
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable(enabled = !dragActive, onClick = onClickBody)
+                        .clickable(onClick = onClickBody)
                 ) {
                     Text(
-                        text = voice.speakerName,
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = shortTitle,
+                        style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = if (dimmed) palette.textSecondary else palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val tags = buildList {
+                    val subtitle = buildList {
                         if (voice.isPendingReview) add("NEW")
                         if (voice.isPinned) add("置顶")
-                        if (voice.isUserRegrouped) add("已改分组")
                         if (isOnlineVoice) add("在线")
                         addAll(specialTags)
+                        if (showPoolInSubtitle) pool?.let { add(it.label) }
                         if (abs(voice.speed - 1.0f) > 0.01f) add("速${String.format("%.2f", voice.speed)}x")
                         if (abs(voice.pitch - 1.0f) > 0.01f) add("调${String.format("%.2f", voice.pitch)}x")
                         if (abs(voice.volume - 1.0f) > 0.01f) add("量${String.format("%.2f", voice.volume)}x")
-                        pool?.let { if (!canReorder) add(it.label) }
-                        add("${voice.sampleRate / 1000}k")
-                        if (voice.desc.isNotBlank()) add(voice.desc)
                         if (voice.isNarratorExcluded) add("旁白排除")
                         if (voice.isBlacklisted) add("已排除")
+                    }.ifEmpty {
+                        listOfNotNull(voice.engineName.takeIf { it.isNotBlank() })
                     }.joinToString(" · ")
-                    Text(
-                        text = tags,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (voice.isPendingReview) Color(0xFFD35400)
-                        else if (specialTags.isNotEmpty() || voice.isPinned) palette.accent
-                        else palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (voice.isPendingReview) Color(0xFFD35400)
+                            else if (specialTags.isNotEmpty() || voice.isPinned) palette.accent
+                            else palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(4.dp))
 
-                // 精简右侧操作区：仅保留 试听 + 拖拽手柄，释放完整音色名称显示空间
-                IconButton(onClick = onToggleAudition, modifier = Modifier.size(34.dp)) {
+                // 右侧仅保留试听按钮，最大限度释放名称空间
+                IconButton(onClick = onToggleAudition, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = if (isAuditioningThis) Icons.Default.Stop else Icons.Default.VolumeUp,
                         contentDescription = if (isAuditioningThis) "停止试听" else "真声试听",
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(20.dp),
                         tint = if (isAuditioningThis) palette.danger else palette.accent
                     )
-                }
-
-                if (canReorder) {
-                    Box(
-                        modifier = Modifier.size(width = 32.dp, height = 38.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DragHandle,
-                            contentDescription = "按住拖拽排序",
-                            tint = if (isDragging) palette.accent else palette.textSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
             }
         }

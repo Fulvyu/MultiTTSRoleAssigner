@@ -1301,21 +1301,55 @@ class AppRepository(
         db.voiceDao().resetAllVoiceAudioParams()
     }
 
-    /** 将通过 Shizuku/Root 直读自 MultiTTS 的音色列表无损合并进本地音色池（保留已有分组、排序与调音） */
-    suspend fun mergeShizukuVoices(scanned: List<VoiceProfile>): Int = withContext(Dispatchers.IO) {
-        if (scanned.isEmpty()) return@withContext 0
+    /**
+     * 通过 Shizuku/Root 与原版 MultiTTS 执行严格 1:1 镜像同步：
+     *   - MultiTTS 中已删除的音色会同步从本 App 数据库删除，保持两者音色库完全一致；
+     *   - 仍存在的音色完整保留用户已设置的 S/A/B/C/D 分组、人声池、置顶、拉黑与调音参数；
+     *   - 新增音色默认归入 C 级（待用户按需手动归入 S/A/B/C/D）；
+     *   - 同步更新在线引擎元信息与 onlineVoiceIds，彻底清理空引擎/幽灵引擎。
+     */
+    suspend fun syncShizukuVoicesMirror(
+        res: com.multitts.assigner.engine.ShizukuMultiTtsBridge.ShizukuReadResult
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val scanned = res.voices
+        if (scanned.isEmpty()) return@withContext (0 to 0)
+
+        val onlineIds = res.onlineVoiceIds + scanned.filter { it.isOnline }.map { it.id }
+        val offlineIds = scanned.filterNot { it.id in onlineIds }.map { it.id }.toSet()
+        onlineEngineConfigStore.mergeImported(
+            engines = res.onlineEngines,
+            onlineIds = onlineIds,
+            offlineIds = offlineIds,
+            voiceParams = res.voiceParams
+        )
+
         val existingMap = db.voiceDao().getAll().associateBy { it.id }
         val now = System.currentTimeMillis()
+        val scannedIds = HashSet<String>(scanned.size)
         val entities = scanned.map { profile ->
+            scannedIds.add(profile.id)
             val old = existingMap[profile.id]
+            val srcPath = res.voiceSourcePaths[profile.id].orEmpty()
             VoiceProfileEntity.fromProfile(
                 profile = profile.copy(isCustomImported = true),
                 existing = old,
                 isPendingReviewOverride = if (old == null && existingMap.isNotEmpty()) true else old?.isPendingReview,
-                discoveredAtMsOverride = old?.discoveredAtMs?.takeIf { it > 0L } ?: now
+                sourceRelativePathOverride = srcPath.ifBlank { null },
+                discoveredAtMsOverride = old?.discoveredAtMs?.takeIf { it > 0L } ?: now,
+                tierOverride = if (old == null) VoiceTier.C.name else null
             )
         }
+
+        // 严格镜像：清理在 MultiTTS 中已经不存在的旧音色
+        val removedIds = existingMap.keys.filterNot { it in scannedIds }
+        if (removedIds.isNotEmpty()) {
+            removedIds.chunked(200).forEach { chunk ->
+                db.voiceDao().deleteVoicesByIds(chunk)
+            }
+        }
         db.voiceDao().insertAll(entities)
+
+        // 重建引擎表（彻底移除已清空或幽灵引擎）
         val allVoices = db.voiceDao().getAll()
         val oldEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
         val engineStates = allVoices.groupBy { it.engineCode }.map { (code, list) ->
@@ -1326,12 +1360,13 @@ class AppRepository(
                 voiceCount = list.size
             )
         }
+        db.voiceDao().deleteAllEngines()
         db.voiceDao().insertEngines(engineStates)
-        entities.size
+        entities.size to removedIds.size
     }
 
     /**
-     * 手动删除单个音色（必删本地数据库条目，并可选同步删除已链接 MultiTTS 目录中的源文件）。
+     * 手动删除单个音色（必删本地数据库条目，并在 Shizuku 已授权或已链接目录时同步删除 MultiTTS 中的声音）。
      */
     suspend fun deleteVoice(
         voiceId: String,
@@ -1341,25 +1376,37 @@ class AppRepository(
             val all = db.voiceDao().getAll()
             val target = all.firstOrNull { it.id == voiceId }
                 ?: throw IllegalArgumentException("未找到该音色")
+            val shortName = VoiceProfile.cleanShortName(target.displayName, target.speakerCode)
             var sourceNote = ""
             if (alsoDeleteSourceFile) {
-                val dirUriStr = settingsStore.settings.value.multiTtsDirUri
-                if (dirUriStr.isNotBlank()) {
-                    val delRes = MultiTtsDirectorySync.deleteVoiceFromMultiTtsDir(
-                        context,
-                        Uri.parse(dirUriStr),
-                        target
+                val shizukuStatus = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(context)
+                if (shizukuStatus.canDirectRead) {
+                    val (ok, msg) = com.multitts.assigner.engine.ShizukuMultiTtsBridge.deleteVoiceFromMultiTts(
+                        context = context,
+                        voiceId = target.id,
+                        speakerCode = target.speakerCode,
+                        sourceHintPath = target.sourceRelativePath
                     )
-                    sourceNote = if (delRes.success) {
-                        "（已同步移除 MultiTTS 目录源文件）"
-                    } else {
-                        "（源文件未删除：${delRes.message}）"
+                    sourceNote = if (ok) "（$msg）" else "（MultiTTS 侧：$msg）"
+                } else {
+                    val dirUriStr = settingsStore.settings.value.multiTtsDirUri
+                    if (dirUriStr.isNotBlank()) {
+                        val delRes = MultiTtsDirectorySync.deleteVoiceFromMultiTtsDir(
+                            context,
+                            Uri.parse(dirUriStr),
+                            target
+                        )
+                        sourceNote = if (delRes.success) {
+                            "（已同步移除 MultiTTS 目录源文件）"
+                        } else {
+                            "（源文件未删除：${delRes.message}）"
+                        }
                     }
                 }
             }
             db.voiceDao().deleteVoiceById(voiceId)
             refreshEngineCounters()
-            "已删除音色「${target.displayName}」$sourceNote"
+            "已删除音色「$shortName」$sourceNote"
         }
     }
 
@@ -1499,60 +1546,15 @@ class AppRepository(
     }
 
     /**
-     * 点击某音色的 S/A/B/C/D 等级徽章时，将该音色直接插入对应等级段的开头（并自动处理置顶冲突）。
+     * 点击某音色的 S/A/B/C/D 分组徽章时，直接将该音色归入目标 S/A/B/C/D 分组（取消排名制）。
      */
     suspend fun moveVoiceToTier(
         poolName: String,
         voiceId: String,
         targetTier: VoiceTier
     ): Int = withContext(Dispatchers.IO) {
-        val allVoices = db.voiceDao().getAll()
-        val enabledEngines = db.voiceDao().getEngines()
-            .filter { it.isEnabled }
-            .map { it.engineCode }
-            .toSet()
-        val settings = settingsStore.settings.value
-        val poolVoices = allVoices.filter { it.pool == poolName }
-        val (eligible, ineligible) = VoiceTierResolver.orderedPoolEntities(
-            poolVoices = poolVoices,
-            enabledEngines = enabledEngines,
-            excludeAllNarrators = settings.excludeAllNarrators
-        )
-        val curIdx = eligible.indexOfFirst { it.id == voiceId }
-        if (curIdx < 0) return@withContext -1
-
-        val targetEntity = eligible[curIdx]
-        val bounds = VoiceTierResolver.computeBounds(eligible.size, settings.tierCutoffs)
-        val rawTargetIdx = VoiceTierResolver.targetInsertIndexForTier(
-            targetTier = targetTier,
-            poolSize = eligible.size,
-            cutoffs = settings.tierCutoffs
-        )
-        val remaining = eligible.filterNot { it.id == voiceId }.toMutableList()
-        val otherPinnedCount = remaining.count { it.isPinned }
-
-        val becomesPinned = when {
-            targetTier != VoiceTier.S -> {
-                if (targetEntity.isPinned) db.voiceDao().setPinned(voiceId, false)
-                false
-            }
-            otherPinnedCount >= bounds.aStart -> {
-                if (!targetEntity.isPinned) db.voiceDao().setPinned(voiceId, true)
-                true
-            }
-            else -> targetEntity.isPinned
-        }
-
-        val safeTargetIdx = if (becomesPinned) {
-            0
-        } else {
-            maxOf(rawTargetIdx, otherPinnedCount).coerceIn(0, remaining.size)
-        }
-        remaining.add(safeTargetIdx, targetEntity)
-
-        val finalPoolOrder = (remaining + ineligible).map { it.id }
-        db.voiceDao().updatePoolOrders(finalPoolOrder)
-        safeTargetIdx + 1
+        db.voiceDao().setVoiceTier(voiceId, targetTier.name)
+        targetTier.ordinal + 1
     }
 
     /**

@@ -587,11 +587,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch {
                     _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
                     if (granted) {
-                        _toastEvent.tryEmit("Shizuku 授权成功，正在直读 MultiTTS 音色...")
+                        _toastEvent.tryEmit("Shizuku 授权成功，正在镜像同步 MultiTTS 音色...")
                         val res = com.multitts.assigner.engine.ShizukuMultiTtsBridge.readMultiTtsVoices(getApplication())
                         if (res.success && res.voices.isNotEmpty()) {
-                            val merged = repo.mergeShizukuVoices(res.voices)
-                            _toastEvent.tryEmit("已通过 Shizuku 同步 $merged 个 MultiTTS 音色")
+                            val (synced, removed) = repo.syncShizukuVoicesMirror(res)
+                            val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
+                            _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
                         } else {
                             _toastEvent.tryEmit(res.message)
                         }
@@ -628,8 +629,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = com.multitts.assigner.engine.ShizukuMultiTtsBridge.readMultiTtsVoices(getApplication())
             _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
             if (res.success && res.voices.isNotEmpty()) {
-                val merged = repo.mergeShizukuVoices(res.voices)
-                _toastEvent.tryEmit("已通过 Shizuku 同步 $merged 个 MultiTTS 音色")
+                val (synced, removed) = repo.syncShizukuVoicesMirror(res)
+                val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
+                _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
             } else {
                 _toastEvent.tryEmit(res.message)
             }

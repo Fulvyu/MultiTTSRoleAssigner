@@ -671,11 +671,14 @@ object VoicePackImporter {
     private fun resolveReadableEngineName(engineCode: String, fallbackGroup: String): String {
         return when (engineCode.lowercase()) {
             "microsoft" -> "微软离线"
-            "mstrans", "edge", "edge_tts", "ms_edge" -> "微软在线"
-            "bytedance" -> "字节离线"
-            "bdetts" -> "百度离线"
-            "sougou" -> "搜狗离线"
-            else -> fallbackGroup.ifBlank { engineCode }
+            "mstrans", "edge", "edge_tts", "ms_edge", "azure" -> "微软在线"
+            "bytedance", "volcengine", "doubao" -> "字节语音"
+            "bdetts", "baidu" -> "百度离线"
+            "sougou", "sogou" -> "搜狗离线"
+            "xiaomi", "miai" -> "小米语音"
+            "sherpa", "sherpa_onnx", "vits", "kokoro" -> "本地模型"
+            "cosyvoice", "fish", "minimax", "openai", "elevenlabs" -> engineCode
+            else -> engineCode.ifBlank { "自定义引擎" }
         }
     }
 

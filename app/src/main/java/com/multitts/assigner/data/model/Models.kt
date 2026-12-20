@@ -114,7 +114,46 @@ data class VoiceProfile(
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
     val volume: Float = 1.0f
-)
+) {
+    /** 纯净短人名（去掉引擎前缀与装饰符号/表情，例如「百度离线•BDeTTS•★👸清妍」->「清妍」） */
+    val shortName: String
+        get() = cleanShortName(displayName.ifBlank { speakerName }, speakerCode)
+
+    companion object {
+        private val DECORATIVE_SYMBOLS_REGEX = Regex(
+            "[★☆✦✧✩✪✫✬✭✮✯✰❤♥♡♦♣♠•·|｜/\\\\\\[\\]【】()（）<>《》♻️🌐🎙🔊🔇🔥❄⚡👑👸🤴👨👩👴👵🧓👦👧🏻🏼🏽🏾🏿\u200D\uFE0F]"
+        )
+
+        /** 清理语音名中的引擎前缀与非文字表情符号，仅保留简洁人名 */
+        fun cleanShortName(raw: String, fallback: String = ""): String {
+            var s = raw.trim()
+            if (s.contains('•')) {
+                s = s.substringAfterLast('•').trim()
+            }
+            if (s.contains('·')) {
+                val tail = s.substringAfterLast('·').trim()
+                if (tail.length >= 2) s = tail
+            }
+            // 过滤掉 UTF-16 代理对表情符号（如 👸 👩🏻 👴）和常见装饰符号
+            val sb = StringBuilder(s.length)
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                val isEmojiBlock = cp in 0x1F000..0x1FAFF ||
+                    cp in 0x2600..0x27BF ||
+                    cp in 0x2300..0x23FF ||
+                    cp == 0xFE0F || cp == 0x200D
+                if (!isEmojiBlock) {
+                    sb.appendCodePoint(cp)
+                }
+                i += charCount
+            }
+            val cleaned = DECORATIVE_SYMBOLS_REGEX.replace(sb.toString(), "").trim()
+            return cleaned.ifBlank { raw.substringAfterLast('•').trim().ifBlank { fallback.ifBlank { raw } } }
+        }
+    }
+}
 
 /**
  * 音色池 S/A/B/C/D 动态等级百分比切线配置（累计占池内可用音色的前 X%）。

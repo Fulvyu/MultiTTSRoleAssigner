@@ -50,9 +50,8 @@ object VoiceAssigner {
         val reusedCount: Int
     )
 
-    private val voicePriorityComparator = compareByDescending<RankedVoice> { it.pref.isPinned }
-        .thenBy { if (it.pref.customOrder >= 0) 0 else 1 }
-        .thenBy { if (it.pref.customOrder >= 0) it.pref.customOrder else Int.MAX_VALUE }
+    private val voicePriorityComparator = compareBy<RankedVoice> { it.profile.tier.ordinal }
+        .thenByDescending { it.pref.isPinned }
         .thenByDescending { it.effectiveScore }
         .thenBy { it.profile.id }
 
@@ -94,7 +93,17 @@ object VoiceAssigner {
             return AssignmentResult(roles, emptySet(), 0, 0)
         }
 
-        val voiceByPool: Map<VoicePool, List<RankedVoice>> = availableVoices.groupBy { it.profile.pool }
+        // 按 S/A/B/C/D 梯队优先顺序分组，同梯队内随机打乱抽取（置顶音色仍优先于同梯队非置顶音色）
+        val voiceByPool: Map<VoicePool, List<RankedVoice>> = availableVoices
+            .groupBy { it.profile.pool }
+            .mapValues { (_, poolList) ->
+                VoiceTier.entries.flatMap { tier ->
+                    val tierVoices = poolList.filter { it.profile.tier == tier }
+                    val pinned = tierVoices.filter { it.pref.isPinned }.shuffled()
+                    val normal = tierVoices.filterNot { it.pref.isPinned }.shuffled()
+                    pinned + normal
+                }
+            }
         val dynamicTiers: Map<String, VoiceTier> =
             VoiceTierResolver.resolveRankedPoolTiers(voiceByPool, options.tierCutoffs)
         val poolRankInfo = HashMap<String, Pair<Int, Int>>(availableVoices.size)
