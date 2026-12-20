@@ -135,7 +135,10 @@ data class VoiceProfileEntity(
     val isPendingReview: Boolean = false,
     val isUserRegrouped: Boolean = false,
     val sourceRelativePath: String = "",
-    val discoveredAtMs: Long = 0L
+    val discoveredAtMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val pitch: Float = 1.0f,
+    val volume: Float = 1.0f
 ) {
     fun toProfile(): VoiceProfile = VoiceProfile(
         id = id,
@@ -152,7 +155,10 @@ data class VoiceProfileEntity(
         isDuplicateLowQuality = isDuplicateLowQuality,
         tier = runCatching { VoiceTier.valueOf(tier) }.getOrDefault(VoiceTier.B),
         naturalnessScore = naturalnessScore,
-        isCustomImported = isCustomImported
+        isCustomImported = isCustomImported,
+        speed = speed,
+        pitch = pitch,
+        volume = volume
     )
 
     fun toPreference(): VoicePreference = VoicePreference(
@@ -202,7 +208,10 @@ data class VoiceProfileEntity(
                 isUserRegrouped = keepGrouping,
                 sourceRelativePath = sourceRelativePathOverride?.ifBlank { existing?.sourceRelativePath.orEmpty() }
                     ?: existing?.sourceRelativePath.orEmpty(),
-                discoveredAtMs = discoveredAtMsOverride ?: existing?.discoveredAtMs ?: 0L
+                discoveredAtMs = discoveredAtMsOverride ?: existing?.discoveredAtMs ?: 0L,
+                speed = existing?.speed ?: profile.speed,
+                pitch = existing?.pitch ?: profile.pitch,
+                volume = existing?.volume ?: profile.volume
             )
         }
     }

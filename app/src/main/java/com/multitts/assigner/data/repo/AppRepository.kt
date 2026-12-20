@@ -1283,6 +1283,53 @@ class AppRepository(
         db.voiceDao().updateVoiceGrouping(voiceId, pool.name, gender.name, isNarrator)
     }
 
+    suspend fun updateVoiceAudioParams(
+        voiceId: String,
+        speed: Float,
+        pitch: Float,
+        volume: Float
+    ) = withContext(Dispatchers.IO) {
+        db.voiceDao().updateVoiceAudioParams(
+            id = voiceId,
+            speed = speed.coerceIn(0.5f, 2.0f),
+            pitch = pitch.coerceIn(0.5f, 2.0f),
+            volume = volume.coerceIn(0.3f, 1.5f)
+        )
+    }
+
+    suspend fun resetAllVoiceAudioParams() = withContext(Dispatchers.IO) {
+        db.voiceDao().resetAllVoiceAudioParams()
+    }
+
+    /** 将通过 Shizuku/Root 直读自 MultiTTS 的音色列表无损合并进本地音色池（保留已有分组、排序与调音） */
+    suspend fun mergeShizukuVoices(scanned: List<VoiceProfile>): Int = withContext(Dispatchers.IO) {
+        if (scanned.isEmpty()) return@withContext 0
+        val existingMap = db.voiceDao().getAll().associateBy { it.id }
+        val now = System.currentTimeMillis()
+        val entities = scanned.map { profile ->
+            val old = existingMap[profile.id]
+            VoiceProfileEntity.fromProfile(
+                profile = profile.copy(isCustomImported = true),
+                existing = old,
+                isPendingReviewOverride = if (old == null && existingMap.isNotEmpty()) true else old?.isPendingReview,
+                discoveredAtMsOverride = old?.discoveredAtMs?.takeIf { it > 0L } ?: now
+            )
+        }
+        db.voiceDao().insertAll(entities)
+        val allVoices = db.voiceDao().getAll()
+        val oldEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
+        val engineStates = allVoices.groupBy { it.engineCode }.map { (code, list) ->
+            EngineStateEntity(
+                engineCode = code,
+                engineName = list.firstOrNull()?.engineName ?: code,
+                isEnabled = oldEngines[code]?.isEnabled ?: true,
+                voiceCount = list.size
+            )
+        }
+        db.voiceDao().insertEngines(engineStates)
+        entities.size
+    }
+
     /**
      * 手动删除单个音色（必删本地数据库条目，并可选同步删除已链接 MultiTTS 目录中的源文件）。
      */

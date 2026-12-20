@@ -57,7 +57,9 @@ class OnlineTtsClient(
         engineCode: String,
         speakerCode: String,
         voiceDisplayName: String,
-        speed: Int
+        speed: Int,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
     ): SynthesisOutcome? {
         if (text.isBlank()) return null
 
@@ -76,7 +78,7 @@ class OnlineTtsClient(
         )
         if (httpSpec != null) {
             val rawAudio = executeHttpSynth(httpSpec)
-            val wav = decodeAudioBytesToWav(rawAudio)
+            val wav = decodeAudioBytesToWav(rawAudio)?.let { WavAudioUtils.scaleWavVolume(it, volume) }
             if (wav != null && wav.size > 44) {
                 return SynthesisOutcome(
                     wavBytes = wav,
@@ -93,9 +95,10 @@ class OnlineTtsClient(
             val mp3Bytes = synthesizeEdgeNeuralMp3(
                 text = text,
                 voiceShortName = resolvedSpeaker,
-                speed = speed
+                speed = speed,
+                pitch = pitch
             )
-            val wav = decodeAudioBytesToWav(mp3Bytes)
+            val wav = decodeAudioBytesToWav(mp3Bytes)?.let { WavAudioUtils.scaleWavVolume(it, volume) }
             if (wav != null && wav.size > 44) {
                 return SynthesisOutcome(
                     wavBytes = wav,
@@ -133,7 +136,8 @@ class OnlineTtsClient(
     private suspend fun synthesizeEdgeNeuralMp3(
         text: String,
         voiceShortName: String,
-        speed: Int
+        speed: Int,
+        pitch: Float = 1.0f
     ): ByteArray? = withContext(Dispatchers.IO) {
         val connId = UUID.randomUUID().toString().replace("-", "")
         val url = buildEdgeWebSocketUrl(connId, System.currentTimeMillis() / 1000L)
@@ -164,7 +168,7 @@ class OnlineTtsClient(
                 webSocket.send(configPayload)
 
                 val reqId = UUID.randomUUID().toString().replace("-", "")
-                val ssml = buildEdgeSsml(text = text, voiceShortName = voiceShortName, speed = speed)
+                val ssml = buildEdgeSsml(text = text, voiceShortName = voiceShortName, speed = speed, pitch = pitch)
                 val ssmlPayload = buildString {
                     append("X-RequestId:").append(reqId).append("\r\n")
                     append("Content-Type:application/ssml+xml\r\n")
@@ -334,13 +338,15 @@ class OnlineTtsClient(
                 "&ConnectionId=$connectionId"
         }
 
-        fun buildEdgeSsml(text: String, voiceShortName: String, speed: Int): String {
+        fun buildEdgeSsml(text: String, voiceShortName: String, speed: Int, pitch: Float = 1.0f): String {
             val pct = ((speed.coerceIn(10, 200) - 50) * 2).coerceIn(-80, 200)
             val rateAttr = if (pct >= 0) "+$pct%" else "$pct%"
+            val pitchHz = ((pitch.coerceIn(0.5f, 2.0f) - 1.0f) * 50f).toInt().coerceIn(-50, 50)
+            val pitchAttr = if (pitchHz >= 0) "+${pitchHz}Hz" else "${pitchHz}Hz"
             val escapedText = xmlEscape(text)
             val safeVoice = xmlEscape(voiceShortName)
             return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>" +
-                "<voice name='$safeVoice'><prosody pitch='+0Hz' rate='$rateAttr' volume='+0%'>$escapedText</prosody></voice>" +
+                "<voice name='$safeVoice'><prosody pitch='$pitchAttr' rate='$rateAttr' volume='+0%'>$escapedText</prosody></voice>" +
                 "</speak>"
         }
 

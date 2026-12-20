@@ -51,7 +51,10 @@ data class VoiceSpeaker(
     val naturalnessScore: Double = 75.0,
     val isCustomImported: Boolean = false,
     val isOnline: Boolean = false,
-    val engineParam: String = ""
+    val engineParam: String = "",
+    val speed: Float = 1.0f,
+    val pitch: Float = 1.0f,
+    val volume: Float = 1.0f
 ) {
     /** 提取原版 MultiTTS 常用转发标识或 speakerCode */
     fun effectiveVoiceKey(): String = speakerCode.ifBlank { id }
@@ -73,7 +76,10 @@ data class VoiceSpeaker(
         naturalnessScore = naturalnessScore,
         isCustomImported = isCustomImported,
         isOnline = isOnline,
-        engineParam = engineParam
+        engineParam = engineParam,
+        speed = speed,
+        pitch = pitch,
+        volume = volume
     )
 }
 
@@ -94,7 +100,10 @@ fun VoiceProfile.toVoiceSpeaker(): VoiceSpeaker = VoiceSpeaker(
     naturalnessScore = naturalnessScore,
     isCustomImported = isCustomImported,
     isOnline = isOnline,
-    engineParam = engineParam
+    engineParam = engineParam,
+    speed = speed,
+    pitch = pitch,
+    volume = volume
 )
 
 /** MultiTTS 角色条目（兼容原版 roles.yaml 与智能状态机扩展属性） */
@@ -330,8 +339,23 @@ data class ProxySettings(
     val enableProsodyProtection: Boolean = true,
     val soundEffectGapMs: Int = 25,
     val notificationKeepAlive: Boolean = true,
-    val preventCpuSleep: Boolean = false
+    val preventCpuSleep: Boolean = false,
+    /** 全局基准语速倍率 (0.5x ~ 2.0x)，与单音色语速相乘生效 */
+    val globalVoiceSpeed: Float = 1.0f,
+    /** 全局基准音调/音色倍率 (0.5x ~ 2.0x)，与单音色音调相乘生效 */
+    val globalVoicePitch: Float = 1.0f,
+    /** 全局基准音量增益 (0.3x ~ 1.5x)，与单音色音量相乘生效 */
+    val globalVoiceVolume: Float = 1.0f,
+    /** MultiTTS 音色库连接模式：DIRECTORY_SAF（免 Root 目录同步）或 SHIZUKU_DIRECT（Shizuku 权限直读直写） */
+    val voiceSyncMode: VoiceSyncMode = VoiceSyncMode.DIRECTORY_SAF
 )
+
+/** MultiTTS 音色库同步连接模式 */
+@Serializable
+enum class VoiceSyncMode(val label: String) {
+    DIRECTORY_SAF("目录链接同步（免 Root）"),
+    SHIZUKU_DIRECT("Shizuku 权限直连")
+}
 
 /** 双档对比沙盒测试结果行 */
 data class SandboxComparisonRow(

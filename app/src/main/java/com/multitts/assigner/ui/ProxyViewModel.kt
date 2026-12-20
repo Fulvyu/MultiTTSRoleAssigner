@@ -499,6 +499,10 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 if (resolvedOnline) "正在通过原生在线引擎合成「${voice.displayName}」..."
                 else "正在通过原版 MultiTTS 合成「${voice.displayName}」..."
             )
+            val curSettings = settings.value
+            val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(20, 200)
+            val effPitch = (curSettings.globalVoicePitch * voice.pitch).coerceIn(0.5f, 2.0f)
+            val effVolume = (curSettings.globalVoiceVolume * voice.volume).coerceIn(0.2f, 1.5f)
             val outcome = withContext(Dispatchers.IO) {
                 app.downstreamClient.synthesizeSegmentWithDiagnostics(
                     text = "你好，我是${voice.displayName}，正在为你智能配音朗读小说。",
@@ -506,9 +510,11 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     voiceCode = voice.effectiveVoiceKey(),
                     voiceDisplayName = voice.displayName,
                     isNarration = false,
-                    speed = 50,
-                    settings = settings.value,
-                    allowDefaultFallback = false
+                    speed = effSpeed,
+                    settings = curSettings,
+                    allowDefaultFallback = false,
+                    pitch = effPitch,
+                    volume = effVolume
                 )
             }
             if (outcome.status == VoiceSwitchStatus.VOICE_REJECTED_FALLBACK || outcome.wavBytes.size <= 120) {

@@ -19,6 +19,8 @@
         <package android:name="io.legado.app.beta" />
         <package android:name="io.legado.play" />
         <package android:name="org.nobody.multitts" />
+        <package android:name="moe.shizuku.privileged.api" />
+        <provider android:authorities="moe.shizuku.manager.api" />
         <provider android:authorities="io.legato.kazusa.readerProvider" />
         <provider android:authorities="io.legato.kazusa.debug.readerProvider" />
         <provider android:authorities="io.legado.app.release.readerProvider" />

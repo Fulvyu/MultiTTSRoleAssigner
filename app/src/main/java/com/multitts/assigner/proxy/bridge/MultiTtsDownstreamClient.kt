@@ -382,7 +382,14 @@ class MultiTtsDownstreamClient(
             } else {
                 injected.annotatedText
             }
-            val outcome = synthesizeMarkupPassthroughOnNarrator(speechPayload, injected.injectedTags, speed)
+            val globalSpeed = (speed * settings.globalVoiceSpeed).toInt().coerceIn(20, 200)
+            val outcome = synthesizeMarkupPassthroughOnNarrator(
+                annotatedText = speechPayload,
+                injectedTags = injected.injectedTags,
+                speed = globalSpeed,
+                pitch = settings.globalVoicePitch,
+                volume = settings.globalVoiceVolume
+            )
             diagnostics?.recordSynthesisOutcome(outcome)
             val dlgTotal = decisions.count { it.segment.type != SegmentType.NARRATION && it.segment.type != SegmentType.SOUND_EFFECT }
             val dlgHits = if (outcome.status == VoiceSwitchStatus.MARKUP_PASSTHROUGH) dlgTotal else 0
@@ -423,6 +430,8 @@ class MultiTtsDownstreamClient(
 
             val isNar = dec.segment.type == SegmentType.NARRATION
             val onlineVoice = isDecisionOnline(dec, roleRegistry)
+            val (segSpeedMul, segPitch, segVolume) = resolveSegmentAudioTuning(dec, settings, roleRegistry)
+            val effectiveSegSpeed = (speed * segSpeedMul).toInt().coerceIn(20, 200)
             var outcome: SynthesisOutcome? = null
 
             if (onlineVoice && onlineTtsClient != null) {
@@ -434,7 +443,9 @@ class MultiTtsDownstreamClient(
                     engineCode = engineCode,
                     speakerCode = speakerCode,
                     voiceDisplayName = dec.assignedVoiceName,
-                    speed = speed
+                    speed = effectiveSegSpeed,
+                    pitch = segPitch,
+                    volume = segVolume
                 )
             }
 
@@ -454,9 +465,9 @@ class MultiTtsDownstreamClient(
                             context = originalParagraph
                         )
                         val wrapped = MultiTtsMarkupInjector.wrapSingleUtterance(tag, dec.segment.text)
-                        outcome = synthesizeMarkupPassthroughOnNarrator(wrapped, listOf(tag), speed)
+                        outcome = synthesizeMarkupPassthroughOnNarrator(wrapped, listOf(tag), effectiveSegSpeed, segPitch, segVolume)
                     } else {
-                        outcome = synthesizePlainNarratorSegment(dec.segment.text, speed)
+                        outcome = synthesizePlainNarratorSegment(dec.segment.text, effectiveSegSpeed, segPitch, segVolume)
                     }
                 } else {
                     val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
@@ -470,9 +481,11 @@ class MultiTtsDownstreamClient(
                         voiceCode = dec.assignedVoiceCode,
                         voiceDisplayName = dec.assignedVoiceName,
                         isNarration = isNar,
-                        speed = speed,
+                        speed = effectiveSegSpeed,
                         settings = settings,
-                        fallbackAnchorTag = anchorTag
+                        fallbackAnchorTag = anchorTag,
+                        pitch = segPitch,
+                        volume = segVolume
                     )
                 }
             }
@@ -561,16 +574,31 @@ class MultiTtsDownstreamClient(
         return voice?.speakerCode ?: dec.assignedVoiceCode.ifBlank { dec.assignedVoiceId.substringAfter('_', dec.assignedVoiceId) }
     }
 
+    private fun resolveSegmentAudioTuning(
+        dec: AttributionDecision,
+        settings: ProxySettings,
+        roleRegistry: RoleRegistry?
+    ): Triple<Float, Float, Float> {
+        val voice = roleRegistry?.findVoice(dec.assignedVoiceId)
+            ?: dec.assignedVoiceCode.takeIf { it.isNotBlank() }?.let { roleRegistry?.findVoice(it) }
+        val speedMul = (settings.globalVoiceSpeed * (voice?.speed ?: 1.0f)).coerceIn(0.4f, 2.5f)
+        val pitchMul = (settings.globalVoicePitch * (voice?.pitch ?: 1.0f)).coerceIn(0.5f, 2.0f)
+        val volumeMul = (settings.globalVoiceVolume * (voice?.volume ?: 1.0f)).coerceIn(0.2f, 1.5f)
+        return Triple(speedMul, pitchMul, volumeMul)
+    }
+
     private suspend fun synthesizeMarkupPassthroughOnNarrator(
         annotatedText: String,
         injectedTags: List<String>,
-        speed: Int
+        speed: Int,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
     ): SynthesisOutcome = synthMutex.withLock {
         val ctx = context
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                val wav = synthesizeOnInstance(narInst, annotatedText, speed)
+                val wav = synthesizeOnInstance(narInst, annotatedText, speed, pitch, volume)
                 if (wav != null && wav.size > 44) {
                     val tagSummary = injectedTags.distinct().take(3).joinToString("、")
                     val detail = if (tagSummary.isNotBlank()) "标注直通($tagSummary)" else "旁白→MultiTTS主音色"
@@ -591,13 +619,15 @@ class MultiTtsDownstreamClient(
 
     private suspend fun synthesizePlainNarratorSegment(
         text: String,
-        speed: Int
+        speed: Int,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
     ): SynthesisOutcome = synthMutex.withLock {
         val ctx = context
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                val wav = synthesizeOnInstance(narInst, text, speed)
+                val wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
                 if (wav != null && wav.size > 44) {
                     return@withLock SynthesisOutcome(
                         wavBytes = wav,
@@ -647,7 +677,9 @@ class MultiTtsDownstreamClient(
         speed: Int = 50,
         settings: ProxySettings = ProxySettings(),
         fallbackAnchorTag: String? = null,
-        allowDefaultFallback: Boolean = true
+        allowDefaultFallback: Boolean = true,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
     ): SynthesisOutcome = synthMutex.withLock {
         if (text.isBlank()) {
             return@withLock SynthesisOutcome(
@@ -670,7 +702,9 @@ class MultiTtsDownstreamClient(
                 engineCode = resolvedEngine,
                 speakerCode = resolvedSpeaker,
                 voiceDisplayName = voiceDisplayName,
-                speed = speed
+                speed = speed,
+                pitch = pitch,
+                volume = volume
             )
             if (onlineOutcome != null) {
                 return@withLock onlineOutcome
@@ -686,7 +720,7 @@ class MultiTtsDownstreamClient(
                 val wav = tryForwarderSynthesize(text, candidateKey, speed, settings)
                 if (wav != null && isValidWavBytes(wav)) {
                     return@withLock SynthesisOutcome(
-                        wavBytes = wav,
+                        wavBytes = WavAudioUtils.scaleWavVolume(wav, volume),
                         status = VoiceSwitchStatus.FORWARDER_HTTP,
                         detail = "HTTP转发($candidateKey)"
                     )
@@ -704,7 +738,7 @@ class MultiTtsDownstreamClient(
                 } else {
                     text
                 }
-                val wav = synthesizeOnInstance(narTts, payloadText, speed)
+                val wav = synthesizeOnInstance(narTts, payloadText, speed, pitch, volume)
                 if (wav != null && wav.size > 44) {
                     val status = if (!isNarration && !fallbackAnchorTag.isNullOrBlank()) {
                         VoiceSwitchStatus.ANCHOR_INJECTED
@@ -720,7 +754,7 @@ class MultiTtsDownstreamClient(
             }
         }
 
-        // 3. 主链路：直控原版 MultiTTS (先目录真匹配 setVoice -> 其次原版 [voice="..."] 内联切音 -> 绝不静默误播)
+        // 3. 主链路：直控原版 MultiTTS（先目录真匹配 setVoice -> 其次直构 Voice -> 严禁注入原版不支持的 [voice="..."] 防止念出模型名）
         val ctx = context
         if (ctx != null) {
             // 旁白遵循用户选择：跟随原版 MultiTTS 当前勾选的主发音人
@@ -731,7 +765,7 @@ class MultiTtsDownstreamClient(
                 }
                 val narInst = ensureNarratorTts(ctx)
                 if (narInst != null) {
-                    val wav = synthesizeOnInstance(narInst, text, speed)
+                    val wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
                     if (wav != null && wav.size > 44) {
                         return@withLock SynthesisOutcome(
                             wavBytes = wav,
@@ -741,7 +775,7 @@ class MultiTtsDownstreamClient(
                     }
                 }
             } else {
-                // 3a) 先尝试从 MultiTTS tts.voices 真实目录匹配（命中率 100% 一致）
+                // 3a) 先尝试从 MultiTTS tts.voices 真实目录或直构 Voice 精准切音
                 val roleInst = ensureRoleTts(ctx)
                 var switchDetail = "MultiTTS 未匹配到目标音色"
                 if (roleInst != null) {
@@ -755,7 +789,7 @@ class MultiTtsDownstreamClient(
                     if (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
                         switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK
                     ) {
-                        val wav = synthesizeOnInstance(roleInst, text, speed)
+                        val wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume)
                         if (wav != null && wav.size > 44) {
                             return@withLock SynthesisOutcome(
                                 wavBytes = wav,
@@ -766,22 +800,7 @@ class MultiTtsDownstreamClient(
                     }
                 }
 
-                // 3b) 原版 MultiTTS 未在 tts.voices 暴露单音色时，使用原版原生 [voice="..."] 内联切音标签
-                val inlineTag = pickInlineVoiceTag(voiceDisplayName, voiceCode, voiceId)
-                val narInst = ensureNarratorTts(ctx) ?: roleInst
-                if (narInst != null && inlineTag.isNotBlank()) {
-                    val taggedText = buildInlineVoiceTagPayload(text, inlineTag)
-                    val wav = synthesizeOnInstance(narInst, taggedText, speed)
-                    if (wav != null && wav.size > 44) {
-                        return@withLock SynthesisOutcome(
-                            wavBytes = wav,
-                            status = VoiceSwitchStatus.MARKUP_PASSTHROUGH,
-                            detail = "MultiTTS内联切音($inlineTag)"
-                        )
-                    }
-                }
-
-                // 3c) 若禁止静默回落（例如音色库试听），明确返回切音失败，绝不拿默认音色冒充
+                // 3b) 若禁止静默回落（例如音色库试听），明确返回切音失败，绝不注入 [voice="..."] 或拿默认音色冒充
                 if (!allowDefaultFallback) {
                     return@withLock SynthesisOutcome(
                         wavBytes = ByteArray(0),
@@ -790,9 +809,10 @@ class MultiTtsDownstreamClient(
                     )
                 }
 
-                // 3d) 听书链路允许降级兜底，防止听书卡死静音
+                // 3c) 听书链路安全降级兜底：直接朗读纯文本，绝不注入 [voice="..."] 避免原版 MultiTTS 将模型名读出
+                val narInst = ensureNarratorTts(ctx) ?: roleInst
                 if (narInst != null) {
-                    val wav = synthesizeOnInstance(narInst, text, speed)
+                    val wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
                     if (wav != null && wav.size > 44) {
                         return@withLock SynthesisOutcome(
                             wavBytes = wav,
@@ -946,11 +966,19 @@ class MultiTtsDownstreamClient(
         }.getOrNull()
     }
 
-    private suspend fun synthesizeOnInstance(tts: TextToSpeech, text: String, speed: Int): ByteArray? =
+    private suspend fun synthesizeOnInstance(
+        tts: TextToSpeech,
+        text: String,
+        speed: Int,
+        pitch: Float = 1.0f,
+        volume: Float = 1.0f
+    ): ByteArray? =
         withContext(Dispatchers.IO) {
             val ctx = context ?: return@withContext null
             val rate = (speed.coerceIn(1, 200) / 50f).coerceIn(0.4f, 3.0f)
+            val safePitch = pitch.coerceIn(0.5f, 2.0f)
             runCatching { tts.setSpeechRate(rate) }
+            runCatching { tts.setPitch(safePitch) }
 
             val tempFile = File(ctx.cacheDir, "mtts_${UUID.randomUUID()}.wav")
             val done = CompletableDeferred<Boolean>()
@@ -981,9 +1009,9 @@ class MultiTtsDownstreamClient(
             }
 
             val ok = withTimeoutOrNull(18000L) { done.await() } ?: false
-            val bytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
+            val rawBytes = if (ok && tempFile.exists()) tempFile.readBytes() else null
             tempFile.delete()
-            bytes
+            rawBytes?.let { WavAudioUtils.scaleWavVolume(it, volume) }
         }
 
     private suspend fun ensureNarratorTts(ctx: Context): TextToSpeech? {

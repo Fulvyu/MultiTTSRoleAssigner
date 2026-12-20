@@ -555,6 +555,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateVoiceAudioParams(
+        voiceId: String,
+        speed: Float,
+        pitch: Float,
+        volume: Float
+    ) {
+        viewModelScope.launch {
+            repo.updateVoiceAudioParams(voiceId, speed, pitch, volume)
+        }
+    }
+
+    fun resetAllVoiceAudioParams() {
+        viewModelScope.launch {
+            repo.resetAllVoiceAudioParams()
+            _toastEvent.tryEmit("已重置全部音色的独立语速/音调/音量")
+        }
+    }
+
+    private val _shizukuStatus = MutableStateFlow<com.multitts.assigner.engine.ShizukuMultiTtsBridge.ShizukuStatus?>(null)
+    val shizukuStatus: StateFlow<com.multitts.assigner.engine.ShizukuMultiTtsBridge.ShizukuStatus?> = _shizukuStatus.asStateFlow()
+
+    fun refreshShizukuStatus() {
+        viewModelScope.launch {
+            _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
+        }
+    }
+
+    fun requestShizukuPermission() {
+        viewModelScope.launch {
+            val (_, msg) = com.multitts.assigner.engine.ShizukuMultiTtsBridge.requestPermissionOrOpenManager(getApplication())
+            _toastEvent.tryEmit(msg)
+            _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
+        }
+    }
+
+    fun syncVoicesFromShizuku() {
+        viewModelScope.launch {
+            val res = com.multitts.assigner.engine.ShizukuMultiTtsBridge.readMultiTtsVoices(getApplication())
+            _shizukuStatus.value = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(getApplication())
+            if (res.success && res.voices.isNotEmpty()) {
+                val merged = repo.mergeShizukuVoices(res.voices)
+                _toastEvent.tryEmit("已通过 Shizuku 同步 $merged 个 MultiTTS 音色")
+            } else {
+                _toastEvent.tryEmit(res.message)
+            }
+        }
+    }
+
+    fun syncAudioParamsToMultiTts(
+        globalSpeed: Float,
+        globalPitch: Float,
+        globalVolume: Float
+    ) {
+        viewModelScope.launch {
+            val voices = voices.value.map { it.toProfile() }
+            val yaml = com.multitts.assigner.engine.ShizukuMultiTtsBridge.buildAudioParamsYaml(
+                voices = voices,
+                globalSpeed = globalSpeed,
+                globalPitch = globalPitch,
+                globalVolume = globalVolume
+            )
+            val (_, msg) = com.multitts.assigner.engine.ShizukuMultiTtsBridge.syncAudioParamsToMultiTtsDir(
+                getApplication(),
+                yaml
+            )
+            _toastEvent.tryEmit(msg)
+        }
+    }
+
     fun deleteVoice(voiceId: String, alsoDeleteSourceFile: Boolean) {
         viewModelScope.launch {
             val res = repo.deleteVoice(voiceId, alsoDeleteSourceFile)

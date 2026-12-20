@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
                 val llmProgress by viewModel.llmProgress.collectAsState()
                 val legadoState by viewModel.legadoState.collectAsState()
                 val isSyncingMultiTtsDir by viewModel.isSyncingMultiTtsDir.collectAsState()
+                val shizukuStatus by viewModel.shizukuStatus.collectAsState()
                 val proxySettings by proxyViewModel.settings.collectAsState()
                 val auditioningVoiceId by proxyViewModel.auditioningVoiceId.collectAsState()
                 val userSoundEffects by proxyViewModel.userSoundEffects.collectAsState()
@@ -152,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
 
                 LaunchedEffect(Unit) {
+                    viewModel.refreshShizukuStatus()
                     launch {
                         viewModel.toastEvent.collect { msg ->
                             snackbarHostState.showSnackbar(msg)
@@ -547,6 +549,41 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDeleteCustomVoicePack = { code, name ->
                                             viewModel.deleteCustomVoicePack(code, name)
+                                        },
+                                        shizukuStatus = shizukuStatus,
+                                        onChangeVoiceSyncMode = { mode ->
+                                            proxyViewModel.updateSettings { it.copy(voiceSyncMode = mode) }
+                                            if (mode == com.multitts.assigner.proxy.compat.VoiceSyncMode.SHIZUKU_DIRECT) {
+                                                viewModel.refreshShizukuStatus()
+                                            }
+                                        },
+                                        onRequestShizukuPermission = {
+                                            viewModel.requestShizukuPermission()
+                                        },
+                                        onSyncVoicesFromShizuku = {
+                                            viewModel.syncVoicesFromShizuku()
+                                        },
+                                        onUpdateVoiceAudioParams = { id, spd, pit, vol ->
+                                            viewModel.updateVoiceAudioParams(id, spd, pit, vol)
+                                        },
+                                        onUpdateGlobalAudioParams = { spd, pit, vol ->
+                                            proxyViewModel.updateSettings {
+                                                it.copy(
+                                                    globalVoiceSpeed = spd,
+                                                    globalVoicePitch = pit,
+                                                    globalVoiceVolume = vol
+                                                )
+                                            }
+                                        },
+                                        onResetAllVoiceAudioParams = {
+                                            viewModel.resetAllVoiceAudioParams()
+                                        },
+                                        onSyncAudioParamsToMultiTts = {
+                                            viewModel.syncAudioParamsToMultiTts(
+                                                globalSpeed = proxySettings.globalVoiceSpeed,
+                                                globalPitch = proxySettings.globalVoicePitch,
+                                                globalVolume = proxySettings.globalVoiceVolume
+                                            )
                                         }
                                     )
 

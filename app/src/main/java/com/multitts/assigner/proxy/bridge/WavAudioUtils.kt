@@ -92,6 +92,16 @@ object WavAudioUtils {
         return wrapPcmAsWav(pcmOut.toByteArray(), sampleRate = targetRate, channels = 1, bitsPerSample = 16)
     }
 
+    /** 对完整 WAV 字节流应用音量增益并重新封装 WAV（若增益接近 1.0 或非 PCM WAV 则原样返回） */
+    fun scaleWavVolume(wavBytes: ByteArray, volume: Float): ByteArray {
+        val gain = volume.coerceIn(0.1f, 1.5f)
+        if (kotlin.math.abs(gain - 1.0f) < 0.01f) return wavBytes
+        val parsed = parseWavOrNull(wavBytes) ?: return wavBytes
+        val mono16 = toMono16Bit(parsed)
+        val scaled = applyVolumeTo16BitPcm(mono16, gain)
+        return wrapPcmAsWav(scaled, sampleRate = parsed.sampleRate, channels = 1, bitsPerSample = 16)
+    }
+
     /** 对 16-bit Little-Endian PCM 做音量缩放并防削波限幅 */
     fun applyVolumeTo16BitPcm(pcmBytes: ByteArray, volume: Float): ByteArray {
         val gain = volume.coerceIn(0.1f, 1.5f)

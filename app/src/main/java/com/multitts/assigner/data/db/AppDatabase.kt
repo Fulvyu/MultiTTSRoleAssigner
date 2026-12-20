@@ -108,6 +108,12 @@ interface VoiceDao {
     @Query("UPDATE voices SET pool = :pool, gender = :gender, isNarrator = :isNarrator, isUserRegrouped = 1, isPendingReview = 0 WHERE id = :id")
     suspend fun updateVoiceGrouping(id: String, pool: String, gender: String, isNarrator: Boolean)
 
+    @Query("UPDATE voices SET speed = :speed, pitch = :pitch, volume = :volume WHERE id = :id")
+    suspend fun updateVoiceAudioParams(id: String, speed: Float, pitch: Float, volume: Float)
+
+    @Query("UPDATE voices SET speed = 1.0, pitch = 1.0, volume = 1.0")
+    suspend fun resetAllVoiceAudioParams()
+
     @Query("DELETE FROM voices WHERE id = :id")
     suspend fun deleteVoiceById(id: String): Int
 
@@ -178,7 +184,7 @@ interface BlacklistDao {
         EngineStateEntity::class,
         BlacklistWordEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -232,6 +238,14 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE books ADD COLUMN sourceUri TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voices ADD COLUMN speed REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE voices ADD COLUMN pitch REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE voices ADD COLUMN volume REAL NOT NULL DEFAULT 1.0")
             }
         }
     }

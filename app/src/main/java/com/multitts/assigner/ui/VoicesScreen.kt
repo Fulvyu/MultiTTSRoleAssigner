@@ -58,6 +58,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -96,8 +98,12 @@ import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.engine.ShizukuMultiTtsBridge
 import com.multitts.assigner.engine.VoiceTierResolver
 import com.multitts.assigner.proxy.compat.ProxySettings
+import com.multitts.assigner.proxy.compat.VoiceSyncMode
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.multitts.assigner.proxy.rules.AudioEffectAssetEntry
 import com.multitts.assigner.proxy.rules.UserSoundEffectItem
 import com.multitts.assigner.ui.components.BentoCard
@@ -160,7 +166,15 @@ fun VoicesScreen(
     onMoveVoiceToTier: (poolName: String, voiceId: String, targetTier: VoiceTier) -> Unit,
     onResetPoolOrder: (String) -> Unit,
     onImportVoicePack: () -> Unit,
-    onDeleteCustomVoicePack: (engineCode: String, engineName: String) -> Unit
+    onDeleteCustomVoicePack: (engineCode: String, engineName: String) -> Unit,
+    shizukuStatus: ShizukuMultiTtsBridge.ShizukuStatus? = null,
+    onChangeVoiceSyncMode: (VoiceSyncMode) -> Unit = {},
+    onRequestShizukuPermission: () -> Unit = {},
+    onSyncVoicesFromShizuku: () -> Unit = {},
+    onUpdateVoiceAudioParams: (voiceId: String, speed: Float, pitch: Float, volume: Float) -> Unit = { _, _, _, _ -> },
+    onUpdateGlobalAudioParams: (speed: Float, pitch: Float, volume: Float) -> Unit = { _, _, _ -> },
+    onResetAllVoiceAudioParams: () -> Unit = {},
+    onSyncAudioParamsToMultiTts: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     val haptic = LocalHapticFeedback.current
@@ -420,96 +434,206 @@ fun VoicesScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // MultiTTS 目录同步链接栏（启动自动读取 + 手动刷新 + 差集识别新音色）
+        // MultiTTS 音色同步链接栏（支持免 Root 目录同步 & Shizuku 权限直连双模式）
         BentoCard(
             modifier = Modifier.fillMaxWidth(),
             cornerRadius = 16.dp,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FolderOpen,
-                    contentDescription = null,
-                    tint = palette.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (linkedMultiTtsDirName.isNotBlank()) {
-                            "已链接：$linkedMultiTtsDirName"
-                        } else {
-                            "未链接 MultiTTS 语音目录"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (linkedMultiTtsDirName.isNotBlank()) {
-                            "启动时自动同步 · 新音色自动进 NEW 栏"
-                        } else {
-                            "授权 MultiTTS 目录后可自动同步与删源文件"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = !isSyncingMultiTtsDir) { onLinkMultiTtsDir() },
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.nestedTile
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (linkedMultiTtsDirName.isNotBlank()) "换目录" else "链接目录",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        text = "MultiTTS 同步方式",
                         style = MaterialTheme.typography.labelMedium,
-                        color = palette.textPrimary,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textSecondary
                     )
-                }
-                if (linkedMultiTtsDirName.isNotBlank()) {
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isSyncingMultiTtsDir) { onRefreshMultiTtsDir() },
-                        shape = RoundedCornerShape(10.dp),
-                        color = palette.accentSoft
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (isSyncingMultiTtsDir) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 2.dp,
-                                    color = palette.accent
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Default.Refresh,
-                                    contentDescription = "刷新目录",
-                                    tint = palette.accent,
-                                    modifier = Modifier.size(14.dp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            VoiceSyncMode.DIRECTORY_SAF to "目录同步",
+                            VoiceSyncMode.SHIZUKU_DIRECT to "Shizuku直连"
+                        ).forEach { (mode, label) ->
+                            val selected = proxySettings.voiceSyncMode == mode
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onChangeVoiceSyncMode(mode) },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) palette.accent else palette.nestedTile
+                            ) {
+                                Text(
+                                    text = label,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selected) Color.White else palette.textSecondary
                                 )
                             }
+                        }
+                    }
+                }
+
+                if (proxySettings.voiceSyncMode == VoiceSyncMode.SHIZUKU_DIRECT) {
+                    val ready = shizukuStatus?.canDirectRead == true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = null,
+                            tint = if (ready) palette.statusGreen else palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "刷新",
+                                text = when {
+                                    shizukuStatus == null -> "Shizuku 直连模式"
+                                    shizukuStatus.shizukuAuthorized -> "Shizuku 已授权"
+                                    shizukuStatus.rootAvailable -> "Root 权限就绪"
+                                    shizukuStatus.shizukuRunning -> "Shizuku 运行中（待授权）"
+                                    shizukuStatus.shizukuInstalled -> "Shizuku 服务未启动"
+                                    else -> "未检测到 Shizuku"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = shizukuStatus?.summary ?: "免 Root 直读 MultiTTS 私有目录音色列表",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (!ready) {
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onRequestShizukuPermission() },
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.nestedTile
+                            ) {
+                                Text(
+                                    text = "授权",
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSyncVoicesFromShizuku() },
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.accentSoft
+                        ) {
+                            Text(
+                                text = "直读音色",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = palette.accent,
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (linkedMultiTtsDirName.isNotBlank()) {
+                                    "已链接：$linkedMultiTtsDirName"
+                                } else {
+                                    "未链接 MultiTTS 语音目录"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (linkedMultiTtsDirName.isNotBlank()) {
+                                    "启动时自动同步 · 新音色自动进 NEW 栏"
+                                } else {
+                                    "授权 MultiTTS 目录后可自动同步与删源文件"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !isSyncingMultiTtsDir) { onLinkMultiTtsDir() },
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.nestedTile
+                        ) {
+                            Text(
+                                text = if (linkedMultiTtsDirName.isNotBlank()) "换目录" else "链接目录",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (linkedMultiTtsDirName.isNotBlank()) {
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !isSyncingMultiTtsDir) { onRefreshMultiTtsDir() },
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.accentSoft
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (isSyncingMultiTtsDir) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 2.dp,
+                                            color = palette.accent
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.Refresh,
+                                            contentDescription = "刷新目录",
+                                            tint = palette.accent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "刷新",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.accent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -877,15 +1001,7 @@ fun VoicesScreen(
                     },
                     onClickTier = {
                         if (isEligible && draggingId == null) tierDialogTarget = voice
-                    },
-                    onTogglePin = { if (draggingId == null) onTogglePin(voice.id, !voice.isPinned) },
-                    onToggleBlacklist = { if (draggingId == null) onToggleBlacklist(voice.id, !voice.isBlacklisted) },
-                    onToggleNarratorExcluded = {
-                        if (draggingId == null) onToggleNarratorExcluded(voice.id, !voice.isNarratorExcluded)
-                    },
-                    onOpenRegroup = { if (draggingId == null) regroupDialogTarget = voice },
-                    onApproveNew = { if (draggingId == null) onApproveNewVoice(voice.id, voice.displayName) },
-                    onRequestDeleteSource = { if (draggingId == null) deleteSourceDialogTarget = voice }
+                    }
                 )
             }
         }
@@ -1067,15 +1183,21 @@ fun VoicesScreen(
         )
     }
 
-    // 音色池统一设置弹窗（自动排除旁白专用音色 + 池内 S/A/B/C/D 等级百分比切线）
+    // 音色池统一设置弹窗（全局语速/音调/音量整体调节 + 自动排除旁白 + S/A/B/C/D 等级百分比切线）
     if (showCutoffsDialog) {
+        var gSpeed by remember(proxySettings.globalVoiceSpeed) { mutableFloatStateOf(proxySettings.globalVoiceSpeed) }
+        var gPitch by remember(proxySettings.globalVoicePitch) { mutableFloatStateOf(proxySettings.globalVoicePitch) }
+        var gVolume by remember(proxySettings.globalVoiceVolume) { mutableFloatStateOf(proxySettings.globalVoiceVolume) }
         AlertDialog(
-            onDismissRequest = { showCutoffsDialog = false },
+            onDismissRequest = {
+                onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume)
+                showCutoffsDialog = false
+            },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
-                    "音色池设置",
+                    "音色池设置与整体调音",
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -1087,6 +1209,78 @@ fun VoicesScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Text(
+                        text = "全局整体调音（与各音色独立参数相乘，听书与试听即时生效）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    BentoNestedTile(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 14.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            AudioTuningSliderRow(
+                                label = "全局语速",
+                                value = gSpeed,
+                                valueRange = 0.50f..2.00f,
+                                onValueChange = { gSpeed = it },
+                                onValueChangeFinished = { onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume) }
+                            )
+                            AudioTuningSliderRow(
+                                label = "全局音色(音调)",
+                                value = gPitch,
+                                valueRange = 0.50f..2.00f,
+                                onValueChange = { gPitch = it },
+                                onValueChangeFinished = { onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume) }
+                            )
+                            AudioTuningSliderRow(
+                                label = "全局音量",
+                                value = gVolume,
+                                valueRange = 0.20f..2.00f,
+                                onValueChange = { gVolume = it },
+                                onValueChangeFinished = { onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume) }
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        gSpeed = 1.0f
+                                        gPitch = 1.0f
+                                        gVolume = 1.0f
+                                        onUpdateGlobalAudioParams(1.0f, 1.0f, 1.0f)
+                                        onResetAllVoiceAudioParams()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("重置全部调音", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume)
+                                        onSyncAudioParamsToMultiTts()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("同步MultiTTS", fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+
                     BentoToggleCard(
                         icon = Icons.Default.GraphicEq,
                         title = "自动排除 🎙️ 旁白专用音色",
@@ -1108,7 +1302,10 @@ fun VoicesScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showCutoffsDialog = false }) {
+                TextButton(onClick = {
+                    onUpdateGlobalAudioParams(gSpeed, gPitch, gVolume)
+                    showCutoffsDialog = false
+                }) {
                     Text("完成", color = palette.accent, fontWeight = FontWeight.Bold)
                 }
             }
@@ -1237,40 +1434,294 @@ fun VoicesScreen(
         )
     }
 
-    // 快捷设为听书默认角色音色弹窗
+    // 整合管理与调音面板（点击音色卡片主体弹出：独立语速/音调/音量调节 + 置顶/旁白排除/拉黑/重新分组 + 固定听书角色 + 删除）
     specialSlotTarget?.let { target ->
-        val profile = target.toProfile()
+        val liveTarget = remember(voices, target.id) {
+            voices.firstOrNull { it.id == target.id } ?: target
+        }
+        var speedState by remember(liveTarget.id) { mutableFloatStateOf(liveTarget.speed) }
+        var pitchState by remember(liveTarget.id) { mutableFloatStateOf(liveTarget.pitch) }
+        var volumeState by remember(liveTarget.id) { mutableFloatStateOf(liveTarget.volume) }
+        val tunedProfile = liveTarget.toProfile().copy(
+            speed = speedState,
+            pitch = pitchState,
+            volume = volumeState
+        )
+        val hasCustomAudio = abs(speedState - 1.0f) > 0.01f ||
+            abs(pitchState - 1.0f) > 0.01f ||
+            abs(volumeState - 1.0f) > 0.01f
+
         AlertDialog(
-            onDismissRequest = { specialSlotTarget = null },
+            onDismissRequest = {
+                onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                specialSlotTarget = null
+            },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
             title = {
-                Text(
-                    text = target.speakerName,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = liveTarget.speakerName,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "${liveTarget.engineName} · ${liveTarget.sampleRate / 1000}k" +
+                            if (liveTarget.desc.isNotBlank()) " · ${liveTarget.desc}" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. 独立调音（语速 / 音色(音调) / 音量）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "独立音频调节",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        if (hasCustomAudio) {
+                            Text(
+                                text = "恢复默认",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        speedState = 1.0f
+                                        pitchState = 1.0f
+                                        volumeState = 1.0f
+                                        onUpdateVoiceAudioParams(liveTarget.id, 1.0f, 1.0f, 1.0f)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    BentoNestedTile(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 14.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            AudioTuningSliderRow(
+                                label = "语速",
+                                value = speedState,
+                                valueRange = 0.50f..2.00f,
+                                onValueChange = { speedState = it },
+                                onValueChangeFinished = {
+                                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                }
+                            )
+                            AudioTuningSliderRow(
+                                label = "音色(音调)",
+                                value = pitchState,
+                                valueRange = 0.50f..2.00f,
+                                onValueChange = { pitchState = it },
+                                onValueChangeFinished = {
+                                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                }
+                            )
+                            AudioTuningSliderRow(
+                                label = "音量",
+                                value = volumeState,
+                                valueRange = 0.20f..2.00f,
+                                onValueChange = { volumeState = it },
+                                onValueChangeFinished = {
+                                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                }
+                            )
+                        }
+                    }
+
+                    // 2. 音色快捷管理（收纳原卡片行内 5 个高频按钮，彻底释放音色名称空间）
                     Text(
-                        text = "将该发音人设为听书代理的特殊固定角色，或先真声试听：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary
+                        text = "音色管理",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    if (liveTarget.isPendingReview) {
+                        FilledTonalButton(
+                            onClick = {
+                                onApproveNewVoice(liveTarget.id, liveTarget.displayName)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("留下该新音色（移出 NEW 栏）", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onTogglePin(liveTarget.id, !liveTarget.isPinned) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (liveTarget.isPinned) palette.accent else palette.nestedTile
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.PushPin,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (liveTarget.isPinned) Color.White else palette.textPrimary
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (liveTarget.isPinned) "已置顶" else "置顶优先",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (liveTarget.isPinned) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onToggleNarratorExcluded(liveTarget.id, !liveTarget.isNarratorExcluded)
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (liveTarget.isNarratorExcluded) palette.statusGreen else palette.nestedTile
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.RecordVoiceOver,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (liveTarget.isNarratorExcluded) Color.White else palette.textPrimary
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (liveTarget.isNarratorExcluded) "已旁白排除" else "旁白排除",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (liveTarget.isNarratorExcluded) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onToggleBlacklist(liveTarget.id, !liveTarget.isBlacklisted) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (liveTarget.isBlacklisted) palette.danger else palette.nestedTile
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Block,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (liveTarget.isBlacklisted) Color.White else palette.danger
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (liveTarget.isBlacklisted) "已拉黑" else "拉黑排除",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (liveTarget.isBlacklisted) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                    specialSlotTarget = null
+                                    regroupDialogTarget = liveTarget
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.nestedTile
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = palette.accent
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "重新分组",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. 设为听书代理固定角色
+                    Text(
+                        text = "设为听书固定角色",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
                     )
                     SpecialVoiceSlot.entries.forEach { slot ->
                         BentoNestedTile(
                             modifier = Modifier.fillMaxWidth(),
                             cornerRadius = 12.dp,
                             onClick = {
-                                onSetSpecialVoice(slot, profile)
+                                onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                                onSetSpecialVoice(slot, tunedProfile)
                                 specialSlotTarget = null
                             }
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -1288,53 +1739,48 @@ fun VoicesScreen(
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
+
+                    // 4. 删除音色
                     OutlinedButton(
                         onClick = {
+                            onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
                             specialSlotTarget = null
-                            regroupDialogTarget = target
+                            deleteSourceDialogTarget = liveTarget
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = null,
+                            tint = palette.danger,
+                            modifier = Modifier.size(16.dp)
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("重新分组（修改性别/年龄组）")
-                    }
-                    if (linkedMultiTtsDirName.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = {
-                                specialSlotTarget = null
-                                deleteSourceDialogTarget = target
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.DeleteOutline,
-                                contentDescription = null,
-                                tint = palette.danger,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("排除并删除 MultiTTS 源文件", color = palette.danger)
-                        }
+                        Text(
+                            text = if (linkedMultiTtsDirName.isNotBlank()) "删除音色 / 删 MultiTTS 源文件" else "删除音色",
+                            color = palette.danger
+                        )
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    if (auditioningVoiceId == target.id) onStopAudition() else onAuditionVoice(profile)
+                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                    if (auditioningVoiceId == liveTarget.id) onStopAudition() else onAuditionVoice(tunedProfile)
                 }) {
                     Text(
-                        if (auditioningVoiceId == target.id) "停止试听" else "真声试听",
+                        if (auditioningVoiceId == liveTarget.id) "停止试听" else "真声试听",
                         color = palette.statusGreen,
                         fontWeight = FontWeight.Bold
                     )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { specialSlotTarget = null }) { Text("关闭") }
+                TextButton(onClick = {
+                    onUpdateVoiceAudioParams(liveTarget.id, speedState, pitchState, volumeState)
+                    specialSlotTarget = null
+                }) { Text("关闭") }
             }
         )
     }
@@ -1516,13 +1962,7 @@ private fun VoiceRowCard(
     onClickBody: () -> Unit,
     onToggleAudition: () -> Unit,
     onClickRank: () -> Unit,
-    onClickTier: () -> Unit,
-    onTogglePin: () -> Unit,
-    onToggleBlacklist: () -> Unit,
-    onToggleNarratorExcluded: () -> Unit,
-    onOpenRegroup: () -> Unit = {},
-    onApproveNew: () -> Unit = {},
-    onRequestDeleteSource: () -> Unit = {}
+    onClickTier: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val tier = dynamicTier
@@ -1598,8 +2038,9 @@ private fun VoiceRowCard(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(10.dp))
 
+                // 中间音色名称与精简副标题（点击打开整合管理与调音面板）
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -1615,9 +2056,13 @@ private fun VoiceRowCard(
                     )
                     val tags = buildList {
                         if (voice.isPendingReview) add("NEW")
+                        if (voice.isPinned) add("置顶")
                         if (voice.isUserRegrouped) add("已改分组")
                         if (isOnlineVoice) add("在线")
                         addAll(specialTags)
+                        if (abs(voice.speed - 1.0f) > 0.01f) add("速${String.format("%.2f", voice.speed)}x")
+                        if (abs(voice.pitch - 1.0f) > 0.01f) add("调${String.format("%.2f", voice.pitch)}x")
+                        if (abs(voice.volume - 1.0f) > 0.01f) add("量${String.format("%.2f", voice.volume)}x")
                         pool?.let { if (!canReorder) add(it.label) }
                         add("${voice.sampleRate / 1000}k")
                         if (voice.desc.isNotBlank()) add(voice.desc)
@@ -1628,104 +2073,28 @@ private fun VoiceRowCard(
                         text = tags,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (voice.isPendingReview) Color(0xFFD35400)
-                        else if (specialTags.isNotEmpty()) palette.accent
+                        else if (specialTags.isNotEmpty() || voice.isPinned) palette.accent
                         else palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                IconButton(onClick = onToggleAudition, modifier = Modifier.size(30.dp)) {
+                Spacer(modifier = Modifier.width(4.dp))
+
+                // 精简右侧操作区：仅保留 试听 + 拖拽手柄，释放完整音色名称显示空间
+                IconButton(onClick = onToggleAudition, modifier = Modifier.size(34.dp)) {
                     Icon(
                         imageVector = if (isAuditioningThis) Icons.Default.Stop else Icons.Default.VolumeUp,
                         contentDescription = if (isAuditioningThis) "停止试听" else "真声试听",
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(19.dp),
                         tint = if (isAuditioningThis) palette.danger else palette.accent
                     )
-                }
-                if (voice.isPendingReview) {
-                    IconButton(onClick = onApproveNew, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "留下",
-                            modifier = Modifier.size(18.dp),
-                            tint = palette.statusGreen
-                        )
-                    }
-                    IconButton(onClick = onOpenRegroup, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.SwapHoriz,
-                            contentDescription = "重新分组",
-                            modifier = Modifier.size(17.dp),
-                            tint = palette.accent
-                        )
-                    }
-                    IconButton(onClick = onToggleBlacklist, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.Block,
-                            contentDescription = "排除",
-                            modifier = Modifier.size(17.dp),
-                            tint = palette.danger
-                        )
-                    }
-                    IconButton(onClick = onRequestDeleteSource, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "删MultiTTS源文件",
-                            modifier = Modifier.size(17.dp),
-                            tint = palette.danger
-                        )
-                    }
-                } else {
-                    IconButton(onClick = onOpenRegroup, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.SwapHoriz,
-                            contentDescription = "重新分组",
-                            modifier = Modifier.size(17.dp),
-                            tint = if (voice.isUserRegrouped) palette.accent
-                            else palette.textSecondary.copy(alpha = 0.55f)
-                        )
-                    }
-                    IconButton(onClick = onTogglePin, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.PushPin,
-                            contentDescription = "置顶优先",
-                            modifier = Modifier.size(17.dp),
-                            tint = if (voice.isPinned) palette.accent
-                            else palette.textSecondary.copy(alpha = 0.45f)
-                        )
-                    }
-                    IconButton(onClick = onToggleNarratorExcluded, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.RecordVoiceOver,
-                            contentDescription = "标为旁白排除",
-                            modifier = Modifier.size(17.dp),
-                            tint = if (voice.isNarratorExcluded) palette.statusGreen
-                            else palette.textSecondary.copy(alpha = 0.45f)
-                        )
-                    }
-                    IconButton(onClick = onToggleBlacklist, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.Block,
-                            contentDescription = "排除",
-                            modifier = Modifier.size(17.dp),
-                            tint = if (voice.isBlacklisted) palette.danger
-                            else palette.textSecondary.copy(alpha = 0.45f)
-                        )
-                    }
-                    IconButton(onClick = onRequestDeleteSource, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "删除音色",
-                            modifier = Modifier.size(17.dp),
-                            tint = palette.danger.copy(alpha = 0.78f)
-                        )
-                    }
                 }
 
                 if (canReorder) {
                     Box(
-                        modifier = Modifier.size(width = 30.dp, height = 38.dp),
+                        modifier = Modifier.size(width = 32.dp, height = 38.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1738,6 +2107,54 @@ private fun VoiceRowCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AudioTuningSliderRow(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textPrimary,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "${String.format("%.2f", value)}x",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (abs(value - 1.0f) > 0.01f) palette.accent else palette.textSecondary,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Slider(
+            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+            onValueChange = { raw ->
+                val snapped = (raw * 20f).roundToInt() / 20f
+                onValueChange(snapped.coerceIn(valueRange.start, valueRange.endInclusive))
+            },
+            onValueChangeFinished = onValueChangeFinished,
+            valueRange = valueRange,
+            colors = SliderDefaults.colors(
+                thumbColor = palette.accent,
+                activeTrackColor = palette.accent,
+                inactiveTrackColor = palette.border
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+        )
     }
 }
 

@@ -110,7 +110,10 @@ data class VoiceProfile(
     val naturalnessScore: Double = 70.0,
     val isCustomImported: Boolean = false,
     val isOnline: Boolean = false,
-    val engineParam: String = ""
+    val engineParam: String = "",
+    val speed: Float = 1.0f,
+    val pitch: Float = 1.0f,
+    val volume: Float = 1.0f
 )
 
 /**

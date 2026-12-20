@@ -177,8 +177,15 @@ object MultiTtsMarkupInjector {
                 SpecialRoles.PROTAGONIST_NAME
             }
         }
-        if (dec.speakerKey == SpecialRoles.UNKNOWN_MALE_KEY || dec.speakerKey == SpecialRoles.UNKNOWN_FEMALE_KEY) {
-            val g = if (dec.speakerKey == SpecialRoles.UNKNOWN_FEMALE_KEY) Gender.FEMALE else Gender.MALE
+        if (dec.speakerKey == SpecialRoles.PASSERBY_KEY ||
+            dec.speakerKey == SpecialRoles.UNKNOWN_MALE_KEY ||
+            dec.speakerKey == SpecialRoles.UNKNOWN_FEMALE_KEY
+        ) {
+            val g = if (dec.speakerKey == SpecialRoles.UNKNOWN_FEMALE_KEY || dec.gender == Gender.FEMALE) {
+                Gender.FEMALE
+            } else {
+                Gender.MALE
+            }
             val age = roleRegistry?.inferAgeGroupForName(bookGroup, dec.speakerDisplayName, context) ?: AgeGroup.YOUTH
             return mapGenderAgeToGenericBucket(g, age)
         }
