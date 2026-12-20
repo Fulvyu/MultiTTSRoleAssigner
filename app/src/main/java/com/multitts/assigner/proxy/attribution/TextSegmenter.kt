@@ -25,6 +25,9 @@ object TextSegmenter {
     private val NON_THOUGHT_BRACKET = Regex("""^[\d\s\-./~:：年月日第章回卷节集psPS]+$""")
     private val SOUND_CUE_INNER = Regex("""^[^()\r\n]{1,18}(?:音效|单元)$""")
     private val THOUGHT_CONTEXT_VERBS = listOf("想", "暗道", "心道", "心想", "暗忖", "琢磨", "默念", "心里", "心中", "脑海", "自忖")
+    private val UNQUOTED_THOUGHT_INTRO_REGEX = Regex(
+        """^(.{0,26}?(?:心中暗道|心中暗想|心里暗想|心里想着|心里琢磨|心中琢磨|心中一沉|心里一沉|心中一动|心想|暗想|暗道|暗忖|自忖|思忖|心道|心里嘀咕|脑海里闪过|不由得想|不由得心想)[^：:，,。]{0,6}[：:，,。])(.{4,})$"""
+    )
     private val SPEECH_CUE_VERBS = listOf("：", ":", "说", "道", "问", "喊", "叫", "骂", "笑", "答", "低声", "冷笑", "开口", "轻声", "怒道", "叹", "嘀咕", "念叨")
 
     fun segmentParagraph(
@@ -131,6 +134,30 @@ object TextSegmenter {
             }
 
             i++
+        }
+
+        // 若整段无引号/括号，但包含明确的“心理引导词 + 标点 + 内心想法”结构（如：杨间心中暗道，这东西绝不能碰。）
+        if (enableThoughtAttribution && spans.isEmpty()) {
+            val m = UNQUOTED_THOUGHT_INTRO_REGEX.find(paragraph.trim())
+            if (m != null) {
+                val lead = m.groupValues[1]
+                val thoughtBody = m.groupValues[2].trim()
+                if (thoughtBody.length >= 4 && !thoughtBody.startsWith("“") && !thoughtBody.startsWith("「")) {
+                    val leadStart = paragraph.indexOf(lead).coerceAtLeast(0)
+                    val bodyStart = paragraph.indexOf(thoughtBody, leadStart + lead.length)
+                    if (bodyStart > leadStart) {
+                        spans.add(
+                            RawSpan(
+                                type = SegmentType.THOUGHT,
+                                text = thoughtBody,
+                                rawText = paragraph.substring(bodyStart),
+                                start = bodyStart,
+                                end = paragraph.length
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         // 将中间的旁白切片补全为有序列表，并标注同段相邻对白组 ID

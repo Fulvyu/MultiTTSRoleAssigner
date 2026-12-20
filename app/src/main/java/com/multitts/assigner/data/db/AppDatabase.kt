@@ -179,15 +179,34 @@ interface BlacklistDao {
     suspend fun delete(word: String)
 }
 
+@Dao
+interface CorrectionDao {
+    @Query("SELECT * FROM correction_samples ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 500): List<CorrectionSampleEntity>
+
+    @Query("SELECT COUNT(*) FROM correction_samples")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: CorrectionSampleEntity): Long
+
+    @Query("DELETE FROM correction_samples WHERE bookKey = :bookKey")
+    suspend fun deleteByBook(bookKey: String)
+
+    @Query("DELETE FROM correction_samples")
+    suspend fun deleteAll()
+}
+
 @Database(
     entities = [
         BookProjectEntity::class,
         CharacterRoleEntity::class,
         VoiceProfileEntity::class,
         EngineStateEntity::class,
-        BlacklistWordEntity::class
+        BlacklistWordEntity::class,
+        CorrectionSampleEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -195,6 +214,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun roleDao(): RoleDao
     abstract fun voiceDao(): VoiceDao
     abstract fun blacklistDao(): BlacklistDao
+    abstract fun correctionDao(): CorrectionDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -249,6 +269,26 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE voices ADD COLUMN speed REAL NOT NULL DEFAULT 1.0")
                 db.execSQL("ALTER TABLE voices ADD COLUMN pitch REAL NOT NULL DEFAULT 1.0")
                 db.execSQL("ALTER TABLE voices ADD COLUMN volume REAL NOT NULL DEFAULT 1.0")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS correction_samples (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "bookKey TEXT NOT NULL, " +
+                        "utteranceText TEXT NOT NULL, " +
+                        "contextSnippet TEXT NOT NULL DEFAULT '', " +
+                        "segmentType TEXT NOT NULL DEFAULT 'DIALOGUE', " +
+                        "predictedSpeaker TEXT NOT NULL DEFAULT '', " +
+                        "correctedSpeaker TEXT NOT NULL, " +
+                        "prevSpeaker TEXT NOT NULL DEFAULT '', " +
+                        "keywordsCsv TEXT NOT NULL DEFAULT '', " +
+                        "createdAtMs INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_correction_samples_bookKey ON correction_samples(bookKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_correction_samples_createdAtMs ON correction_samples(createdAtMs)")
             }
         }
     }

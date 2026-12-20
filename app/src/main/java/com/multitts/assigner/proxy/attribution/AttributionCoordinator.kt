@@ -31,7 +31,8 @@ class AttributionCoordinator(
     private val modelLifecycleManager: ModelLifecycleManager,
     var bookGroupResolver: ((String) -> String)? = null,
     private val soundAndRuleEngine: SoundAndRuleEngine? = null,
-    var chapterPreloader: ChapterDialoguePreloader? = null
+    var chapterPreloader: ChapterDialoguePreloader? = null,
+    var learningEngine: CorrectionLearningEngine? = null
 ) {
     private data class ParagraphContextRecord(
         val startOffset: Long,
@@ -141,7 +142,8 @@ class AttributionCoordinator(
                 paragraph = cleanSpeechParagraph,
                 segments = speechSegments,
                 lookaheadParagraph = lookaheadParagraph,
-                enableFirstPersonProtagonist = settings.enableFirstPersonProtagonist
+                enableFirstPersonProtagonist = settings.enableFirstPersonProtagonist,
+                enableThoughtAttribution = settings.enableThoughtAttribution
             )
         } else {
             emptyList()
@@ -184,14 +186,30 @@ class AttributionCoordinator(
             var finalReason = smRes.reason
             var isAmbiguous = smRes.isAmbiguous
 
+            // 0. 优先检查持久化人工纠错记忆（精确句重听或预加载重算秒命中）
+            val exactLearnedSpeaker = if (smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT) {
+                learningEngine?.lookupExactCorrection(safeBook, smRes.segment.text)
+            } else null
+
             // 判定是否属于需要神经语义归属的疑难句：无主语/低置信对白、心理独白、疑似路人插话
             val isDialogueOrThought = smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT
-            val needsSemanticAttribution = isDialogueOrThought && (
+            val needsSemanticAttribution = exactLearnedSpeaker == null && isDialogueOrThought && (
                 smRes.isAmbiguous ||
                 smRes.segment.type == SegmentType.THOUGHT ||
                 smRes.speakerKey == SpecialRoles.PASSERBY_KEY ||
                 smRes.speakerKey.startsWith("__UNKNOWN")
             )
+
+            if (exactLearnedSpeaker != null) {
+                finalSpeakerKey = exactLearnedSpeaker
+                finalConfidence = 1.0
+                finalTier = InferenceTier.STATE_MACHINE
+                finalReason = "人工纠错记忆命中($exactLearnedSpeaker)"
+                isAmbiguous = false
+                if (smRes.segment.type != SegmentType.THOUGHT) {
+                    stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                }
+            }
 
             when (settings.inferenceMode) {
                 InferenceMode.LIGHT_ONNX -> {
@@ -402,16 +420,30 @@ class AttributionCoordinator(
         ) ?: return null
         val candidates = buildCandidatePool(bookKey, smRes)
 
+        val annotatedHistory = stateMachine.getRecentHistory(bookKey)
+            .takeLast(6)
+            .map { rec ->
+                when (rec.segmentType) {
+                    SegmentType.THOUGHT -> "[${rec.speakerName ?: "心理"}·心理] ${rec.utteranceText.take(90)}"
+                    SegmentType.DIALOGUE -> "[${rec.speakerName ?: "对话"}] “${rec.utteranceText.take(90)}”"
+                    else -> rec.utteranceText.take(90)
+                }
+            }
         val rawHistory = synchronized(recentRawParagraphs) {
             recentRawParagraphs[bookKey]?.toList().orEmpty()
         }
-        val historyForPrompt = if (rawHistory.isNotEmpty()) {
-            rawHistory.takeLast(4)
+        val historyForPrompt = if (annotatedHistory.isNotEmpty()) {
+            annotatedHistory
         } else {
-            stateMachine.getRecentHistory(bookKey)
-                .takeLast(4)
-                .map { it.utteranceText }
+            rawHistory.takeLast(6)
         }
+        val fewShotExamples = learningEngine?.retrieveFewShotExamples(
+            bookKey = bookKey,
+            currentParagraph = currentParagraph,
+            targetUtterance = smRes.segment.text,
+            candidates = candidates,
+            maxExamples = 3
+        ).orEmpty()
 
         val maxTimeout = if (settings.inferenceMode == InferenceMode.SMART_HYBRID) 1200L else 4000L
         val timeoutMs = settings.localLlmTimeoutMs.coerceIn(400L, maxTimeout)
@@ -421,7 +453,8 @@ class AttributionCoordinator(
                 targetUtterance = smRes.segment.text,
                 candidates = candidates,
                 currentParagraph = currentParagraph,
-                allowBlockForLock = false
+                allowBlockForLock = false,
+                fewShotExamples = fewShotExamples
             )
         }
     }

@@ -233,3 +233,21 @@ data class EngineStateEntity(
 data class BlacklistWordEntity(
     @PrimaryKey val word: String
 )
+
+/** 人工纠错在线学习样本表（持久化给端侧 GGUF Few-Shot 推理与轻量状态机权重自校准） */
+@Entity(
+    tableName = "correction_samples",
+    indices = [Index("bookKey"), Index("createdAtMs")]
+)
+data class CorrectionSampleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val bookKey: String,
+    val utteranceText: String,
+    val contextSnippet: String = "",
+    val segmentType: String = "DIALOGUE",
+    val predictedSpeaker: String = "",
+    val correctedSpeaker: String,
+    val prevSpeaker: String = "",
+    val keywordsCsv: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)

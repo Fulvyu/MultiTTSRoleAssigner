@@ -124,7 +124,8 @@ class SpecialScenariosAndGatingTest {
                     targetUtterance: String,
                     candidates: List<Pair<String, String>>,
                     currentParagraph: String?,
-                    allowBlockForLock: Boolean
+                    allowBlockForLock: Boolean,
+                    fewShotExamples: List<com.multitts.assigner.proxy.attribution.CorrectionLearningEngine.FewShotCorrectionExample>
                 ): Pair<String, String>? {
                     llmCalledCount++
                     return "陈默" to "Mock语义裁判"
@@ -150,7 +151,8 @@ class SpecialScenariosAndGatingTest {
                     targetUtterance: String,
                     candidates: List<Pair<String, String>>,
                     currentParagraph: String?,
-                    allowBlockForLock: Boolean
+                    allowBlockForLock: Boolean,
+                    fewShotExamples: List<com.multitts.assigner.proxy.attribution.CorrectionLearningEngine.FewShotCorrectionExample>
                 ): Pair<String, String>? {
                     delay(2000L)
                     return "周林" to "不会到达"

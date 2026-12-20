@@ -10,6 +10,7 @@ import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.proxy.ProxyBridgeSync
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
 import com.multitts.assigner.proxy.attribution.ChapterDialoguePreloader
+import com.multitts.assigner.proxy.attribution.CorrectionLearningEngine
 import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
@@ -42,7 +43,8 @@ class MultiTtsApp : Application() {
                 AppDatabase.MIGRATION_4_5,
                 AppDatabase.MIGRATION_5_6,
                 AppDatabase.MIGRATION_6_7,
-                AppDatabase.MIGRATION_7_8
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9
             )
             .build()
     }
@@ -89,9 +91,14 @@ class MultiTtsApp : Application() {
         OnlineTtsClient(onlineEngineConfigStore, audioEffectDecoder)
     }
 
+    val correctionLearningEngine: CorrectionLearningEngine by lazy {
+        CorrectionLearningEngine(database.correctionDao())
+    }
+
     val stateMachine: DialogueStateMachine by lazy {
         DialogueStateMachine(nerModelData, roleRegistry).apply {
             commonBigrams = loadCommonBigrams()
+            learningEngine = correctionLearningEngine
         }
     }
 
@@ -111,7 +118,8 @@ class MultiTtsApp : Application() {
             stateMachine = stateMachine,
             modelLifecycleManager = modelLifecycleManager,
             soundAndRuleEngine = soundAndRuleRepository.engine,
-            chapterPreloader = chapterPreloader
+            chapterPreloader = chapterPreloader,
+            learningEngine = correctionLearningEngine
         ).apply {
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         }
@@ -165,6 +173,7 @@ class MultiTtsApp : Application() {
         super.onCreate()
         // 建立统一音色库、书库与听书代理的双向同步，并在后台加载用户已导入的音效与朗读规则
         appScope.launch {
+            correctionLearningEngine.loadFromDbIfNeeded()
             soundAndRuleRepository.initializeAsync()
             proxyBridgeSync.initialSyncAndObserve()
         }

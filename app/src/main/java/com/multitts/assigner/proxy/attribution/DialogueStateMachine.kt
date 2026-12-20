@@ -32,6 +32,9 @@ class DialogueStateMachine(
     /** 可选常见双字词防火墙（如 assets/ner/common_bigrams.txt），用于拦截 房间大/成之后 等伪人名 */
     var commonBigrams: Set<String> = emptySet()
 
+    /** 可选人工纠错在线学习引擎：为轻量状态机提供角色口癖权重与单书作者风格自校准 */
+    var learningEngine: CorrectionLearningEngine? = null
+
     data class CastMember(
         val name: String,
         var gender: Gender = Gender.UNKNOWN,
@@ -63,6 +66,12 @@ class DialogueStateMachine(
         var remainingStrength: Int = 16
     )
 
+    /** 连续心理描写锁：与真实开口对话 pair 严格隔离，防止连续心理被 Ping-Pong 误判给旁人 */
+    data class ThoughtLock(
+        val thinker: String,
+        var remainingStrength: Int = 6
+    )
+
     data class HistoryRecord(
         val turn: Int,
         val rawParagraph: String,
@@ -76,6 +85,7 @@ class DialogueStateMachine(
         val activeCast = LinkedHashMap<String, CastMember>()
         var dialoguePair: DialoguePairState? = null
         var monologueLock: MonologueLock? = null
+        var thoughtLock: ThoughtLock? = null
         var pendingDocumentContext: Boolean = false
         var lastSpeaker: String? = null
         var lastUtteranceText: String = ""
@@ -139,7 +149,8 @@ class DialogueStateMachine(
         paragraph: String,
         segments: List<UtteranceSegment>,
         lookaheadParagraph: String? = null,
-        enableFirstPersonProtagonist: Boolean = true
+        enableFirstPersonProtagonist: Boolean = true,
+        enableThoughtAttribution: Boolean = true
     ): List<StateAttributionResult> {
         val scene = bookScenes.getOrPut(bookKey) { BookSceneState() }
         scene.turnIndex++
@@ -164,9 +175,15 @@ class DialogueStateMachine(
             detectFirstPersonNarration(scene, segments)
         }
 
-        // 纯旁白段处理：提取场景事件、切镜、书信引导与纯动作施事主语
+        // 纯旁白段处理：检查是否属于连续不带引号的内心独白段；否则提取场景事件、切镜、书信引导与纯动作施事主语
         val hasDialogueOrThought = segments.any { it.type == SegmentType.DIALOGUE || it.type == SegmentType.THOUGHT }
         if (!hasDialogueOrThought) {
+            val promotedThought = if (enableThoughtAttribution) {
+                tryPromoteUnquotedThoughtParagraph(bookKey, scene, paragraph, segments)
+            } else null
+            if (promotedThought != null) {
+                return promotedThought
+            }
             processPureNarrationParagraph(bookKey, scene, paragraph, segments)
             return segments.map { seg ->
                 if (seg.type == SegmentType.SYSTEM) {
@@ -230,6 +247,7 @@ class DialogueStateMachine(
 
             val beforeNar = if (i > 0 && segments[i - 1].type == SegmentType.NARRATION) segments[i - 1].text else ""
             val afterNar = if (i + 1 < segments.size && segments[i + 1].type == SegmentType.NARRATION) segments[i + 1].text else ""
+            val hasFollowingDialogue = (i + 2 < segments.size && segments[i + 2].type == SegmentType.DIALOGUE)
 
             val res = attributeSingleUtterance(
                 bookKey = bookKey,
@@ -238,6 +256,7 @@ class DialogueStateMachine(
                 seg = seg,
                 beforeNar = beforeNar,
                 afterNar = afterNar,
+                hasFollowingDialogue = hasFollowingDialogue,
                 lookaheadExplicitSpeaker = if (i == segments.lastIndex || (i == segments.lastIndex - 1 && segments.last().type == SegmentType.NARRATION)) {
                     lookaheadExplicitSpeaker
                 } else null,
@@ -272,12 +291,32 @@ class DialogueStateMachine(
             }
         }
 
-        // 依据最终结果更新状态机记忆
+        // 依据最终结果更新状态机记忆（心理独白与开口对话严格隔离，绝不污染对话轮换 pair）
         for (res in results) {
             val r = res ?: continue
-            if (r.segment.type == SegmentType.DIALOGUE || r.segment.type == SegmentType.THOUGHT) {
+            if (r.segment.type == SegmentType.THOUGHT || r.reason.contains("心理")) {
                 val sp = r.speakerKey
                 if (sp != SpecialRoles.NARRATOR_KEY && sp != SpecialRoles.SYSTEM_KEY) {
+                    touchCast(bookKey, scene, sp, spokeNow = false, hintContext = paragraph)
+                    scene.thoughtLock = ThoughtLock(sp, remainingStrength = 6)
+                }
+                scene.pushHistory(
+                    HistoryRecord(
+                        turn = scene.turnIndex,
+                        rawParagraph = paragraph,
+                        speakerKey = r.speakerKey,
+                        speakerName = r.speakerName,
+                        segmentType = SegmentType.THOUGHT,
+                        utteranceText = r.segment.text
+                    )
+                )
+            } else if (r.segment.type == SegmentType.DIALOGUE) {
+                val sp = r.speakerKey
+                if (sp != SpecialRoles.NARRATOR_KEY && sp != SpecialRoles.SYSTEM_KEY) {
+                    // 出现真实开口对白时，若说话人不是当前心理锁人物，立刻解除心理锁
+                    if (scene.thoughtLock != null && scene.thoughtLock!!.thinker != sp) {
+                        scene.thoughtLock = null
+                    }
                     val prev = scene.lastSpeaker
                     touchCast(bookKey, scene, sp, spokeNow = true, hintContext = paragraph)
                     if (prev != null && prev != sp &&
@@ -311,6 +350,7 @@ class DialogueStateMachine(
         if (CALL_END_REGEX.containsMatchIn(paragraph)) {
             scene.dialoguePair = null
             scene.monologueLock = null
+            scene.thoughtLock = null
         }
 
         scene.lastParagraphWasPureNarration = false
@@ -318,6 +358,62 @@ class DialogueStateMachine(
         scene.pendingDocumentContext = false
 
         return results.filterNotNull()
+    }
+
+    /**
+     * 尝试识别「不带引号的纯文本连续心理描写段」：
+     * 当处于心理锁上下文（或上段刚出现“心想/暗道/心中一沉/陷入沉思”等心理引语）时，
+     * 若本段具备强烈的内心反问/推演/自语特征且不含第三人称客观物理动作，则晋升为 THOUGHT 交由该角色朗读。
+     */
+    private fun tryPromoteUnquotedThoughtParagraph(
+        bookKey: String,
+        scene: BookSceneState,
+        paragraph: String,
+        segments: List<UtteranceSegment>
+    ): List<StateAttributionResult>? {
+        val lock = scene.thoughtLock ?: return null
+        if (lock.remainingStrength <= 0) {
+            scene.thoughtLock = null
+            return null
+        }
+        val clean = paragraph.trim()
+        if (clean.length < 4 || clean.length > 140) return null
+        if (segments.size != 1 || segments[0].type != SegmentType.NARRATION) return null
+        if (SCENE_BREAK_REGEX.containsMatchIn(clean) || DOCUMENT_CUE_REGEX.containsMatchIn(clean)) return null
+        // 若段首出现第三人称角色名 + 客观物理动作（如“张三推开门走了出去”），必是旁白而非内心独白
+        if (THIRD_PERSON_ACTION_START_REGEX.containsMatchIn(clean)) return null
+        val leadingEnts = extractPersonsFromClause(bookKey, clean.take(12), hasSpeechVerbEnd = false)
+            .filter { !isIgnoredNonRoleWord(it.name) }
+        if (leadingEnts.isNotEmpty() && leadingEnts.first().start <= 2) return null
+
+        val hasInnerCue = UNQUOTED_THOUGHT_BODY_REGEX.containsMatchIn(clean) ||
+            (clean.endsWith("？") || clean.endsWith("?") || clean.endsWith("……") || clean.endsWith("..."))
+        if (!hasInnerCue) return null
+
+        lock.remainingStrength--
+        val thoughtSeg = segments[0].copy(type = SegmentType.THOUGHT)
+        val res = buildResult(
+            bookKey = bookKey,
+            scene = scene,
+            seg = thoughtSeg,
+            speakerKey = lock.thinker,
+            confidence = 0.80,
+            tier = InferenceTier.STATE_MACHINE,
+            reason = "连续无引号心理描写继承(${lock.thinker})",
+            paragraph = paragraph,
+            forceAmbiguous = false
+        )
+        scene.pushHistory(
+            HistoryRecord(
+                turn = scene.turnIndex,
+                rawParagraph = clean,
+                speakerKey = res.speakerKey,
+                speakerName = res.speakerName,
+                segmentType = SegmentType.THOUGHT,
+                utteranceText = clean
+            )
+        )
+        return listOf(res)
     }
 
     private fun processPureNarrationParagraph(
@@ -332,6 +428,7 @@ class DialogueStateMachine(
         if (SCENE_BREAK_REGEX.containsMatchIn(clean)) {
             scene.dialoguePair = null
             scene.monologueLock = null
+            scene.thoughtLock = null
             scene.lastNarrationActor = null
         }
 
@@ -392,9 +489,20 @@ class DialogueStateMachine(
             scene.lastNarrationIsListenerReaction = false
             scene.lastNarrationTurn = scene.turnIndex
             scene.lastParagraphWasShortComment = false
+            // 若纯旁白段包含明确心理活动引语（如“杨间心中一沉，陷入了沉思。”），开启连续心理锁
+            if (THOUGHT_VERB_REGEX.containsMatchIn(clean)) {
+                scene.thoughtLock = ThoughtLock(subjectActor, remainingStrength = 5)
+            } else if (scene.thoughtLock != null && scene.thoughtLock!!.thinker != subjectActor) {
+                scene.thoughtLock = null
+            }
             // 新角色在旁白执行独立物理动作时，解除书信独白锁
             if (scene.monologueLock != null && scene.monologueLock!!.speaker != subjectActor) {
                 scene.monologueLock = null
+            }
+        } else if (THOUGHT_VERB_REGEX.containsMatchIn(clean)) {
+            val inferredThinker = scene.lastNarrationActor ?: scene.lastSpeaker ?: pickTopActiveCast(scene)
+            if (inferredThinker != null) {
+                scene.thoughtLock = ThoughtLock(inferredThinker, remainingStrength = 5)
             }
         } else if (isListenerReact) {
             scene.lastNarrationIsListenerReaction = true
@@ -423,6 +531,7 @@ class DialogueStateMachine(
         seg: UtteranceSegment,
         beforeNar: String,
         afterNar: String,
+        hasFollowingDialogue: Boolean = false,
         lookaheadExplicitSpeaker: String?,
         enableFirstPersonProtagonist: Boolean
     ): StateAttributionResult {
@@ -437,16 +546,21 @@ class DialogueStateMachine(
             }
         }
 
+        val isThoughtIntroBefore = beforeNar.isNotBlank() && THOUGHT_VERB_REGEX.containsMatchIn(trimToLastSentence(beforeNar))
+        val isThoughtIntroAfter = afterNar.isNotBlank() && THOUGHT_VERB_REGEX.containsMatchIn(trimToFirstSentence(afterNar))
+
         // ===================== L1 显式前后置提示词 =====================
-        // 1a. 前置显式提示（如 杨间道；/ 然后他看着车内的王彬和王海燕道：/ 刘小雨愣了一下道；）
+        // 1a. 前置显式提示（如 杨间道；/ 杨间心中暗道：“……” / 然后他看着车内的王彬和王海燕道：）
         if (beforeNar.isNotBlank()) {
             val l1Before = matchExplicitSpeakerBefore(bookKey, scene, beforeNar, enableFirstPersonProtagonist)
             if (l1Before != null) {
+                val reasonTag = if (isThoughtIntroBefore) "L1前置心理独白(${l1Before.first})" else l1Before.third
+                val effectiveSeg = if (isThoughtIntroBefore) seg.copy(type = SegmentType.THOUGHT) else seg
                 return buildResult(
-                    bookKey, scene, seg, l1Before.first,
+                    bookKey, scene, effectiveSeg, l1Before.first,
                     confidence = l1Before.second,
                     tier = InferenceTier.STATE_MACHINE,
-                    reason = l1Before.third,
+                    reason = reasonTag,
                     paragraph = paragraph
                 )
             }
@@ -455,40 +569,58 @@ class DialogueStateMachine(
         if (afterNar.isNotBlank()) {
             val l1After = matchExplicitSpeakerAfter(bookKey, scene, afterNar, enableFirstPersonProtagonist)
             if (l1After != null) {
+                val reasonTag = if (isThoughtIntroAfter) "L1后置心理独白(${l1After.first})" else l1After.third
+                val effectiveSeg = if (isThoughtIntroAfter) seg.copy(type = SegmentType.THOUGHT) else seg
                 return buildResult(
-                    bookKey, scene, seg, l1After.first,
+                    bookKey, scene, effectiveSeg, l1After.first,
                     confidence = l1After.second,
                     tier = InferenceTier.STATE_MACHINE,
-                    reason = l1After.third,
+                    reason = reasonTag,
                     paragraph = paragraph
                 )
             }
         }
 
         // ===================== L2 纯动作/神态/心理无“说/道”主语继承 =====================
-        // L2a. 同段前置纯动作 + 冒号/分号（如 电话那头杨间听到这些话，心一沉：“……”）
-        if (beforeNar.isNotBlank() && COLON_OR_SEMI_END.containsMatchIn(beforeNar)) {
+        // L2a. 同段前置纯动作（支持冒号/分号，以及“角色动作。”后紧接“第二段话”的无冒号写法！）
+        if (beforeNar.isNotBlank() && (COLON_OR_SEMI_END.containsMatchIn(beforeNar) ||
+                (!LISTENER_REACTION_REGEX.containsMatchIn(trimToLastSentence(beforeNar)) &&
+                    PRE_ACTION_SENTENCE_END.containsMatchIn(beforeNar)))
+        ) {
             val preActor = extractSpeakerFromActionBeforeColon(bookKey, scene, beforeNar, enableFirstPersonProtagonist)
             if (preActor != null) {
+                val reasonTag = if (isThoughtIntroBefore) "L2a前置心理动作归属($preActor)" else "L2a段内前置动作归属($preActor)"
+                val effectiveSeg = if (isThoughtIntroBefore) seg.copy(type = SegmentType.THOUGHT) else seg
                 return buildResult(
-                    bookKey, scene, seg, preActor,
-                    confidence = 0.89,
+                    bookKey, scene, effectiveSeg, preActor,
+                    confidence = if (COLON_OR_SEMI_END.containsMatchIn(beforeNar)) 0.89 else 0.86,
                     tier = InferenceTier.STATE_MACHINE,
-                    reason = "L2a段内前置动作+冒号归属($preActor)",
+                    reason = reasonTag,
                     paragraph = paragraph
                 )
             }
         }
 
-        // L2b. 同段后置自身动作/神态（如 “......”杨间脸一黑。 / “等，等等。”刘小雨...急忙制止了他。 / “还好。”杨间挂掉了电话。）
+        // L2b. 同段后置自身动作/神态（严密防夹心串音：“...”（无提示词） 角色的动作。“第二段话” 中，
+        // 若后方紧跟另一段对话且中间旁白是角色的纯动作而非说话动词/延续词，绝不让后置动作抢占前一段对话！）
         if (afterNar.isNotBlank()) {
             val postActor = extractSpeakerFromPostAction(bookKey, scene, afterNar, enableFirstPersonProtagonist)
-            if (postActor != null) {
+            val isSafePostAttribution = if (!hasFollowingDialogue) {
+                true
+            } else {
+                val firstAfter = trimToFirstSentence(afterNar)
+                SPEECH_VERB_TAIL_REGEX.containsMatchIn(firstAfter) ||
+                    POST_SPEECH_CONTINUATION_REGEX.containsMatchIn(firstAfter) ||
+                    isThoughtIntroAfter
+            }
+            if (postActor != null && isSafePostAttribution) {
+                val reasonTag = if (isThoughtIntroAfter) "L2b后置心理动作归属($postActor)" else "L2b段内后置动作/神态归属($postActor)"
+                val effectiveSeg = if (isThoughtIntroAfter) seg.copy(type = SegmentType.THOUGHT) else seg
                 return buildResult(
-                    bookKey, scene, seg, postActor,
+                    bookKey, scene, effectiveSeg, postActor,
                     confidence = 0.88,
                     tier = InferenceTier.STATE_MACHINE,
-                    reason = "L2b段内后置动作/神态归属($postActor)",
+                    reason = reasonTag,
                     paragraph = paragraph
                 )
             }
@@ -575,14 +707,20 @@ class DialogueStateMachine(
             }
         }
 
-        // 特殊：如果是心理独白 segment，优先取同段紧邻前置动作主语，其次取当前焦点人物
+        // 特殊：如果是心理独白 segment，优先取同段紧邻前置动作主语（先剥离心理动词防止吞字如“杨间心”），其次取当前心理锁/焦点人物
         if (seg.type == SegmentType.THOUGHT) {
             val preThinker = if (beforeNar.isNotBlank()) {
-                val preEnts = extractPersonsFromClause(bookKey, beforeNar, hasSpeechVerbEnd = false)
+                val thoughtVerbMatch = THOUGHT_VERB_REGEX.find(beforeNar)
+                val cleanBefore = if (thoughtVerbMatch != null) {
+                    beforeNar.substring(0, thoughtVerbMatch.range.first).trim()
+                } else {
+                    beforeNar
+                }
+                val preEnts = extractPersonsFromClause(bookKey, cleanBefore, hasSpeechVerbEnd = true)
                     .filter { !isIgnoredNonRoleWord(it.name) }
-                findPrimarySubjectEntity(beforeNar, preEnts)?.name ?: preEnts.lastOrNull()?.name
+                findPrimarySubjectEntity(cleanBefore, preEnts)?.name ?: preEnts.lastOrNull()?.name
             } else null
-            val thinker = preThinker ?: scene.lastNarrationActor ?: scene.lastSpeaker ?: pickTopActiveCast(scene)
+            val thinker = preThinker ?: scene.thoughtLock?.thinker ?: scene.lastNarrationActor ?: scene.lastSpeaker ?: pickTopActiveCast(scene)
             if (thinker != null) {
                 return buildResult(
                     bookKey, scene, seg, thinker,
@@ -591,6 +729,43 @@ class DialogueStateMachine(
                     reason = "心理独白归属焦点角色($thinker)",
                     paragraph = paragraph
                 )
+            }
+        }
+
+        // 连续双引号心理描写继承：若当前处于心理锁中且本段是无提示词的连续引号内心活动（无呼唤他人、非回应他人提问），
+        // 保持归属原思考者，防止被下方 L5-B Ping-Pong 误判成旁人接话！
+        val activeThought = scene.thoughtLock
+        if (activeThought != null && activeThought.remainingStrength > 0 &&
+            beforeNar.isBlank() && afterNar.isBlank() && vocativeTarget == null
+        ) {
+            val currClean = seg.text.trim()
+            val hasInnerMarker = UNQUOTED_THOUGHT_BODY_REGEX.containsMatchIn(currClean) ||
+                currClean.endsWith("……") || currClean.endsWith("...")
+            val looksLikeDirectReply = !hasInnerMarker && RESPONSE_PREFIX_REGEX.containsMatchIn(currClean) &&
+                (scene.lastUtteranceText.endsWith("？") || scene.lastUtteranceText.endsWith("?"))
+            val styleBias = learningEngine?.getBookStyleBias(bookKey)?.thoughtContinuationBias ?: 0.0
+            val looksLikeInnerThought = hasInnerMarker || (styleBias >= 0.08 && !looksLikeDirectReply)
+            if (!looksLikeDirectReply && looksLikeInnerThought) {
+                activeThought.remainingStrength--
+                return buildResult(
+                    bookKey, scene, seg.copy(type = SegmentType.THOUGHT), activeThought.thinker,
+                    confidence = 0.83,
+                    tier = InferenceTier.STATE_MACHINE,
+                    reason = "连续双引号心理描写继承(${activeThought.thinker})",
+                    paragraph = paragraph
+                )
+            }
+        }
+
+        // 融合人工纠错在线学习到的角色口癖/特征词权重（轻量引擎毫秒级生效）
+        val learnedScores = learningEngine?.scoreCandidatesForUtterance(
+            bookKey = bookKey,
+            utteranceText = seg.text,
+            candidates = scene.activeCast.keys
+        ).orEmpty()
+        for ((cand, delta) in learnedScores) {
+            if (kotlin.math.abs(delta) >= 0.08) {
+                addScore(cand, delta, "在线纠错口癖学习($cand:${"%+.2f".format(delta)})")
             }
         }
 
@@ -603,63 +778,84 @@ class DialogueStateMachine(
                 scene.turnIndex - maxOf(it.lastSpokeTurn, it.lastMentionedTurn) <= 6
             }
 
-            // 检测多人混杂场景：若近期 3+ 个不属同一对话对的角色交替登场且无任何明确线索，降低置信度交由 L6 门控
+            // 检测多人混杂场景：若近期 3+ 个角色活跃且无明确 L1/L2/呼唤线索，始终标记歧义交给小模型/ONNX 裁决
             val prevText = scene.lastUtteranceText.trim()
             val currText = seg.text.trim()
 
             val prevEndedWithQuestion = prevText.endsWith("？") || prevText.endsWith("?") ||
                 QUESTION_TAIL_REGEX.containsMatchIn(prevText)
             val currStartsWithResponse = RESPONSE_PREFIX_REGEX.containsMatchIn(currText)
-            val prevIsShort = prevText.length <= 24
-            val currIsShort = currText.length <= 22
-            val prevIsLongMonologue = prevText.length >= 42 && !prevEndedWithQuestion
-            val currIsLongElaboration = currText.length >= 36 && !currStartsWithResponse
+            val prevIsShort = prevText.length <= 18
+            val currIsShort = currText.length <= 18
+            val prevIsLongMonologue = prevText.length >= 28 && !prevEndedWithQuestion
+            val currIsLongElaboration = currText.length >= 24 && !currStartsWithResponse
+            val hasContinuationCue = CONTINUATION_PREFIX_REGEX.containsMatchIn(currText)
+            val bookContinueBias = learningEngine?.getBookStyleBias(bookKey)?.continueVsSwitchBias ?: 0.0
 
-            var switchScore = 0.22
-            var continueScore = 0.0
+            var switchScore = 0.18
+            var continueScore = bookContinueBias
 
-            if (prevEndedWithQuestion) switchScore += 0.45
-            if (currStartsWithResponse) switchScore += 0.35
-            if (prevIsShort || currIsShort) switchScore += 0.25
+            if (prevEndedWithQuestion) switchScore += 0.48
+            if (currStartsWithResponse) switchScore += 0.36
+            if (prevIsShort && currIsShort) {
+                switchScore += 0.24
+            } else if (prevIsShort || currIsShort) {
+                switchScore += 0.12
+            }
 
             if (prevIsLongMonologue && currIsLongElaboration) {
-                continueScore += 0.56
+                continueScore += 0.52
+            } else if (!prevEndedWithQuestion && !currStartsWithResponse && currText.length >= 20) {
+                continueScore += 0.24
             }
-            if (CONTINUATION_PREFIX_REGEX.containsMatchIn(currText)) {
-                continueScore += 0.22
+            if (hasContinuationCue) {
+                continueScore += 0.38
             }
 
             // Lookahead 双向一致性校验
             if (lookaheadExplicitSpeaker != null) {
                 if (lookaheadExplicitSpeaker == otherSpeaker && !prevEndedWithQuestion && !currStartsWithResponse) {
-                    continueScore += 0.35
+                    continueScore += 0.36
                 } else if (lookaheadExplicitSpeaker == prevSpeaker && (currIsShort || prevIsShort || currStartsWithResponse)) {
-                    switchScore += 0.35
+                    switchScore += 0.36
                 }
             }
 
-            // 如果之前发生过明显的 L3 反排除，合并进总分
+            // 如果之前发生过明显的 L3 反排除或在线纠错学习偏置，合并进总分
             val existingPrevScore = scores[prevSpeaker] ?: 0.0
             val existingOtherScore = scores[otherSpeaker] ?: 0.0
 
             val finalSwitch = existingOtherScore + switchScore
             val finalContinue = existingPrevScore + continueScore
+            val margin = kotlin.math.abs(finalSwitch - finalContinue)
 
             if (finalContinue > finalSwitch) {
-                addScore(prevSpeaker, 0.80, "L5长陈述同人续说(续=${"%.2f".format(finalContinue)}>换=${"%.2f".format(finalSwitch)})")
+                addScore(prevSpeaker, 0.80, "L5同人连续分多段续说(续=${"%.2f".format(finalContinue)}>换=${"%.2f".format(finalSwitch)})")
             } else {
                 addScore(otherSpeaker, 0.80, "L5双人Ping-Pong轮换(换=${"%.2f".format(finalSwitch)}>=续=${"%.2f".format(finalContinue)})")
             }
 
-            // 如果处于 3 人以上真实活跃混战且双方分差很小，强制标记歧义让增强档小 LLM 介入
-            if (recentActiveCount >= 3 && kotlin.math.abs(finalSwitch - finalContinue) < 0.25 && vocativeTarget == null) {
+            // 3 人以上群像对话无明确线索时，强制标记歧义交由端侧小模型/ONNX 裁决，绝不盲目双人轮换
+            if (recentActiveCount >= 3 && vocativeTarget == null) {
                 val winner = if (finalContinue > finalSwitch) prevSpeaker else otherSpeaker
-                val conf = 0.62
                 return buildResult(
                     bookKey, scene, seg, winner,
-                    confidence = conf,
+                    confidence = 0.60,
                     tier = InferenceTier.STATE_MACHINE,
-                    reason = "L6多人场景低置信度歧义(${recentActiveCount}人在场)",
+                    reason = "L6多人场景群像歧义(${recentActiveCount}人在场,待模型裁决)",
+                    paragraph = paragraph,
+                    forceAmbiguous = true,
+                    candidateScores = buildGroupCandidates(scene, scores)
+                )
+            }
+            // 双人场景中续说与换人分差较接近时，同样标记歧义让小模型/ONNX 复核
+            if (margin < 0.32 && vocativeTarget == null) {
+                val winner = if (finalContinue > finalSwitch) prevSpeaker else otherSpeaker
+                return buildResult(
+                    bookKey, scene, seg, winner,
+                    confidence = 0.66,
+                    tier = InferenceTier.STATE_MACHINE,
+                    reason = "L6续说/换人临界歧义(差=${"%.2f".format(margin)},待模型复核)",
                     paragraph = paragraph,
                     forceAmbiguous = true,
                     candidateScores = buildGroupCandidates(scene, scores)
@@ -677,13 +873,14 @@ class DialogueStateMachine(
                 val margin = if (ranked.size > 1) top.recencyScore - ranked[1].recencyScore else top.recencyScore
                 val conf = if (ranked.size == 1) 0.78 else (0.58 + (margin * 0.25).coerceAtMost(0.22))
                 val cands = ranked.associate { it.name to it.recencyScore }
+                val groupAmbiguous = ranked.size >= 3 && (margin < 0.2 || scene.lastNarrationWasMultiActor)
                 return buildResult(
                     bookKey, scene, seg, top.name,
-                    confidence = conf,
+                    confidence = if (groupAmbiguous) minOf(conf, 0.62) else conf,
                     tier = InferenceTier.STATE_MACHINE,
                     reason = if (ranked.size >= 3) "L6多候选近因兜底(待增强裁决)" else "L5活跃角色近因兜底",
                     paragraph = paragraph,
-                    forceAmbiguous = conf < 0.72 || (ranked.size >= 3 && margin < 0.2),
+                    forceAmbiguous = conf < 0.72 || groupAmbiguous,
                     candidateScores = cands
                 )
             }
@@ -746,7 +943,13 @@ class DialogueStateMachine(
     ): Triple<String, Double, String>? {
         val clause = trimToLastSentence(beforeNar)
         val verbMatch = SPEECH_VERB_TAIL_REGEX.find(clause) ?: return null
-        val preVerbPart = clause.substring(0, verbMatch.range.first).trim()
+        val thoughtMatch = THOUGHT_VERB_REGEX.find(clause)
+        val cutPos = if (thoughtMatch != null && thoughtMatch.range.first < verbMatch.range.first) {
+            thoughtMatch.range.first
+        } else {
+            verbMatch.range.first
+        }
+        val preVerbPart = clause.substring(0, cutPos).trim()
 
         // 剔除听话人引导词右侧宾语（如 然后他看着车内的王彬和王海燕道： -> 仅保留左部 然后他）
         val leftSubjectPart = stripListenerObjectClause(bookKey, scene, preVerbPart)
@@ -822,6 +1025,18 @@ class DialogueStateMachine(
 
         // 若句内含逗号（如 "电话那头杨间听到这些话，心一沉"），从全句找施事主语（优先第一分句主语，因后半句常为省略主语的神态）
         val cleanedLeft = stripListenerObjectClause(bookKey, scene, clause)
+        // 优先匹配已在场角色名作为动作主语（避免“李四皱了皱眉”因未命中启发式动词表而漏检）
+        val activeActor = scene.activeCast.keys
+            .filter { it.length >= 2 && cleanedLeft.contains(it) }
+            .minByOrNull { cleanedLeft.indexOf(it) }
+        if (activeActor != null) {
+            val idx = cleanedLeft.indexOf(activeActor)
+            val pre = cleanedLeft.substring(0, idx)
+            val suf = cleanedLeft.substring(idx + activeActor.length)
+            if (!OBJECT_PREFIX_REGEX.containsMatchIn(pre) && !(suf.startsWith("的") && suf.length >= 2)) {
+                return activeActor
+            }
+        }
         val persons = extractPersonsFromClause(bookKey, cleanedLeft, hasSpeechVerbEnd = false)
             .filter { !isIgnoredNonRoleWord(it.name) }
         if (persons.isNotEmpty()) {
@@ -1061,6 +1276,27 @@ class DialogueStateMachine(
             }
         }
 
+        // 2b. 当整段紧跟说话动词且左侧就是干净的 2~3 字姓氏/称谓短名（如“李四道：”剥离“道：”后仅剩“李四”），
+        // 避免统计 NER 因字频/数字字（如四、五）漏抽首次出场人物
+        if (hasSpeechVerbEnd && combined.isEmpty()) {
+            val trimmed = clause.trim()
+            if (trimmed.length in 2..3 && trimmed.all { it in '\u4e00'..'\u9fa5' }) {
+                val isSurnameHead = trimmed[0].toString() in modelData.commonSurnames ||
+                    (trimmed.length == 2 && trimmed[0] in charArrayOf('老', '小', '大', '阿') && trimmed[1].toString() in modelData.commonSurnames)
+                if (isSurnameHead &&
+                    !roleRegistry.isBlacklisted(trimmed) &&
+                    !isIgnoredNonRoleWord(trimmed) &&
+                    !isCommonWordCollision(trimmed, NerEntity(trimmed, 0, trimmed.length, 9.0))
+                ) {
+                    val pos = clause.indexOf(trimmed)
+                    if (pos >= 0 && pos + trimmed.length <= occupied.size) {
+                        for (k in pos until pos + trimmed.length) occupied[k] = true
+                        combined.add(NerEntity(name = trimmed, start = pos, end = pos + trimmed.length, score = 9.6))
+                    }
+                }
+            }
+        }
+
         // 3. 句首高可信姓氏+动作边界主语补全 & 并列人名联动（解决 A和B、刘小雨、张三、苏清浅 等首次出场）
         val leadingMatch = LEADING_SURNAME_ACTION_REGEX.find(clause)
         if (leadingMatch != null) {
@@ -1259,13 +1495,24 @@ class DialogueStateMachine(
 
     companion object {
         private val COLON_OR_SEMI_END = Regex("""[:：;；]\s*$""")
+        private val PRE_ACTION_SENTENCE_END = Regex("""[。！!？?，,]\s*$""")
+        private val POST_SPEECH_CONTINUATION_REGEX = Regex("""^(?:接着|顿了顿|又|随后又|一边.{0,10}一边|话音未落|冷哼一声)""")
+        private val THOUGHT_VERB_REGEX = Regex(
+            """(?:心中暗道|心中暗想|心里暗想|心里想着|心里琢磨|心中琢磨|心中一沉|心里一沉|心中一动|心想|暗想|暗道|暗忖|自忖|思忖|心道|心里嘀咕|脑海里闪过|陷入了?沉思|暗自思索|不由得想|不由得心想|默念)"""
+        )
+        private val UNQUOTED_THOUGHT_BODY_REGEX = Regex(
+            """(?:难道|莫非|不对[，,。！!]|等等[，,。！!]|怎么会|怎么可能|如果真是|看来|该死|糟糕|不可能|或许|也就是说|既然如此|换句话说|这么说来|奇怪[，,。！!]|怪不得|难不成|总觉得|隐隐觉得)"""
+        )
+        private val THIRD_PERSON_ACTION_START_REGEX = Regex(
+            """^(?:他|她|众人|两人|几人|所有人|门外|屋内|这时|此时|忽然|突然)(?:推开|走出|走进|站起|坐下|转身|拿起|打开|关上|伸手|抬手|迈步|快步|缓缓走|立刻冲)"""
+        )
 
         private val SPEECH_VERB_TAIL_REGEX = Regex(
             """(?:[，,]\s*)?(?:淡淡|冷冷|轻声|低声|沉声|大声|怒|笑|苦笑|冷笑|狐疑|疑问|疑惑|反问|追问|接着|随后|然后|随即|连忙|急忙|干脆|不禁|忍不住|顺便|突然|忽然|又忽的|愣了一下|想了想|叹了口气|摇了摇头|点了点头)?(?:地|着)?(?:说道|问道|答道|笑道|喊道|叫道|吼道|喝道|哼道|叹道|骂道|念道|嘀咕道|补充道|解释道|反问道|追问道|感叹道|疑问道|喃喃道|自语道|开口道|插嘴道|接话道|传音道|回复道|说|道|问|答|喊|叫|吼|叹|哼|笑|喃喃|嘀咕|解释|补充|反问|追问|疑问)\s*[:：;；,，。！!？?\s]*$"""
         )
 
         private val LEADING_SURNAME_ACTION_REGEX = Regex(
-            """^(?:电话那头|此时|这时|突然|忽然|随后|于是|然后|紧接着|另一边)?([\u4e00-\u9fa5]{2,3})(?=(?:才刚|刚刚|调来|冷笑|冷哼|皱眉|皱起|脸一|心一|记录|挂掉|挂断|推开|站起|站在|停下|坐下|对视|望向|看向|抬头|低头|转身|深吸|看着|望着|盯着|拿出|打开|听到|闻言|说道|问道|笑道|低声|沉声|轻声|同时|、|和|与|道|说|问))"""
+            """^(?:电话那头|此时|这时|突然|忽然|随后|于是|然后|紧接着|另一边)?([\u4e00-\u9fa5]{2,3})(?=(?:才刚|刚刚|调来|冷笑|冷哼|皱眉|皱起|皱了|愣了|笑了|叹了|哼了|摇了|点了|脸一|心一|记录|挂掉|挂断|推开|站起|站在|停下|坐下|对视|望向|看向|抬头|低头|转身|深吸|看着|望着|盯着|拿出|打开|听到|闻言|说道|问道|笑道|低声|沉声|轻声|同时|、|和|与|道|说|问))"""
         )
 
         private val COORD_NAME_REGEX = Regex(
@@ -1311,7 +1558,9 @@ class DialogueStateMachine(
             """^(?:是的|没错|对|不对|不是|不一样|没有|没|没办法|好吧|行吧|行了|算了|还好|嗯|啊|哦|为什么|什么|怎么|难道|你这|你|哪)"""
         )
 
-        private val CONTINUATION_PREFIX_REGEX = Regex("""^(?:之前的|我根据|另外|而且|除此之外|不仅如此|至于|不过这)""")
+        private val CONTINUATION_PREFIX_REGEX = Regex(
+            """^(?:之前的|我根据|另外|而且|除此之外|不仅如此|至于|不过这|不过|再说|还有|关键是|更重要的是|也就是说|所以|总之|其次|第一|第二|顺便|对了|况且|何况|再者|要知道|其实|事实上|换句话说|再者说|更何况)"""
+        )
 
         private val NON_ROLE_BLACKLIST = setOf(
             "鬼婴", "鬼奴", "鬼域", "厉鬼", "鬼奴印", "敲门鬼", "羊皮纸", "接线员",

@@ -828,7 +828,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         return app.coordinator.getNearbySpeakersForLog(logItem, windowChars)
     }
 
-    /** 实时日志一键纠偏：指定正确说话人与音色，自动双向回写书库 */
+    /** 实时日志一键纠偏：指定正确说话人与音色，自动双向回写书库并即时在线学习入库 */
     fun correctLogSpeaker(logItem: AttributionLogItem, targetSpeakerName: String, voice: VoiceSpeaker?) {
         viewModelScope.launch(Dispatchers.IO) {
             val st = settings.value
@@ -838,6 +838,24 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             if (chosenVoice != null) {
                 app.roleRegistry.lockRoleVoice(logItem.bookName, targetSpeakerName, chosenVoice)
             }
+            // 找出本句之前最近一位真实发言人，辅助在线学习判断“误判换人 vs 误判续说”
+            val prevSpeaker = app.stateMachine.getRecentHistory(logItem.bookName)
+                .asReversed()
+                .firstOrNull {
+                    it.utteranceText != logItem.utteranceText &&
+                        it.segmentType == com.multitts.assigner.proxy.compat.SegmentType.DIALOGUE &&
+                        !it.speakerKey.isNullOrBlank() &&
+                        it.speakerKey != com.multitts.assigner.proxy.compat.SpecialRoles.NARRATOR_KEY
+                }?.speakerKey
+            val learnedTotal = app.correctionLearningEngine.recordCorrection(
+                bookKey = logItem.bookName,
+                utteranceText = logItem.utteranceText,
+                contextSnippet = logItem.contextSnippet,
+                segmentType = logItem.segmentType,
+                predictedSpeaker = logItem.speakerKey,
+                correctedSpeaker = targetSpeakerName,
+                prevSpeakerBeforeThis = prevSpeaker
+            )
             app.stateMachine.overrideLastSpeaker(logItem.bookName, targetSpeakerName)
             app.coordinator.refreshLogEntryCorrection(
                 logId = logItem.id,
@@ -845,8 +863,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 newVoiceName = chosenVoice?.speakerName ?: targetSpeakerName,
                 newVoiceId = chosenVoice?.effectiveVoiceKey() ?: logItem.assignedVoiceId
             )
+            // 纠错即联动失效后续预加载缓存，防止一步错引起后续连续串音
+            app.chapterPreloader.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
             refreshRolesSnapshot()
-            postNotice("已纠偏：将「${logItem.utteranceText.take(12)}…」更新为 $targetSpeakerName", showToast = true)
+            postNotice(
+                "已纠偏为 $targetSpeakerName 并学习入库（累计学习 ${learnedTotal} 条，双引擎已即时生效）",
+                showToast = true
+            )
         }
     }
 

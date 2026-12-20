@@ -6,6 +6,7 @@ import com.multitts.assigner.engine.BookChapterLocator
 import com.multitts.assigner.engine.ChapterReadMode
 import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.SmallModelVerifyOptions
+import com.multitts.assigner.proxy.attribution.CorrectionLearningEngine
 import com.multitts.assigner.proxy.compat.SpecialRoles
 import dev.ffmpegkit.llama.Llama
 import dev.ffmpegkit.llama.LlamaConfig
@@ -56,7 +57,8 @@ interface LocalLlmBackend {
         targetUtterance: String,
         candidates: List<Pair<String, String>>,
         currentParagraph: String? = null,
-        allowBlockForLock: Boolean = true
+        allowBlockForLock: Boolean = true,
+        fewShotExamples: List<CorrectionLearningEngine.FewShotCorrectionExample> = emptyList()
     ): Pair<String, String>?
 
     /**
@@ -215,13 +217,15 @@ class LocalLlamaServerBackend(
         targetUtterance: String,
         candidates: List<Pair<String, String>>,
         currentParagraph: String?,
-        allowBlockForLock: Boolean
+        allowBlockForLock: Boolean,
+        fewShotExamples: List<CorrectionLearningEngine.FewShotCorrectionExample>
     ): Pair<String, String>? = withContext(Dispatchers.IO) {
         val prompt = buildClosedChoicePrompt(
             recentAnnotatedLines = recentAnnotatedLines,
             targetUtterance = targetUtterance,
             candidates = candidates,
-            currentParagraph = currentParagraph
+            currentParagraph = currentParagraph,
+            fewShotExamples = fewShotExamples
         )
         val maxIdx = minOf(candidates.size + 1, 9)
         val grammar = "root ::= [0-$maxIdx]"
@@ -605,15 +609,27 @@ class LocalLlamaServerBackend(
             recentAnnotatedLines: List<String>,
             targetUtterance: String,
             candidates: List<Pair<String, String>>,
-            currentParagraph: String? = null
+            currentParagraph: String? = null,
+            fewShotExamples: List<CorrectionLearningEngine.FewShotCorrectionExample> = emptyList()
         ): String {
-            val sb = StringBuilder(512)
+            val sb = StringBuilder(640)
             sb.append("候选：0=旁白，1=路人")
             candidates.take(8).forEachIndexed { idx, (name, genderLabel) ->
                 sb.append("，").append(idx + 2).append('=').append(name).append('(').append(genderLabel).append(')')
             }
+            if (fewShotExamples.isNotEmpty()) {
+                sb.append("\n【历史人工纠错参考】\n")
+                fewShotExamples.take(3).forEachIndexed { idx, ex ->
+                    sb.append("例").append(idx + 1).append("：")
+                    if (ex.contextSnippet.isNotBlank()) {
+                        sb.append(ex.contextSnippet.take(55)).append(" ")
+                    }
+                    sb.append("目标句「").append(ex.utteranceText.take(45)).append("」=> ")
+                        .append(ex.correctedSpeaker).append('(').append(ex.segmentTypeLabel).append(")\n")
+                }
+            }
             sb.append("\n前文：\n")
-            for (line in recentAnnotatedLines.takeLast(4)) {
+            for (line in recentAnnotatedLines.takeLast(6)) {
                 sb.append(line.take(130)).append('\n')
             }
             val markedParagraph = buildMarkedCurrentParagraph(currentParagraph, targetUtterance)
