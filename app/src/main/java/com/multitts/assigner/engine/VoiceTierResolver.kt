@@ -111,7 +111,7 @@ object VoiceTierResolver {
         excludeAllNarrators: Boolean
     ): Boolean {
         if (entity.engineCode !in enabledEngines) return false
-        if (!entity.isEnabled || entity.isBlacklisted || entity.isNarratorExcluded) return false
+        if (!entity.isEnabled || entity.isBlacklisted || entity.isNarratorExcluded || entity.isMissingInMultiTts) return false
         if (excludeAllNarrators && entity.isNarrator) return false
         return true
     }

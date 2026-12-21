@@ -119,6 +119,7 @@ fun ProxyHomeScreen(
     val roles by viewModel.roles.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
     val diagnostics by viewModel.diagnostics.collectAsState()
+    val preloadStats by viewModel.preloadStats.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
     val isAuditioning by viewModel.isAuditioning.collectAsState()
 
@@ -378,6 +379,34 @@ fun ProxyHomeScreen(
                     ) {
                         Text("导zip", fontSize = 11.sp)
                     }
+                }
+            }
+            if (settings.preloadChapterCount > 0) {
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = palette.border, thickness = 0.6.dp)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val chapterLabel = preloadStats.activeChapterTitle.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                    Text(
+                        text = "预读${preloadStats.targetChapters}章：已缓存 ${preloadStats.cachedCount} 段 (${String.format("%.1f", preloadStats.cachedMb)}MB)$chapterLabel",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    val hitTotal = preloadStats.hitCount + preloadStats.missCount
+                    val rateLabel = if (hitTotal > 0L) "命中 ${preloadStats.hitRatePercent}%" else preloadStats.statusText
+                    BentoMiniTag(
+                        rateLabel,
+                        if (preloadStats.hitRatePercent >= 60 || preloadStats.isPrebuilding) palette.statusGreenBg else palette.accentSoft,
+                        if (preloadStats.hitRatePercent >= 60 || preloadStats.isPrebuilding) palette.statusGreen else palette.accent
+                    )
                 }
             }
         }

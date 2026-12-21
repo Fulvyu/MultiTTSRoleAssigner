@@ -112,11 +112,51 @@ class MultiTtsDownstreamClient(
     private var cachedRoleVoices: Set<Voice>? = null
     private var lastRoleVoiceApplied: String? = null
 
-    // 正在执行中的合成句柄，供用户点击停止或切换试听音色时立即中断
+    // 正在执行中的合成句柄，供用户点击停止、切换试听或实时听书抢占后台预读时立即中断
     @Volatile
     private var activeTtsForCancel: TextToSpeech? = null
     @Volatile
     private var activeSynthDone: CompletableDeferred<Boolean>? = null
+
+    // 8774 HTTP 转发器熔断冷却与后台预读实时抢占状态
+    @Volatile
+    internal var forwarderDeadUntilMs: Long = 0L
+    @Volatile
+    internal var forwarderHttpAttemptsForTest: Long = 0L
+    @Volatile
+    private var backgroundSynthRunning: Boolean = false
+    @Volatile
+    private var activeLiveRequestCount: Int = 0
+    @Volatile
+    internal var lastLiveRequestEndedAtMs: Long = 0L
+
+    internal fun isForwarderInCooldown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < forwarderDeadUntilMs
+
+    internal fun resetForwarderCooldown() {
+        forwarderDeadUntilMs = 0L
+    }
+
+    internal fun markForwarderDead(nowMs: Long = System.currentTimeMillis(), cooldownMs: Long = 60_000L) {
+        forwarderDeadUntilMs = nowMs + cooldownMs
+    }
+
+    fun notifyLiveRequestStart() {
+        activeLiveRequestCount++
+        preemptBackgroundSynthesisForLiveRequest()
+    }
+
+    fun notifyLiveRequestEnd() {
+        activeLiveRequestCount = (activeLiveRequestCount - 1).coerceAtLeast(0)
+        lastLiveRequestEndedAtMs = System.currentTimeMillis()
+    }
+
+    /** 若当前持有 synthMutex 的是后台预读，立刻中断底层 TTS 合成以秒释放互斥锁给实时听书 */
+    fun preemptBackgroundSynthesisForLiveRequest() {
+        if (backgroundSynthRunning) {
+            cancelActiveSynthesis()
+        }
+    }
 
     /** 立即中断正在等待底层 MultiTTS 返回的合成任务（用于试听切换/停止，免等超时） */
     fun cancelActiveSynthesis() {
@@ -128,6 +168,9 @@ class MultiTtsDownstreamClient(
         val baseUrl = "http://${settings.downstreamHost}:${settings.downstreamPort}"
         val voices = fetchForwarderVoices(baseUrl)
         val forwarderSynthOk = voices != null || probeForwarderEndpoint(baseUrl)
+        if (forwarderSynthOk) {
+            resetForwarderCooldown()
+        }
         val hasPkg = isMultiTtsInstalled()
 
         var androidReady = false
@@ -373,8 +416,12 @@ class MultiTtsDownstreamClient(
         settings: ProxySettings,
         roleRegistry: RoleRegistry? = null,
         diagnostics: ProxyDiagnosticsTracker? = null,
-        originalParagraph: String = ""
+        originalParagraph: String = "",
+        isBackgroundPreload: Boolean = false
     ): SynthesizedBatchResult {
+        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+            return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
+        }
         val routePlan = inspectBatchRoutingPlan(decisions, settings, roleRegistry, originalParagraph)
 
         // 路径 A：全离线 <<角色名>> 整段直通（保留原文引号、不拆碎旁白，且 100% 触发原版 MultiTTS 角色与自带规则）
@@ -403,8 +450,12 @@ class MultiTtsDownstreamClient(
                 injectedTags = injected.injectedTags,
                 speed = globalSpeed,
                 pitch = settings.globalVoicePitch,
-                volume = settings.globalVoiceVolume
+                volume = settings.globalVoiceVolume,
+                isBackgroundPreload = isBackgroundPreload
             )
+            if (isBackgroundPreload && (outcome.wavBytes.size <= 44 || activeLiveRequestCount > 0)) {
+                return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
+            }
             diagnostics?.recordSynthesisOutcome(outcome)
             val dlgTotal = decisions.count { it.segment.type != SegmentType.NARRATION && it.segment.type != SegmentType.SOUND_EFFECT }
             val dlgHits = if (outcome.status == VoiceSwitchStatus.MARKUP_PASSTHROUGH) dlgTotal else 0
@@ -426,6 +477,9 @@ class MultiTtsDownstreamClient(
         var lastFallbackDetail: String? = null
 
         for (dec in decisions) {
+            if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
+            }
             if (dec.segment.type == SegmentType.SOUND_EFFECT) {
                 val outcome = synthesizeSoundEffect(
                     cue = dec.segment.text,
@@ -481,9 +535,22 @@ class MultiTtsDownstreamClient(
                             context = originalParagraph
                         )
                         val wrapped = MultiTtsMarkupInjector.wrapSingleUtterance(tag, dec.segment.text)
-                        outcome = synthesizeMarkupPassthroughOnNarrator(wrapped, listOf(tag), effectiveSegSpeed, segPitch, segVolume)
+                        outcome = synthesizeMarkupPassthroughOnNarrator(
+                            wrapped,
+                            listOf(tag),
+                            effectiveSegSpeed,
+                            segPitch,
+                            segVolume,
+                            isBackgroundPreload = isBackgroundPreload
+                        )
                     } else {
-                        outcome = synthesizePlainNarratorSegment(dec.segment.text, effectiveSegSpeed, segPitch, segVolume)
+                        outcome = synthesizePlainNarratorSegment(
+                            dec.segment.text,
+                            effectiveSegSpeed,
+                            segPitch,
+                            segVolume,
+                            isBackgroundPreload = isBackgroundPreload
+                        )
                     }
                 } else {
                     val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
@@ -501,11 +568,15 @@ class MultiTtsDownstreamClient(
                         settings = settings,
                         fallbackAnchorTag = anchorTag,
                         pitch = segPitch,
-                        volume = segVolume
+                        volume = segVolume,
+                        isBackgroundPreload = isBackgroundPreload
                     )
                 }
             }
 
+            if (isBackgroundPreload && (outcome.wavBytes.size <= 44 || activeLiveRequestCount > 0)) {
+                return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
+            }
             diagnostics?.recordSynthesisOutcome(outcome)
             if (outcome.wavBytes.size > 44) {
                 chunksWithPause.add(outcome.wavBytes to settings.pauseBetweenRolesMs)
@@ -618,19 +689,36 @@ class MultiTtsDownstreamClient(
         injectedTags: List<String>,
         speed: Int,
         pitch: Float = 1.0f,
-        volume: Float = 1.0f
+        volume: Float = 1.0f,
+        isBackgroundPreload: Boolean = false
     ): SynthesisOutcome = synthMutex.withLock {
+        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+            return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+        }
         val ctx = context
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                var wav = synthesizeOnInstance(narInst, annotatedText, speed, pitch, volume)
+                if (isBackgroundPreload) backgroundSynthRunning = true
+                var wav = try {
+                    synthesizeOnInstance(narInst, annotatedText, speed, pitch, volume)
+                } finally {
+                    if (isBackgroundPreload) backgroundSynthRunning = false
+                }
+                if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                    return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+                }
                 if ((wav == null || wav.size <= 44) && !isTtsConnectionAlive(narInst)) {
                     teardownAllTtsConnections()
                     delay(200L)
                     val retryNar = ensureNarratorTts(ctx)
                     if (retryNar != null) {
-                        wav = synthesizeOnInstance(retryNar, annotatedText, speed, pitch, volume)
+                        if (isBackgroundPreload) backgroundSynthRunning = true
+                        wav = try {
+                            synthesizeOnInstance(retryNar, annotatedText, speed, pitch, volume)
+                        } finally {
+                            if (isBackgroundPreload) backgroundSynthRunning = false
+                        }
                     }
                 }
                 if (wav != null && wav.size > 44) {
@@ -645,7 +733,7 @@ class MultiTtsDownstreamClient(
             }
         }
         SynthesisOutcome(
-            wavBytes = WavAudioUtils.buildSilentWav(24000, 120),
+            wavBytes = if (isBackgroundPreload) ByteArray(0) else WavAudioUtils.buildSilentWav(24000, 120),
             status = VoiceSwitchStatus.SILENT_FALLBACK,
             detail = "下游 MultiTTS 无响应，已输出静音占位"
         )
@@ -655,19 +743,36 @@ class MultiTtsDownstreamClient(
         text: String,
         speed: Int,
         pitch: Float = 1.0f,
-        volume: Float = 1.0f
+        volume: Float = 1.0f,
+        isBackgroundPreload: Boolean = false
     ): SynthesisOutcome = synthMutex.withLock {
+        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+            return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+        }
         val ctx = context
         if (ctx != null) {
             val narInst = ensureNarratorTts(ctx)
             if (narInst != null) {
-                var wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                if (isBackgroundPreload) backgroundSynthRunning = true
+                var wav = try {
+                    synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                } finally {
+                    if (isBackgroundPreload) backgroundSynthRunning = false
+                }
+                if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                    return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+                }
                 if ((wav == null || wav.size <= 44) && !isTtsConnectionAlive(narInst)) {
                     teardownAllTtsConnections()
                     delay(200L)
                     val retryNar = ensureNarratorTts(ctx)
                     if (retryNar != null) {
-                        wav = synthesizeOnInstance(retryNar, text, speed, pitch, volume)
+                        if (isBackgroundPreload) backgroundSynthRunning = true
+                        wav = try {
+                            synthesizeOnInstance(retryNar, text, speed, pitch, volume)
+                        } finally {
+                            if (isBackgroundPreload) backgroundSynthRunning = false
+                        }
                     }
                 }
                 if (wav != null && wav.size > 44) {
@@ -680,7 +785,7 @@ class MultiTtsDownstreamClient(
             }
         }
         SynthesisOutcome(
-            wavBytes = WavAudioUtils.buildSilentWav(24000, 120),
+            wavBytes = if (isBackgroundPreload) ByteArray(0) else WavAudioUtils.buildSilentWav(24000, 120),
             status = VoiceSwitchStatus.SILENT_FALLBACK,
             detail = "下游 MultiTTS 无响应，已输出静音占位"
         )
@@ -722,8 +827,12 @@ class MultiTtsDownstreamClient(
         allowDefaultFallback: Boolean = true,
         pitch: Float = 1.0f,
         volume: Float = 1.0f,
-        synthTimeoutMs: Long = if (allowDefaultFallback) DEFAULT_SYNTH_TIMEOUT_MS else AUDITION_SYNTH_TIMEOUT_MS
+        synthTimeoutMs: Long = if (allowDefaultFallback) DEFAULT_SYNTH_TIMEOUT_MS else AUDITION_SYNTH_TIMEOUT_MS,
+        isBackgroundPreload: Boolean = false
     ): SynthesisOutcome = synthMutex.withLock {
+        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+            return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+        }
         if (text.isBlank()) {
             return@withLock SynthesisOutcome(
                 wavBytes = WavAudioUtils.buildSilentWav(24000, 60),
@@ -754,20 +863,27 @@ class MultiTtsDownstreamClient(
             }
         }
 
-        // 1. HTTP 转发模式（或试听时自动探测本地 MultiTTS HTTP 转发器，按候选键依次命中）
-        val shouldTryForwarder = mode == DownstreamMode.HTTP_FORWARDER ||
-            (settings.useDownstreamForwarder && !isNarration)
+        // 1. HTTP 转发模式（含 60 秒熔断冷却：连接被拒立即熔断，不再循环试探 4 个候选键拖慢每句耗时）
+        val shouldTryForwarder = !isForwarderInCooldown() && (
+            mode == DownstreamMode.HTTP_FORWARDER ||
+                (settings.useDownstreamForwarder && !isNarration)
+            )
         if (shouldTryForwarder) {
             val forwarderKeys = buildForwarderVoiceCandidates(voiceId, voiceCode, voiceDisplayName)
             val speedMul = (speed.coerceIn(25, 100) / 50f).coerceIn(0.5f, 2.0f)
             for (candidateKey in forwarderKeys) {
-                val wav = tryForwarderSynthesize(text, candidateKey, 50, settings)
-                if (wav != null && isValidWavBytes(wav)) {
+                val res = tryForwarderSynthesizeDetailed(text, candidateKey, 50, settings)
+                if (res.wavBytes != null && isValidWavBytes(res.wavBytes)) {
+                    resetForwarderCooldown()
                     return@withLock SynthesisOutcome(
-                        wavBytes = WavAudioUtils.applyAudioTuning(wav, speed = speedMul, pitch = pitch, volume = volume),
+                        wavBytes = WavAudioUtils.applyAudioTuning(res.wavBytes, speed = speedMul, pitch = pitch, volume = volume),
                         status = VoiceSwitchStatus.FORWARDER_HTTP,
                         detail = "HTTP转发($candidateKey)"
                     )
+                }
+                if (res.connectionFailed) {
+                    markForwarderDead()
+                    break
                 }
             }
         }
@@ -782,7 +898,15 @@ class MultiTtsDownstreamClient(
                 } else {
                     text
                 }
-                val wav = synthesizeOnInstance(narTts, payloadText, speed, pitch, volume)
+                if (isBackgroundPreload) backgroundSynthRunning = true
+                val wav = try {
+                    synthesizeOnInstance(narTts, payloadText, speed, pitch, volume)
+                } finally {
+                    if (isBackgroundPreload) backgroundSynthRunning = false
+                }
+                if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                    return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+                }
                 if (wav != null && wav.size > 44) {
                     val status = if (!isNarration && !fallbackAnchorTag.isNullOrBlank()) {
                         VoiceSwitchStatus.ANCHOR_INJECTED
@@ -809,7 +933,15 @@ class MultiTtsDownstreamClient(
                 }
                 val narInst = ensureNarratorTts(ctx)
                 if (narInst != null) {
-                    val wav = synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                    if (isBackgroundPreload) backgroundSynthRunning = true
+                    val wav = try {
+                        synthesizeOnInstance(narInst, text, speed, pitch, volume)
+                    } finally {
+                        if (isBackgroundPreload) backgroundSynthRunning = false
+                    }
+                    if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                        return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+                    }
                     if (wav != null && wav.size > 44) {
                         return@withLock SynthesisOutcome(
                             wavBytes = wav,
@@ -850,7 +982,15 @@ class MultiTtsDownstreamClient(
                         (switchStatus == VoiceSwitchStatus.CATALOG_MATCH ||
                             switchStatus == VoiceSwitchStatus.SYNTHETIC_VOICE_OK)
                     ) {
-                        var wav = synthesizeOnInstance(roleInst, text, speed, pitch, volume, synthTimeoutMs)
+                        if (isBackgroundPreload) backgroundSynthRunning = true
+                        var wav = try {
+                            synthesizeOnInstance(roleInst, text, speed, pitch, volume, synthTimeoutMs)
+                        } finally {
+                            if (isBackgroundPreload) backgroundSynthRunning = false
+                        }
+                        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                            return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
+                        }
                         if (wav == null || wav.size <= 44) {
                             val aliveAfterFirst = isTtsConnectionAlive(roleInst)
                             if (!aliveAfterFirst) {
@@ -858,6 +998,9 @@ class MultiTtsDownstreamClient(
                                 // 不再拿同一个致崩音色二次轰炸 MultiTTS
                                 teardownAllTtsConnections()
                                 switchDetail = "MultiTTS 合成该音色时崩溃或断连（已自动重置连接，不影响其他音色）"
+                            } else if (isBackgroundPreload) {
+                                // 后台预读被抢占中断或空音频时不拆连接重试，直接让出互斥锁
+                                return@withLock SynthesisOutcome(ByteArray(0), VoiceSwitchStatus.SILENT_FALLBACK, "后台预读让步")
                             } else if (allowDefaultFallback) {
                                 // 听书链路偶发空音频且 MultiTTS 仍存活时，允许重置 roleTts 重试一次
                                 teardownRoleTts()
@@ -900,8 +1043,8 @@ class MultiTtsDownstreamClient(
                     }
                 }
 
-                // 3b) 若禁止静默回落（例如音色库试听），明确返回切音失败，绝不注入 [voice="..."] 或拿默认音色冒充
-                if (!allowDefaultFallback) {
+                // 3b) 若禁止静默回落（例如音色库试听或后台预读），明确返回
+                if (!allowDefaultFallback || isBackgroundPreload) {
                     return@withLock SynthesisOutcome(
                         wavBytes = ByteArray(0),
                         status = VoiceSwitchStatus.VOICE_REJECTED_FALLBACK,
@@ -925,7 +1068,7 @@ class MultiTtsDownstreamClient(
         }
 
         SynthesisOutcome(
-            wavBytes = if (allowDefaultFallback) WavAudioUtils.buildSilentWav(24000, 120) else ByteArray(0),
+            wavBytes = if (allowDefaultFallback && !isBackgroundPreload) WavAudioUtils.buildSilentWav(24000, 120) else ByteArray(0),
             status = VoiceSwitchStatus.SILENT_FALLBACK,
             detail = "下游 MultiTTS 无响应"
         )
@@ -1047,12 +1190,18 @@ class MultiTtsDownstreamClient(
         return loaded
     }
 
-    private suspend fun tryForwarderSynthesize(
+    private data class ForwarderHttpResult(
+        val wavBytes: ByteArray?,
+        val connectionFailed: Boolean = false
+    )
+
+    private suspend fun tryForwarderSynthesizeDetailed(
         text: String,
         voiceKey: String,
         speed: Int,
         settings: ProxySettings
-    ): ByteArray? = withContext(Dispatchers.IO) {
+    ): ForwarderHttpResult = withContext(Dispatchers.IO) {
+        forwarderHttpAttemptsForTest++
         val encodedText = URLEncoder.encode(text, StandardCharsets.UTF_8.name())
         val encodedVoice = URLEncoder.encode(voiceKey, StandardCharsets.UTF_8.name())
         val path = settings.downstreamPathTemplate
@@ -1063,12 +1212,14 @@ class MultiTtsDownstreamClient(
 
         val url = "http://${settings.downstreamHost}:${settings.downstreamPort}$path"
         val req = Request.Builder().url(url).get().build()
-        runCatching {
+        try {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                resp.body?.bytes()
+                if (!resp.isSuccessful) return@withContext ForwarderHttpResult(null, connectionFailed = false)
+                ForwarderHttpResult(resp.body?.bytes(), connectionFailed = false)
             }
-        }.getOrNull()
+        } catch (_: Throwable) {
+            ForwarderHttpResult(null, connectionFailed = true)
+        }
     }
 
     private suspend fun synthesizeOnInstance(

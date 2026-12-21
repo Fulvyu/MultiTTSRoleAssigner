@@ -32,7 +32,8 @@ class AttributionCoordinator(
     var bookGroupResolver: ((String) -> String)? = null,
     private val soundAndRuleEngine: SoundAndRuleEngine? = null,
     var chapterPreloader: ChapterDialoguePreloader? = null,
-    var learningEngine: CorrectionLearningEngine? = null
+    var learningEngine: CorrectionLearningEngine? = null,
+    var bookScriptStore: BookScriptStore? = null
 ) {
     private data class ParagraphContextRecord(
         val startOffset: Long,
@@ -52,16 +53,36 @@ class AttributionCoordinator(
     private val recentRawParagraphs = ConcurrentHashMap<String, ArrayDeque<String>>()
     private val maxRetainedStreamChars = 30_000L
 
+    /** 创建状态机完全隔离的预读专用协调器，共享角色库、预读与纠错记忆，绝不污染实时对话状态机。 */
+    fun createIsolatedPreloadCoordinator(): AttributionCoordinator {
+        val isolatedSm = DialogueStateMachine(stateMachine.modelData, roleRegistry).apply {
+            commonBigrams = stateMachine.commonBigrams
+            learningEngine = stateMachine.learningEngine
+        }
+        return AttributionCoordinator(
+            roleRegistry = roleRegistry,
+            stateMachine = isolatedSm,
+            modelLifecycleManager = modelLifecycleManager,
+            bookGroupResolver = bookGroupResolver,
+            soundAndRuleEngine = soundAndRuleEngine,
+            chapterPreloader = chapterPreloader,
+            learningEngine = learningEngine,
+            bookScriptStore = bookScriptStore
+        )
+    }
+
     /**
      * 对单段文本执行完整切分 + 归属推理 + 音色分配。
      * @param recordToLiveLog 试测台试跑可传 false，避免污染真实听书实时日志
+     * @param skipNeuralInference 音频缓存命中后仅需更新日志与上下文时传 true，跳过 ONNX/LLM
      */
     suspend fun attributeParagraph(
         bookName: String,
         paragraph: String,
         settings: ProxySettings,
         lookaheadParagraph: String? = null,
-        recordToLiveLog: Boolean = true
+        recordToLiveLog: Boolean = true,
+        skipNeuralInference: Boolean = false
     ): List<AttributionDecision> {
         val resolvedBook = bookGroupResolver?.invoke(bookName) ?: bookName
         val safeBook = resolvedBook.trim().ifEmpty { "默认小说" }
@@ -102,14 +123,14 @@ class AttributionCoordinator(
         //   - LIGHT_ONNX：使用网文专精 ONNX NER + 轻量双向 ONNX 对白归属（释放 LLM）
         //   - SMART_HYBRID：允许 ONNX 与 0.5B GGUF 协同常驻（音效与有归属对话走轻量，无归属/心理/路人走精准）
         //   - ENHANCED_LOCAL_LLM：纯增强档（释放 ONNX 让出内存）
-        val activeBert = if ((settings.inferenceMode == InferenceMode.LIGHT_ONNX ||
+        val activeBert = if (!skipNeuralInference && (settings.inferenceMode == InferenceMode.LIGHT_ONNX ||
                 settings.inferenceMode == InferenceMode.SMART_HYBRID) && speechSegments.isNotEmpty()
         ) {
             modelLifecycleManager.acquireOnnxNerOrNull(
                 allowCoResideWithLlm = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
             )
         } else {
-            modelLifecycleManager.touchActivity()
+            if (!skipNeuralInference) modelLifecycleManager.touchActivity()
             null
         }
 
@@ -187,13 +208,18 @@ class AttributionCoordinator(
             var isAmbiguous = smRes.isAmbiguous
 
             // 0. 优先检查持久化人工纠错记忆（精确句重听或预加载重算秒命中）
-            val exactLearnedSpeaker = if (smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT) {
+            val isDialogueOrThought = smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT
+            val exactLearnedSpeaker = if (isDialogueOrThought) {
                 learningEngine?.lookupExactCorrection(safeBook, smRes.segment.text)
             } else null
 
+            // 0.5 检查离线全书剧本预标注缓存（哪怕在音频缓存跳过推理或实时听书时也能 0ms 秒命中）
+            val scriptHit = if (exactLearnedSpeaker == null && isDialogueOrThought) {
+                bookScriptStore?.lookup(safeBook, smRes.segment.text)
+            } else null
+
             // 判定是否属于需要神经语义归属的疑难句：无主语/低置信对白、心理独白、疑似路人插话
-            val isDialogueOrThought = smRes.segment.type == SegmentType.DIALOGUE || smRes.segment.type == SegmentType.THOUGHT
-            val needsSemanticAttribution = exactLearnedSpeaker == null && isDialogueOrThought && (
+            val needsSemanticAttribution = exactLearnedSpeaker == null && scriptHit == null && isDialogueOrThought && (
                 smRes.isAmbiguous ||
                 smRes.segment.type == SegmentType.THOUGHT ||
                 smRes.speakerKey == SpecialRoles.PASSERBY_KEY ||
@@ -209,9 +235,18 @@ class AttributionCoordinator(
                 if (smRes.segment.type != SegmentType.THOUGHT) {
                     stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
                 }
+            } else if (scriptHit != null) {
+                finalSpeakerKey = scriptHit.speaker
+                finalConfidence = maxOf(finalConfidence, scriptHit.confidence)
+                finalTier = InferenceTier.STATE_MACHINE
+                finalReason = "离线剧本预标注命中(${scriptHit.speaker})"
+                isAmbiguous = false
+                if (smRes.segment.type != SegmentType.THOUGHT) {
+                    stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                }
             }
 
-            when (settings.inferenceMode) {
+            when (if (skipNeuralInference) null else settings.inferenceMode) {
                 InferenceMode.LIGHT_ONNX -> {
                     // 轻量离线档：疑难对白/心理独白/疑似路人 -> 本地 12 层双向 ONNX 分类器 (~40ms，无需 GGUF)
                     if (needsSemanticAttribution) {
@@ -301,6 +336,20 @@ class AttributionCoordinator(
                         }
                     }
                 }
+                null -> {
+                    // 缓存命中快速更新路径：仅 0ms 消费已预读结果，不触发任何 ONNX/LLM 推理
+                    if (needsSemanticAttribution) {
+                        val cached = chapterPreloader?.lookupCachedSpeaker(safeBook, smRes.segment.text)
+                        if (cached != null) {
+                            finalSpeakerKey = cached.speakerKey
+                            finalConfidence = maxOf(finalConfidence, 0.92)
+                            finalTier = InferenceTier.LOCAL_LLM
+                            finalReason = "音频预读缓存同步(${cached.reason})"
+                            isAmbiguous = false
+                            stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
+                        }
+                    }
+                }
             }
 
             val resolvedVoice = roleRegistry.resolveOrAssignVoice(
@@ -376,8 +425,10 @@ class AttributionCoordinator(
                 if (deque.size >= 5) deque.removeFirst()
                 deque.addLast(cleanSpeechParagraph.take(140))
             }
-            // 触发 C 路线自动滑动章节预读（后台静默提前算好后 2 章，绝不阻塞实时听书）
-            chapterPreloader?.onParagraphPlayed(safeBook, cleanSpeechParagraph, settings)
+            // 触发 C 路线自动滑动章节预读（缓存已命中的快速更新不必重复激发对话定位）
+            if (!skipNeuralInference) {
+                chapterPreloader?.onParagraphPlayed(safeBook, cleanSpeechParagraph, settings)
+            }
         }
         return decisions
     }

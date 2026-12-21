@@ -7,6 +7,7 @@ plugins {
 }
 
 import java.io.File
+import java.util.Properties
 
 android {
     namespace = "com.multitts.assigner"
@@ -16,8 +17,8 @@ android {
         applicationId = "com.multitts.assigner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "7.9.6"
+        versionCode = 32
+        versionName = "8.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -28,9 +29,18 @@ android {
         }
     }
 
-    val localDebugKeystore = File("C:/Users/Fulvy/.gemini/antigravity/scratch/_android_toolchain/.android/debug.keystore")
+    val localProps = Properties().apply {
+        val propsFile = rootProject.file("local.properties")
+        if (propsFile.exists()) propsFile.inputStream().use { load(it) }
+    }
+    val localDebugKeystore = listOfNotNull(
+        System.getenv("MULTITTS_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { File(it) },
+        localProps.getProperty("keystore.path")?.takeIf { it.isNotBlank() }?.let { File(it) },
+        System.getenv("ANDROID_USER_HOME")?.takeIf { it.isNotBlank() }?.let { File(it, "debug.keystore") },
+        System.getProperty("user.home")?.takeIf { it.isNotBlank() }?.let { File(it, ".android/debug.keystore") }
+    ).firstOrNull { it.exists() }
     signingConfigs {
-        if (localDebugKeystore.exists()) {
+        if (localDebugKeystore != null) {
             create("releaseCompat") {
                 storeFile = localDebugKeystore
                 storePassword = "android"
@@ -44,7 +54,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (localDebugKeystore.exists()) {
+            if (localDebugKeystore != null) {
                 signingConfig = signingConfigs.getByName("releaseCompat")
             }
             proguardFiles(

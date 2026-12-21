@@ -58,6 +58,12 @@ class CorrectionLearningEngine(
         loadedFromDb = true
     }
 
+    /** 强制从数据库重新加载纠错样本到内存（用于全量备份恢复）。 */
+    suspend fun reloadFromDb() {
+        loadedFromDb = false
+        loadFromDbIfNeeded()
+    }
+
     /**
      * 记录一条人工纠错：持久化入库 + 立即更新在线特征权重、作者风格偏置与 Few-Shot 索引。
      * @param prevSpeakerBeforeThis 上一句的说话人（用于自动判断本次纠错是“误判换人”还是“误判续说”）

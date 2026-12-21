@@ -114,6 +114,15 @@ interface VoiceDao {
     @Query("UPDATE voices SET speed = 1.0, pitch = 1.0, volume = 1.0")
     suspend fun resetAllVoiceAudioParams()
 
+    @Query("UPDATE voices SET isMissingInMultiTts = :missing WHERE id = :id")
+    suspend fun setMissingInMultiTts(id: String, missing: Boolean)
+
+    @Query("DELETE FROM voices WHERE isMissingInMultiTts = 1")
+    suspend fun deleteMissingVoices(): Int
+
+    @Query("SELECT COUNT(*) FROM voices WHERE isMissingInMultiTts = 1")
+    suspend fun countMissingVoices(): Int
+
     @Query("DELETE FROM voices WHERE id = :id")
     suspend fun deleteVoiceById(id: String): Int
 
@@ -206,7 +215,7 @@ interface CorrectionDao {
         BlacklistWordEntity::class,
         CorrectionSampleEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -289,6 +298,12 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_correction_samples_bookKey ON correction_samples(bookKey)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_correction_samples_createdAtMs ON correction_samples(createdAtMs)")
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voices ADD COLUMN isMissingInMultiTts INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

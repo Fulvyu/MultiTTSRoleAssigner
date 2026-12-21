@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multitts.assigner.MultiTtsApp
+import com.multitts.assigner.data.backup.AppBackupManager
+import com.multitts.assigner.data.backup.BackupImportSummary
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
@@ -23,9 +25,16 @@ import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.data.repo.AppSettings
+import com.multitts.assigner.data.repo.BookSourceUnavailableException
 import com.multitts.assigner.engine.LlmRefiner
+import com.multitts.assigner.engine.LocatedChapter
+import com.multitts.assigner.engine.ScriptPreannotateOptions
+import com.multitts.assigner.proxy.attribution.BookScriptStats
 import com.multitts.assigner.proxy.bridge.BookScanForegroundService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -96,11 +105,294 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSyncingMultiTtsDir = MutableStateFlow(false)
     val isSyncingMultiTtsDir: StateFlow<Boolean> = _isSyncingMultiTtsDir.asStateFlow()
 
+    data class RoleChapterPreviewState(
+        val bookId: Long,
+        val roleName: String,
+        val aliases: List<String> = emptyList(),
+        val isLoading: Boolean = false,
+        val chapter: LocatedChapter? = null,
+        val errorMessage: String? = null,
+        val isSourceUnavailable: Boolean = false
+    )
+
+    private val _roleChapterPreview = MutableStateFlow<RoleChapterPreviewState?>(null)
+    val roleChapterPreview: StateFlow<RoleChapterPreviewState?> = _roleChapterPreview.asStateFlow()
+
+    private val _unreadableLocalBookIds = MutableStateFlow<Set<Long>>(emptySet())
+    val unreadableLocalBookIds: StateFlow<Set<Long>> = _unreadableLocalBookIds.asStateFlow()
+
+    private val _backupImportSummary = MutableStateFlow<BackupImportSummary?>(null)
+    val backupImportSummary: StateFlow<BackupImportSummary?> = _backupImportSummary.asStateFlow()
+
+    private val _currentBookScriptStats = MutableStateFlow<BookScriptStats?>(null)
+    val currentBookScriptStats: StateFlow<BookScriptStats?> = _currentBookScriptStats.asStateFlow()
+
     private var lastLegadoAuthority: String? = null
 
     init {
         viewModelScope.launch {
             repo.ensureSeeded()
+        }
+        viewModelScope.launch {
+            books.collect { list ->
+                refreshUnreadableLocalBooks(list)
+            }
+        }
+        viewModelScope.launch {
+            currentBook.collect { book ->
+                refreshCurrentBookScriptStats(book?.title)
+            }
+        }
+    }
+
+    fun dismissBackupImportSummary() {
+        _backupImportSummary.value = null
+    }
+
+    private fun refreshUnreadableLocalBooks(bookList: List<BookProjectEntity>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bad = bookList
+                .filter { !repo.isLocalBookSourceReadable(it) }
+                .mapTo(HashSet()) { it.id }
+            _unreadableLocalBookIds.value = bad
+        }
+    }
+
+    fun prepareBackupJson(onReady: (suggestedName: String, jsonContent: String) -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                AppBackupManager.exportBackupJson(
+                    db = app.database,
+                    onlineStore = app.onlineEngineConfigStore,
+                    proxySettingsStore = app.proxySettingsStore
+                )
+            }.onSuccess { rawJson ->
+                onReady(AppBackupManager.suggestedFileName(), rawJson)
+            }.onFailure { err ->
+                _toastEvent.tryEmit("导出备份失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val rawRes = runCatching {
+                withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.readBytes().toString(StandardCharsets.UTF_8)
+                    } ?: throw IllegalStateException("无法读取备份文件")
+                }
+            }
+            if (rawRes.isFailure) {
+                _toastEvent.tryEmit("读取备份失败：${rawRes.exceptionOrNull()?.message ?: "未知错误"}")
+                return@launch
+            }
+            val rawJson = rawRes.getOrThrow()
+            val importRes = runCatching {
+                AppBackupManager.importBackupJson(
+                    db = app.database,
+                    repository = repo,
+                    onlineStore = app.onlineEngineConfigStore,
+                    proxySettingsStore = app.proxySettingsStore,
+                    rawJson = rawJson
+                )
+            }
+            importRes.onSuccess { summary ->
+                app.correctionLearningEngine.reloadFromDb()
+                app.proxyBridgeSync.syncAllBooksToRegistry()
+                app.chapterAudioPreloader.invalidateCache()
+                refreshUnreadableLocalBooks(books.value)
+                _backupImportSummary.value = summary
+            }.onFailure { err ->
+                _toastEvent.tryEmit("导入备份失败：${err.message ?: "JSON 格式无效"}")
+            }
+        }
+    }
+
+    fun reconcileMultiTtsVoices() {
+        viewModelScope.launch {
+            runCatching { repo.reconcileVoicesWithMultiTts() }
+        }
+    }
+
+    fun deleteMissingMultiTtsVoices() {
+        viewModelScope.launch {
+            val deleted = repo.deleteMissingMultiTtsVoices()
+            if (deleted > 0) {
+                _toastEvent.tryEmit("已删除 $deleted 个未导入 MultiTTS 的声音")
+            } else {
+                _toastEvent.tryEmit("当前没有带 [未导入Multitts] 标记的声音")
+            }
+        }
+    }
+
+    fun openRoleChapterPreview(bookId: Long, role: RoleItem) {
+        _roleChapterPreview.value = RoleChapterPreviewState(
+            bookId = bookId,
+            roleName = role.name,
+            aliases = role.aliases,
+            isLoading = true
+        )
+        viewModelScope.launch {
+            val res = repo.loadRoleChapterPreview(
+                bookId = bookId,
+                roleName = role.name,
+                firstPos = role.firstPos,
+                lastPos = role.lastPos,
+                aliases = role.aliases
+            )
+            res.onSuccess { chapter ->
+                _roleChapterPreview.value = RoleChapterPreviewState(
+                    bookId = bookId,
+                    roleName = role.name,
+                    aliases = role.aliases,
+                    isLoading = false,
+                    chapter = chapter
+                )
+            }.onFailure { err ->
+                _roleChapterPreview.value = RoleChapterPreviewState(
+                    bookId = bookId,
+                    roleName = role.name,
+                    aliases = role.aliases,
+                    isLoading = false,
+                    errorMessage = err.message ?: "加载原文章节失败",
+                    isSourceUnavailable = err is BookSourceUnavailableException
+                )
+            }
+        }
+    }
+
+    fun dismissRoleChapterPreview() {
+        _roleChapterPreview.value = null
+    }
+
+    fun refreshCurrentBookScriptStats(bookTitle: String? = currentBook.value?.title) {
+        val title = bookTitle?.trim()
+        if (title.isNullOrEmpty()) {
+            _currentBookScriptStats.value = null
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = app.proxyBridgeSync.resolveBookGroup(title).ifBlank { title }
+            _currentBookScriptStats.value = app.bookScriptStore.getStats(resolved)
+        }
+    }
+
+    fun startBookScriptPreannotate(bookId: Long, options: ScriptPreannotateOptions) {
+        viewModelScope.launch {
+            val targetBook = books.value.firstOrNull { it.id == bookId }
+            val bookTitle = targetBook?.title ?: "当前书籍"
+            cancelScanFlag.set(false)
+            _scanMinimizedToBackground.value = false
+            lastNotificationUpdateMs = 0L
+            lastNotificationStage = ""
+            BookScanForegroundService.onStopRequested = { stopBookScan() }
+
+            val initProgress = ScanProgress("准备离线剧本预标注", 0.02f, "正在初始化本地推理引擎...", canStopEarly = true)
+            _scanProgress.value = initProgress
+            updateScanNotificationThrottled(bookTitle, initProgress, force = true)
+
+            val cfgSnapshot = settingsStore.settings.value
+            val legadoCfg = com.multitts.assigner.engine.LegadoConfig(
+                mode = cfgSnapshot.legadoMode,
+                customPackage = cfgSnapshot.legadoCustomPackage,
+                httpBaseUrl = cfgSnapshot.legadoHttpBaseUrl
+            )
+            val result = try {
+                app.bookScriptPreannotator.annotateBook(
+                    bookId = bookId,
+                    settings = app.proxySettingsStore.currentSettings(),
+                    legadoConfig = legadoCfg,
+                    options = options,
+                    isCancelled = { cancelScanFlag.get() }
+                ) { progress ->
+                    _scanProgress.value = progress
+                    updateScanNotificationThrottled(bookTitle, progress)
+                }
+            } finally {
+                BookScanForegroundService.onStopRequested = null
+                BookScanForegroundService.stop(app)
+                _scanProgress.value = null
+                _scanMinimizedToBackground.value = false
+            }
+
+            result.onSuccess { summary ->
+                app.chapterPreloader.clearCache()
+                app.chapterAudioPreloader.invalidateCache()
+                refreshCurrentBookScriptStats(bookTitle)
+                val prefix = if (summary.stoppedEarly) "已停止并保存已完成章节：" else "剧本预标注完成："
+                _toastEvent.tryEmit(
+                    "$prefix 新标 ${summary.processedChapters} 章（跳过 ${summary.skippedChapters} 章，入库 ${summary.annotatedEntriesCount} 句）"
+                )
+            }.onFailure { err ->
+                _toastEvent.tryEmit("离线剧本预标注失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun prepareBookScriptExportJson(bookId: Long, onReady: (suggestedName: String, rawJson: String) -> Unit) {
+        viewModelScope.launch {
+            val targetBook = books.value.firstOrNull { it.id == bookId } ?: currentBook.value
+            val title = targetBook?.title
+            if (title.isNullOrBlank()) {
+                _toastEvent.tryEmit("请先打开要导出的书籍")
+                return@launch
+            }
+            val rawJson = withContext(Dispatchers.IO) {
+                val resolved = app.proxyBridgeSync.resolveBookGroup(title).ifBlank { title }
+                app.bookScriptStore.exportJson(resolved)
+            }
+            if (rawJson.isNullOrBlank()) {
+                _toastEvent.tryEmit("该书尚无已标注剧本条目")
+                return@launch
+            }
+            val safeFileTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
+            onReady("${safeFileTitle}-script.json", rawJson)
+        }
+    }
+
+    fun importBookScriptFromUri(bookId: Long, uri: Uri, overwriteExisting: Boolean = true) {
+        viewModelScope.launch {
+            val targetBook = books.value.firstOrNull { it.id == bookId } ?: currentBook.value
+            val targetTitle = targetBook?.title?.let { app.proxyBridgeSync.resolveBookGroup(it).ifBlank { it } }
+            val rawRes = runCatching {
+                withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.readBytes().toString(StandardCharsets.UTF_8)
+                    } ?: throw IllegalStateException("无法读取剧本 JSON 文件")
+                }
+            }
+            if (rawRes.isFailure) {
+                _toastEvent.tryEmit("读取剧本失败：${rawRes.exceptionOrNull()?.message ?: "未知错误"}")
+                return@launch
+            }
+            val importRes = runCatching {
+                app.bookScriptStore.importJson(
+                    rawJson = rawRes.getOrThrow(),
+                    targetBookTitleOverride = targetTitle,
+                    overwriteExisting = overwriteExisting
+                )
+            }
+            importRes.onSuccess { stats ->
+                app.chapterPreloader.clearCache()
+                app.chapterAudioPreloader.invalidateCache()
+                refreshCurrentBookScriptStats(targetBook?.title ?: stats.bookTitle)
+                _toastEvent.tryEmit("已导入剧本《${stats.bookTitle}》：共 ${stats.chapterCount} 章 ${stats.entryCount} 条台词归属")
+            }.onFailure { err ->
+                _toastEvent.tryEmit("导入剧本失败：${err.message ?: "JSON 格式无效"}")
+            }
+        }
+    }
+
+    fun clearCurrentBookScript(bookId: Long) {
+        viewModelScope.launch {
+            val targetBook = books.value.firstOrNull { it.id == bookId } ?: currentBook.value ?: return@launch
+            val resolved = app.proxyBridgeSync.resolveBookGroup(targetBook.title).ifBlank { targetBook.title }
+            val deleted = app.bookScriptStore.deleteScript(resolved)
+            app.chapterPreloader.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
+            refreshCurrentBookScriptStats(targetBook.title)
+            _toastEvent.tryEmit(if (deleted) "已清空《${targetBook.title}》的离线预标注剧本" else "当前书籍暂无可清空的剧本")
         }
     }
 
@@ -296,7 +588,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateBookSourceUri(bookId: Long, uri: Uri) {
         viewModelScope.launch {
             repo.updateBookSourceUri(bookId, uri.toString())
-            _toastEvent.tryEmit("已关联原书文件，小模型现在可直接回读对应章节")
+            refreshUnreadableLocalBooks(books.value.map { if (it.id == bookId) it.copy(sourceUri = uri.toString()) else it })
+            val curPreview = _roleChapterPreview.value
+            if (curPreview != null && curPreview.bookId == bookId) {
+                val matchedRole = currentRoles.value.firstOrNull { it.name == curPreview.roleName }
+                if (matchedRole != null) {
+                    openRoleChapterPreview(bookId, matchedRole)
+                }
+            }
+            _toastEvent.tryEmit("已关联原书文件，现在可查看原文章节并供预读/复核读取")
         }
     }
 
@@ -516,7 +816,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val parts = buildList {
                     add("已同步「${summary.dirName}」共 ${summary.totalVoices} 个音色")
                     if (summary.newCount > 0) add("新增 ${summary.newCount} 个进 NEW 栏")
-                    if (summary.removedCount > 0) add("清理已删 ${summary.removedCount} 个")
+                    if (summary.removedCount > 0) add("标为未导入 ${summary.removedCount} 个（保留评级与调音）")
                 }
                 if (!silentOnNoChange || summary.newCount > 0 || summary.removedCount > 0) {
                     _toastEvent.tryEmit(parts.joinToString("，"))
@@ -595,7 +895,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (res.success && res.voices.isNotEmpty()) {
                             val (synced, removed) = repo.syncShizukuVoicesMirror(res)
                             getApplication<MultiTtsApp>().downstreamClient.clearCachedVoiceCatalog()
-                            val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
+                            val removedSuffix = if (removed > 0) "，保留 $removed 个未导入音色（标为未导入）" else ""
                             _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
                         } else {
                             _toastEvent.tryEmit(res.message)
@@ -635,7 +935,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.success && res.voices.isNotEmpty()) {
                 val (synced, removed) = repo.syncShizukuVoicesMirror(res)
                 getApplication<MultiTtsApp>().downstreamClient.clearCachedVoiceCatalog()
-                val removedSuffix = if (removed > 0) "，清理 $removed 个已删音色" else ""
+                val removedSuffix = if (removed > 0) "，保留 $removed 个未导入音色（标为未导入）" else ""
                 _toastEvent.tryEmit("已镜像同步 $synced 个 MultiTTS 音色$removedSuffix")
             } else {
                 _toastEvent.tryEmit(res.message)

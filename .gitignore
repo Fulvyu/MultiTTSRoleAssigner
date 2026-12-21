@@ -21,6 +21,10 @@ release/
 # 97.7 MB 中文 BERT-base ONNX 模型权重（克隆后请运行 tools/download_bert_ner.py 自动获取）
 app/src/main/assets/ner/model.int8.onnx
 
+# 145.9 MB 说话人归属 ONNX 模型权重与本地预留 AAR（超过 GitHub 限制或避免仓库膨胀）
+app/src/main/assets/attribution/speaker_cls.int8.onnx
+app/libs/*.aar
+
 # 所有语音包与音效/朗读规则包均在客户端内按需外部导入（APK 零内置）
 
 # Python / 系统临时文件

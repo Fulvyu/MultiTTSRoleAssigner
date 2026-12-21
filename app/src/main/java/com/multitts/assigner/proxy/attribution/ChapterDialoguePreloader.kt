@@ -40,7 +40,8 @@ class ChapterDialoguePreloader(
     private val nerModelData: NerModelData,
     private val roleRegistry: RoleRegistry,
     private val modelLifecycleManager: ModelLifecycleManager,
-    private val windowAheadChapters: Int = 2
+    private val windowAheadChapters: Int = 2,
+    private val legadoConfigProvider: () -> LegadoConfig = { LegadoConfig() }
 ) {
     data class PreloadedVerdict(
         val speakerKey: String,
@@ -65,6 +66,10 @@ class ChapterDialoguePreloader(
     private var lastLocatedBook: String = ""
     @Volatile
     private var lastLocatedChapterIdx: Int = -1
+    @Volatile
+    private var cachedBookshelfAtMs: Long = 0L
+    @Volatile
+    private var cachedBookshelfBooks: List<com.multitts.assigner.data.model.LegadoBookInfo> = emptyList()
 
     /** 0ms 零延迟查表：返回已预解析的说话人裁决 */
     fun lookupCachedSpeaker(bookKey: String, utteranceText: String): PreloadedVerdict? {
@@ -176,25 +181,29 @@ class ChapterDialoguePreloader(
         settings: ProxySettings
     ) {
         val bookUrl = book.legadoBookUrl.takeIf { it.isNotBlank() } ?: return
-        val legadoCfg = LegadoConfig()
+        val legadoCfg = legadoConfigProvider()
         val chapters = runCatching {
             LegadoClient.fetchChapterList(context, legadoCfg, bookUrl, null).getOrNull()
         }.getOrNull().orEmpty().filter { !it.isVolume }
         if (chapters.isEmpty()) return
 
-        // 从上次定位章附近开始找当前章（最多探测 6 章，避免全网刷接口）
-        val anchor = if (lastLocatedChapterIdx in chapters.indices) {
-            lastLocatedChapterIdx
-        } else {
-            book.legadoLastChapterIndex.coerceIn(0, chapters.lastIndex)
+        // 优先查询阅读实时 durChapterIndex（15 秒缓存），彻底解决跨越 4 章后无法定位的问题
+        val liveDurChapter = resolveLiveLegadoDurChapter(book, legadoCfg)
+        val anchor = when {
+            liveDurChapter != null && liveDurChapter in chapters.indices -> liveDurChapter
+            lastLocatedChapterIdx in chapters.indices -> lastLocatedChapterIdx
+            else -> book.legadoLastChapterIndex.coerceIn(0, chapters.lastIndex)
         }
         val probeOrder = buildList {
             add(anchor)
-            for (d in 1..3) {
+            if (lastLocatedChapterIdx in chapters.indices && lastLocatedChapterIdx != anchor) {
+                add(lastLocatedChapterIdx)
+            }
+            for (d in 1..6) {
                 if (anchor + d in chapters.indices) add(anchor + d)
                 if (anchor - d in chapters.indices) add(anchor - d)
             }
-        }
+        }.distinct()
 
         var matchedIdx = anchor
         val fetchedMap = HashMap<Int, List<String>>()
@@ -226,6 +235,29 @@ class ChapterDialoguePreloader(
                 doneSet.add(chIdx)
             }
         }
+    }
+
+    private fun resolveLiveLegadoDurChapter(book: BookProjectEntity, cfg: LegadoConfig): Int? {
+        val now = System.currentTimeMillis()
+        val list = if (now - cachedBookshelfAtMs < 15_000L && cachedBookshelfBooks.isNotEmpty()) {
+            cachedBookshelfBooks
+        } else {
+            val fetched = runCatching {
+                LegadoClient.fetchBookshelf(context, cfg).getOrNull()?.books.orEmpty()
+            }.getOrDefault(emptyList())
+            if (fetched.isNotEmpty()) {
+                cachedBookshelfBooks = fetched
+                cachedBookshelfAtMs = now
+            }
+            fetched
+        }
+        val normTitle = com.multitts.assigner.proxy.ProxyBridgeSync.normalizeBookTitle(book.title)
+        val hit = list.firstOrNull { book.legadoBookUrl.isNotBlank() && it.bookUrl == book.legadoBookUrl }
+            ?: list.firstOrNull {
+                val n = com.multitts.assigner.proxy.ProxyBridgeSync.normalizeBookTitle(it.name)
+                normTitle.isNotEmpty() && n == normTitle
+            }
+        return hit?.durChapterIndex
     }
 
     /**
@@ -330,6 +362,7 @@ class ChapterDialoguePreloader(
         }
         return runCatching {
             val uri = Uri.parse(uriStr)
+            if (!uri.scheme.equals("content", ignoreCase = true)) return null
             val ok = context.contentResolver.openInputStream(uri)?.use { stream ->
                 outFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
                     TextExtractor.extract(book.fileName, stream) { para ->

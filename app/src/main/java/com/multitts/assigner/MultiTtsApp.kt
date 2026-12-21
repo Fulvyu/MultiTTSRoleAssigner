@@ -44,7 +44,8 @@ class MultiTtsApp : Application() {
                 AppDatabase.MIGRATION_5_6,
                 AppDatabase.MIGRATION_6_7,
                 AppDatabase.MIGRATION_7_8,
-                AppDatabase.MIGRATION_8_9
+                AppDatabase.MIGRATION_8_9,
+                AppDatabase.MIGRATION_9_10
             )
             .build()
     }
@@ -95,6 +96,24 @@ class MultiTtsApp : Application() {
         CorrectionLearningEngine(database.correctionDao())
     }
 
+    val bookScriptStore: com.multitts.assigner.proxy.attribution.BookScriptStore by lazy {
+        com.multitts.assigner.proxy.attribution.BookScriptStore(applicationContext)
+    }
+
+    val bookScriptPreannotator: com.multitts.assigner.engine.BookScriptPreannotator by lazy {
+        com.multitts.assigner.engine.BookScriptPreannotator(
+            context = applicationContext,
+            db = database,
+            modelLifecycleManager = modelLifecycleManager,
+            roleRegistry = roleRegistry,
+            stateMachineModelData = nerModelData,
+            bookScriptStore = bookScriptStore,
+            commonBigrams = loadCommonBigrams(),
+            learningEngine = correctionLearningEngine,
+            bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
+        )
+    }
+
     val stateMachine: DialogueStateMachine by lazy {
         DialogueStateMachine(nerModelData, roleRegistry).apply {
             commonBigrams = loadCommonBigrams()
@@ -108,7 +127,15 @@ class MultiTtsApp : Application() {
             db = database,
             nerModelData = nerModelData,
             roleRegistry = roleRegistry,
-            modelLifecycleManager = modelLifecycleManager
+            modelLifecycleManager = modelLifecycleManager,
+            legadoConfigProvider = {
+                val s = settingsStore.settings.value
+                com.multitts.assigner.engine.LegadoConfig(
+                    mode = s.legadoMode,
+                    customPackage = s.legadoCustomPackage,
+                    httpBaseUrl = s.legadoHttpBaseUrl
+                )
+            }
         )
     }
 
@@ -119,7 +146,8 @@ class MultiTtsApp : Application() {
             modelLifecycleManager = modelLifecycleManager,
             soundAndRuleEngine = soundAndRuleRepository.engine,
             chapterPreloader = chapterPreloader,
-            learningEngine = correctionLearningEngine
+            learningEngine = correctionLearningEngine,
+            bookScriptStore = bookScriptStore
         ).apply {
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         }
@@ -145,7 +173,15 @@ class MultiTtsApp : Application() {
             db = database,
             coordinator = coordinator,
             downstream = downstreamClient,
-            settingsProvider = { proxySettingsStore.currentSettings() }
+            settingsProvider = { proxySettingsStore.currentSettings() },
+            legadoConfigProvider = {
+                val s = settingsStore.settings.value
+                com.multitts.assigner.engine.LegadoConfig(
+                    mode = s.legadoMode,
+                    customPackage = s.legadoCustomPackage,
+                    httpBaseUrl = s.legadoHttpBaseUrl
+                )
+            }
         )
     }
 

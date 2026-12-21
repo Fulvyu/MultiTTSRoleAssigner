@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -85,8 +86,12 @@ class SoundAndRuleRepository(
     /** 读取指定音效音频原始字节（优先自由音效库独立文件，其次 Audios 压缩包） */
     fun readAudioEffectMp3Bytes(mp3FileName: String): ByteArray? {
         if (mp3FileName.isBlank()) return null
-        val baseName = mp3FileName.substringAfterLast('/')
+        val baseName = mp3FileName.replace('\\', '/').substringAfterLast('/').trim()
+        if (baseName.isEmpty() || baseName.contains("..")) return null
         val directFile = File(customSfxDir, baseName)
+        val dirCanonical = runCatching { customSfxDir.canonicalPath }.getOrNull() ?: return null
+        val fileCanonical = runCatching { directFile.canonicalPath }.getOrNull() ?: return null
+        if (!fileCanonical.startsWith(dirCanonical + File.separator)) return null
         if (directFile.exists() && directFile.isFile) {
             return runCatching { directFile.readBytes() }.getOrNull()
         }
@@ -106,7 +111,7 @@ class SoundAndRuleRepository(
         inputStream: InputStream,
         triggerKeywords: String = ""
     ): UserSoundEffectItem = withContext(Dispatchers.IO) {
-        val rawBytes = inputStream.readBytes()
+        val rawBytes = readBytesLimited(inputStream, MAX_SINGLE_AUDIO_BYTES)
         if (rawBytes.isEmpty()) error("音频文件为空")
         val cleanBase = originalFileName.substringAfterLast('/').substringAfterLast('\\').trim()
         val ext = cleanBase.substringAfterLast('.', "mp3").lowercase()
@@ -187,7 +192,7 @@ class SoundAndRuleRepository(
         fileName: String,
         inputStream: InputStream
     ): ImportPackResult = withContext(Dispatchers.IO) {
-        val rawBytes = inputStream.readBytes()
+        val rawBytes = readBytesLimited(inputStream, MAX_PACK_IMPORT_BYTES)
         val yamls = if (fileName.lowercase().endsWith(".zip")) {
             MultiTtsRuleCodec.inspectImportedBytes(fileName, rawBytes).second
         } else {
@@ -204,7 +209,7 @@ class SoundAndRuleRepository(
     /** 自动识别并导入 MultiTTS `.zip` 或 `.yaml`（兼容多选批量导入） */
     suspend fun importZipOrYaml(fileName: String, inputStream: InputStream): ImportPackResult =
         withContext(Dispatchers.IO) {
-            val rawBytes = inputStream.readBytes()
+            val rawBytes = readBytesLimited(inputStream, MAX_PACK_IMPORT_BYTES)
             val (kind, yamls) = MultiTtsRuleCodec.inspectImportedBytes(fileName, rawBytes)
             savePackBytesAndReload(kind, fileName, rawBytes, yamls)
         }
@@ -918,7 +923,25 @@ class SoundAndRuleRepository(
         }
     }
 
+    private fun readBytesLimited(stream: InputStream, maxBytes: Int): ByteArray {
+        val bos = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalArgumentException("导入文件超过安全大小上限 (${maxBytes / (1024 * 1024)} MB)")
+            }
+            bos.write(buf, 0, n)
+        }
+        return bos.toByteArray()
+    }
+
     companion object {
+        private const val MAX_SINGLE_AUDIO_BYTES = 25 * 1024 * 1024
+        private const val MAX_PACK_IMPORT_BYTES = 80 * 1024 * 1024
         private const val CUSTOM_ENGINE_ZIP = "custom_audios_engine.zip"
         private const val CUSTOM_ROLES_YAML = "custom_audios_roles.yaml"
         private const val CUSTOM_AUDIOS_REPLACES_YAML = "custom_audios_replaces.yaml"

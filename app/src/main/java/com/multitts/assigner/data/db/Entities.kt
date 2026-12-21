@@ -138,7 +138,8 @@ data class VoiceProfileEntity(
     val discoveredAtMs: Long = 0L,
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
-    val volume: Float = 1.0f
+    val volume: Float = 1.0f,
+    val isMissingInMultiTts: Boolean = false
 ) {
     fun toProfile(): VoiceProfile = VoiceProfile(
         id = id,
@@ -169,7 +170,8 @@ data class VoiceProfileEntity(
         isNarratorExcluded = isNarratorExcluded,
         customBoost = customBoost,
         customOrder = customOrder,
-        isPendingReview = isPendingReview
+        isPendingReview = isPendingReview,
+        isMissingInMultiTts = isMissingInMultiTts
     )
 
     companion object {
@@ -180,7 +182,8 @@ data class VoiceProfileEntity(
             isPendingReviewOverride: Boolean? = null,
             sourceRelativePathOverride: String? = null,
             discoveredAtMsOverride: Long? = null,
-            tierOverride: String? = null
+            tierOverride: String? = null,
+            isMissingInMultiTtsOverride: Boolean? = null
         ): VoiceProfileEntity {
             val keepGrouping = existing?.isUserRegrouped == true
             val resolvedTier = tierOverride
@@ -215,7 +218,8 @@ data class VoiceProfileEntity(
                 discoveredAtMs = discoveredAtMsOverride ?: existing?.discoveredAtMs ?: 0L,
                 speed = existing?.speed ?: profile.speed,
                 pitch = existing?.pitch ?: profile.pitch,
-                volume = existing?.volume ?: profile.volume
+                volume = existing?.volume ?: profile.volume,
+                isMissingInMultiTts = isMissingInMultiTtsOverride ?: pref?.isMissingInMultiTts ?: existing?.isMissingInMultiTts ?: false
             )
         }
     }

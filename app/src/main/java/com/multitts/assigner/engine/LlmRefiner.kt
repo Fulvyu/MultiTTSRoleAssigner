@@ -118,7 +118,25 @@ object LlmRefiner {
 
     private fun resolveEndpoint(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
+        if (clean.startsWith("http://", ignoreCase = true) && !isLocalOrLanHttpUrl(clean)) {
+            throw SecurityException("为防止 API Key 明文泄露，公网 AI 接口必须使用 https://（仅本机或局域网允许 http://）")
+        }
         return if (clean.endsWith("/chat/completions")) clean else "$clean/chat/completions"
+    }
+
+    private fun isLocalOrLanHttpUrl(url: String): Boolean {
+        val host = url.removePrefix("http://").removePrefix("HTTP://")
+            .substringBefore('/').substringBefore(':').trim('[', ']').lowercase()
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val a = parts[0].toIntOrNull() ?: return false
+            val b = parts[1].toIntOrNull() ?: return false
+            if (a == 10) return true
+            if (a == 192 && b == 168) return true
+            if (a == 172 && b in 16..31) return true
+        }
+        return false
     }
 
     private fun requestBatchRefinement(

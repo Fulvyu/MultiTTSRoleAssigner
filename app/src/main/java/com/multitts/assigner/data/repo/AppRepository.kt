@@ -23,11 +23,13 @@ import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.engine.BookChapterLocator
 import com.multitts.assigner.engine.DialogueScanner
 import com.multitts.assigner.engine.LegadoBookshelfResponse
 import com.multitts.assigner.engine.LegadoClient
 import com.multitts.assigner.engine.LegadoConfig
 import com.multitts.assigner.engine.LlmRefiner
+import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.MultiTtsDirectorySync
 import com.multitts.assigner.engine.MultiTtsExporter
 import com.multitts.assigner.engine.NerModelData
@@ -49,6 +51,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+
+class BookSourceUnavailableException(message: String) : IllegalStateException(message)
 
 /**
  * 应用业务仓库：协调文本扫描、音色库持久化、书籍项目管理、增量更新、AI 精修与 MultiTTS Zip 导出。
@@ -749,6 +753,156 @@ class AppRepository(
     suspend fun updateBookSourceUri(bookId: Long, sourceUri: String) = withContext(Dispatchers.IO) {
         val book = db.bookDao().getById(bookId) ?: return@withContext
         db.bookDao().update(book.copy(sourceUri = sourceUri, updatedAt = System.currentTimeMillis()))
+        clearBookParagraphCache(bookId)
+    }
+
+    internal fun clearBookParagraphCache(bookId: Long) {
+        runCatching { File(context.cacheDir, "preload_book_${bookId}.txt").delete() }
+    }
+
+    /** 检查本地书籍的原文件 URI 是否仍具有可读取权限（严禁读取 file:// 私有路径，阅读来源返回 true）。 */
+    fun isLocalBookSourceReadable(book: BookProjectEntity): Boolean {
+        if (book.legadoBookUrl.isNotBlank() || book.format.startsWith("阅读")) return true
+        val uriStr = book.sourceUri.trim()
+        if (!uriStr.lowercase().startsWith("content://")) return false
+        return runCatching {
+            val uri = Uri.parse(uriStr)
+            if (!uri.scheme.equals("content", ignoreCase = true)) return false
+            context.contentResolver.openInputStream(uri)?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    /** 加载指定角色在原书中的所在章节正文与聚焦片段，供角色卡片「查看原文章节」弹窗使用。 */
+    suspend fun loadRoleChapterPreview(
+        bookId: Long,
+        roleName: String,
+        firstPos: Long,
+        lastPos: Long,
+        aliases: List<String> = emptyList()
+    ): Result<LocatedChapter> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw BookSourceUnavailableException("未找到对应书籍工程")
+            val isLegadoBook = book.legadoBookUrl.isNotBlank()
+
+            if (!isLegadoBook) {
+                val cachedParagraphFile = File(context.cacheDir, "preload_book_${book.id}.txt")
+                if (!cachedParagraphFile.exists() || cachedParagraphFile.length() <= 0L) {
+                    val uriStr = book.sourceUri.trim()
+                    if (!uriStr.lowercase().startsWith("content://")) {
+                        throw BookSourceUnavailableException("该本地书籍尚未关联有效原文权限（仅支持系统文件选择器关联），请重新选择原书 TXT/EPUB")
+                    }
+                    val parsedUri = Uri.parse(uriStr)
+                    if (!parsedUri.scheme.equals("content", ignoreCase = true)) {
+                        throw BookSourceUnavailableException("不支持的原书文件协议，请通过系统文件选择器重新关联")
+                    }
+                    val tmpOut = File(context.cacheDir, "preload_book_${book.id}.tmp")
+                    var count = 0
+                    val ok = runCatching {
+                        context.contentResolver.openInputStream(parsedUri)?.use { stream ->
+                            tmpOut.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                                TextExtractor.extract(book.fileName, stream) { para ->
+                                    writer.write(para)
+                                    writer.newLine()
+                                    count++
+                                }
+                            }
+                            true
+                        } ?: false
+                    }.getOrDefault(false)
+                    if (!ok || count == 0 || !tmpOut.exists() || tmpOut.length() <= 0L) {
+                        tmpOut.delete()
+                        throw BookSourceUnavailableException("原书文件权限已失效或文件已被移动，请重新关联本地 TXT/EPUB")
+                    }
+                    if (cachedParagraphFile.exists()) cachedParagraphFile.delete()
+                    tmpOut.renameTo(cachedParagraphFile)
+                }
+
+                val fileIndex = BookChapterLocator.indexParagraphFile(cachedParagraphFile)
+                val primary = fileIndex.locateChapterForRole(
+                    roleName = roleName,
+                    firstPos = firstPos,
+                    lastPos = lastPos,
+                    windowChars = 2200,
+                    maxFullChars = 24_000
+                )
+                if (primary != null && (primary.fullText.contains(roleName) || aliases.any { primary.fullText.contains(it) })) {
+                    return@runCatching primary
+                }
+                for (alias in aliases) {
+                    val byAlias = fileIndex.locateChapterForRole(
+                        roleName = alias,
+                        firstPos = firstPos,
+                        lastPos = lastPos,
+                        windowChars = 2200,
+                        maxFullChars = 24_000
+                    )
+                    if (byAlias != null) return@runCatching byAlias
+                }
+                return@runCatching primary ?: throw BookSourceUnavailableException("未在原书中定位到该角色的对应章节")
+            } else {
+                val appSettings = settingsStore.settings.value
+                val legadoCfg = LegadoConfig(
+                    mode = appSettings.legadoMode,
+                    customPackage = appSettings.legadoCustomPackage,
+                    httpBaseUrl = appSettings.legadoHttpBaseUrl
+                )
+                val chapters = LegadoClient.fetchChapterList(context, legadoCfg, book.legadoBookUrl, null)
+                    .getOrElse { emptyList() }
+                    .filter { !it.isVolume }
+                if (chapters.isEmpty()) {
+                    throw BookSourceUnavailableException("无法从阅读获取《${book.title}》目录，请确认阅读软件书架中仍有该书")
+                }
+                val totalChars = book.totalChars.coerceAtLeast(1L)
+                val scannedLimit = (book.legadoScannedChapters.takeIf { it > 0 } ?: chapters.size).coerceIn(1, chapters.size)
+                val estIdx = if (firstPos >= 0L) {
+                    ((firstPos.toDouble() / totalChars.toDouble()) * scannedLimit).toInt()
+                        .coerceIn(0, chapters.lastIndex)
+                } else {
+                    0
+                }
+                val probeOrder = listOf(estIdx, estIdx - 1, estIdx + 1, estIdx - 2, estIdx + 2, estIdx - 3, estIdx + 3)
+                    .filter { it in chapters.indices }
+                    .distinct()
+                var fallbackChapter: Pair<String, List<String>>? = null
+                val terms = listOf(roleName) + aliases.filter { it.isNotBlank() }
+                for (idx in probeOrder) {
+                    val ch = chapters[idx]
+                    val contentRes = LegadoClient.fetchChapterContent(
+                        context = context,
+                        config = legadoCfg,
+                        bookUrl = book.legadoBookUrl,
+                        chapterIndex = ch.index,
+                        resolvedAuthority = null
+                    )
+                    if (contentRes.isSuccess) {
+                        val paras = LegadoClient.splitContentToParagraphs(contentRes.getOrThrow())
+                        if (paras.isNotEmpty()) {
+                            if (fallbackChapter == null) fallbackChapter = ch.title to paras
+                            val matchedTerm = terms.firstOrNull { term -> paras.any { it.contains(term) } }
+                            if (matchedTerm != null) {
+                                return@runCatching BookChapterLocator.buildLocatedChapter(
+                                    chapterTitle = ch.title,
+                                    paragraphs = paras,
+                                    roleName = matchedTerm,
+                                    windowChars = 2200,
+                                    maxFullChars = 24_000
+                                )
+                            }
+                        }
+                    }
+                }
+                val fb = fallbackChapter
+                    ?: throw BookSourceUnavailableException("未能从阅读拉取到该角色所在章节的正文内容")
+                return@runCatching BookChapterLocator.buildLocatedChapter(
+                    chapterTitle = fb.first,
+                    paragraphs = fb.second,
+                    roleName = roleName,
+                    windowChars = 2200,
+                    maxFullChars = 24_000
+                )
+            }
+        }
     }
 
     data class SmallModelVerifyResult(
@@ -1338,33 +1492,90 @@ class AppRepository(
                 isPendingReviewOverride = if (old == null && existingMap.isNotEmpty()) true else old?.isPendingReview,
                 sourceRelativePathOverride = srcPath.ifBlank { null },
                 discoveredAtMsOverride = old?.discoveredAtMs?.takeIf { it > 0L } ?: now,
-                tierOverride = if (old == null) VoiceTier.C.name else null
+                tierOverride = if (old == null) VoiceTier.C.name else null,
+                isMissingInMultiTtsOverride = false
             )
         }
 
-        // 严格镜像：清理在 MultiTTS 中已经不存在的旧音色
-        val removedIds = existingMap.keys.filterNot { it in scannedIds }
-        if (removedIds.isNotEmpty()) {
-            removedIds.chunked(200).forEach { chunk ->
-                db.voiceDao().deleteVoicesByIds(chunk)
+        // 保留在 MultiTTS 中缺失的音色（完整保留评级、分组与调音），仅标记为未导入 MultiTTS；在线音色不标未导入
+        val scannedLower = scannedIds.map { it.lowercase() }.toHashSet()
+        var markedMissingCount = 0
+        for (old in existingList) {
+            if (old.id.lowercase() !in scannedLower) {
+                val isOnline = onlineEngineConfigStore.isVoiceOnline(old.id, old.engineCode, old.speakerCode)
+                val shouldMissing = !isOnline
+                if (old.isMissingInMultiTts != shouldMissing) {
+                    db.voiceDao().setMissingInMultiTts(old.id, shouldMissing)
+                }
+                if (shouldMissing) markedMissingCount++
             }
         }
         db.voiceDao().insertAll(entities)
 
-        // 重建引擎表（彻底移除已清空或幽灵引擎）
-        val allVoices = db.voiceDao().getAll()
-        val oldEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
-        val engineStates = allVoices.groupBy { it.engineCode }.map { (code, list) ->
-            EngineStateEntity(
-                engineCode = code,
-                engineName = list.firstOrNull()?.engineName ?: code,
-                isEnabled = oldEngines[code]?.isEnabled ?: true,
-                voiceCount = list.size
-            )
+        refreshEngineCounters()
+        entities.size to markedMissingCount
+    }
+
+    /**
+     * 核对本地音色库与 MultiTTS 当前实际安装的音色列表：
+     *   - MultiTTS 存在（或属于在线音色）：清除 `[未导入Multitts]` 标记；
+     *   - MultiTTS 未安装/未导入的离线音色：保留评级与语速/音调/音量，标记 `isMissingInMultiTts = true`；
+     *   - 若 MultiTTS 与目录都无法可靠读取（返回 null），不做误标。
+     */
+    internal suspend fun probeInstalledMultiTtsVoiceIds(): Set<String>? = withContext(Dispatchers.IO) {
+        var resolvedIds = com.multitts.assigner.engine.ShizukuMultiTtsBridge.queryInstalledMultiTtsVoiceIds(context)
+        if (resolvedIds == null) {
+            val dirUriStr = settingsStore.settings.value.multiTtsDirUri
+            if (dirUriStr.isNotBlank()) {
+                val scanRes = runCatching {
+                    MultiTtsDirectorySync.scanDirectory(context, Uri.parse(dirUriStr))
+                }.getOrNull()
+                if (scanRes != null && scanRes.scannedFileCount > 0) {
+                    resolvedIds = scanRes.scannedVoices.mapTo(LinkedHashSet()) { it.profile.id }
+                }
+            }
         }
-        db.voiceDao().deleteAllEngines()
-        db.voiceDao().insertEngines(engineStates)
-        entities.size to removedIds.size
+        resolvedIds
+    }
+
+    suspend fun reconcileVoicesWithMultiTts(
+        installedVoiceIds: Set<String>? = null
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val activeIds = installedVoiceIds ?: probeInstalledMultiTtsVoiceIds() ?: return@withContext (0 to 0)
+        val installedLower = activeIds.mapTo(HashSet()) { it.trim().lowercase() }
+        val installedBareNames = activeIds
+            .map { it.trim().lowercase() }
+            .filter { !it.contains('_') }
+            .toHashSet()
+
+        val allVoices = db.voiceDao().getAll()
+        var presentCount = 0
+        var missingCount = 0
+        for (v in allVoices) {
+            val isOnline = onlineEngineConfigStore.isVoiceOnline(v.id, v.engineCode, v.speakerCode)
+            val fullCodeId = if (v.engineCode.isNotBlank() && v.speakerCode.isNotBlank()) {
+                "${v.engineCode}_${v.speakerCode}".lowercase()
+            } else {
+                ""
+            }
+            val existsInMultiTts = isOnline ||
+                v.id.lowercase() in installedLower ||
+                (fullCodeId.isNotEmpty() && fullCodeId in installedLower) ||
+                (v.speakerCode.length >= 4 && v.speakerCode.lowercase() in installedBareNames)
+            val shouldBeMissing = !existsInMultiTts
+            if (v.isMissingInMultiTts != shouldBeMissing) {
+                db.voiceDao().setMissingInMultiTts(v.id, shouldBeMissing)
+            }
+            if (shouldBeMissing) missingCount++ else presentCount++
+        }
+        presentCount to missingCount
+    }
+
+    /** 一键删除全部带 `[未导入Multitts]` 标记的音色并刷新引擎统计 */
+    suspend fun deleteMissingMultiTtsVoices(): Int = withContext(Dispatchers.IO) {
+        val deleted = db.voiceDao().deleteMissingVoices()
+        refreshEngineCounters()
+        deleted
     }
 
     /**
@@ -1451,8 +1662,16 @@ class AppRepository(
             if (diff.mergedEntities.isNotEmpty()) {
                 db.voiceDao().insertAll(diff.mergedEntities)
             }
-            if (diff.removedVoiceIds.isNotEmpty()) {
-                db.voiceDao().deleteVoicesByIds(diff.removedVoiceIds)
+            // 不再硬删 MultiTTS 目录里暂缺的音色，而是保留评级与调音并标为 [未导入Multitts]
+            var newlyMarkedMissing = 0
+            val existingById = existing.associateBy { it.id }
+            for (missingId in diff.removedVoiceIds) {
+                val old = existingById[missingId] ?: continue
+                val isOnline = onlineEngineConfigStore.isVoiceOnline(old.id, old.engineCode, old.speakerCode)
+                if (!isOnline) {
+                    if (!old.isMissingInMultiTts) newlyMarkedMissing++
+                    db.voiceDao().setMissingInMultiTts(old.id, true)
+                }
             }
 
             val onlineIds = scanRes.scannedVoices.filter { it.profile.isOnline }.map { it.profile.id }.toSet()
@@ -1476,14 +1695,14 @@ class AppRepository(
             MultiTtsDirectorySync.MultiTtsSyncSummary(
                 totalVoices = diff.mergedEntities.size,
                 newCount = if (markNewAsPending) diff.newVoiceIds.size else 0,
-                removedCount = diff.removedVoiceIds.size,
+                removedCount = newlyMarkedMissing,
                 scannedFiles = scanRes.scannedFileCount,
                 dirName = resolvedName
             )
         }
     }
 
-    private suspend fun refreshEngineCounters() {
+    internal suspend fun refreshEngineCounters() {
         val allAfter = db.voiceDao().getAll()
         val existingEngines = db.voiceDao().getEngines().associateBy { it.engineCode }
         val activeCodes = allAfter.map { it.engineCode }.toSet()
@@ -1626,7 +1845,11 @@ class AppRepository(
         val merged = voices.map { v ->
             val profile = v.toVoiceProfile()
             val old = existingMap[profile.id]
-            VoiceProfileEntity.fromProfile(profile, old?.toPreference())
+            VoiceProfileEntity.fromProfile(
+                profile = profile,
+                pref = old?.toPreference(),
+                isMissingInMultiTtsOverride = false
+            )
         }
         db.voiceDao().insertAll(merged)
 

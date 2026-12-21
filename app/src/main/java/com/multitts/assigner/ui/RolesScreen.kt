@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,12 +23,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Autorenew
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -41,6 +45,7 @@ import androidx.compose.material.icons.filled.Update
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,6 +56,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -63,6 +69,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,9 +78,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
@@ -143,7 +154,16 @@ fun RolesScreen(
     onUpdateRoleVoice: (Long, VoiceProfile) -> Unit,
     onToggleRoleLock: (Long) -> Unit,
     onToggleRoleHidden: (Long) -> Unit,
-    onMergeRoleInto: (sourceId: Long, targetId: Long) -> Unit
+    onMergeRoleInto: (sourceId: Long, targetId: Long) -> Unit,
+    isLocalSourceReadable: Boolean = true,
+    roleChapterPreview: MainViewModel.RoleChapterPreviewState? = null,
+    onViewRoleChapter: (RoleItem) -> Unit = {},
+    onDismissRoleChapterPreview: () -> Unit = {},
+    bookScriptStats: com.multitts.assigner.proxy.attribution.BookScriptStats? = null,
+    onStartBookScriptPreannotate: (com.multitts.assigner.engine.ScriptPreannotateOptions) -> Unit = {},
+    onExportBookScript: () -> Unit = {},
+    onImportBookScript: () -> Unit = {},
+    onClearBookScript: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     var filterTab by remember { mutableStateOf(RoleFilterTab.ALL) }
@@ -154,6 +174,7 @@ fun RolesScreen(
     var mergingSourceRole by remember { mutableStateOf<RoleItem?>(null) }
     var showNoKeyHint by remember { mutableStateOf(false) }
     var showSmallModelVerifyDialog by remember { mutableStateOf(false) }
+    var showScriptPreannotateDialog by remember { mutableStateOf(false) }
     var showRecycleSlider by remember { mutableStateOf(false) }
     var draftGapWan by remember(recycleSafeGapChars) {
         mutableFloatStateOf((recycleSafeGapChars / 10_000).coerceIn(1, 50).toFloat())
@@ -305,6 +326,44 @@ fun RolesScreen(
                 }
                 item {
                     ActionPill(icon = Icons.Default.Update, label = "追更增量", onClick = onIncrementalUpdate)
+                }
+                item {
+                    val countTag = bookScriptStats?.entryCount ?: 0
+                    ActionPill(
+                        icon = Icons.Default.Description,
+                        label = if (countTag > 0) "预标注剧本($countTag)" else "预标注剧本",
+                        onClick = { showScriptPreannotateDialog = true }
+                    )
+                }
+            }
+
+            if (!isLocalSourceReadable && book.legadoBookUrl.isBlank() && !book.format.startsWith("阅读")) {
+                Spacer(modifier = Modifier.height(8.dp))
+                BentoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 14.dp,
+                    borderColor = palette.amber,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "本地原书文件权限已失效，关联后即可预读与查看原文",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.amber,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(
+                            onClick = onRelinkBookSource,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("重新关联原文", color = palette.accent, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
 
@@ -578,7 +637,8 @@ fun RolesScreen(
                         onPickVoice = { pickingVoiceRole = role },
                         onToggleLock = { onToggleRoleLock(role.id) },
                         onToggleHidden = { onToggleRoleHidden(role.id) },
-                        onMerge = { mergingSourceRole = role }
+                        onMerge = { mergingSourceRole = role },
+                        onViewChapter = { onViewRoleChapter(role) }
                     )
                 }
             }
@@ -941,6 +1001,210 @@ fun RolesScreen(
         )
     }
 
+    if (showScriptPreannotateDialog) {
+        var selectedRange by remember {
+            mutableStateOf(com.multitts.assigner.engine.ScriptPreannotateRange.REMAINING_CHAPTERS)
+        }
+        var maxChapters by remember { mutableIntStateOf(50) }
+        var skipAlreadyAnnotated by remember { mutableStateOf(true) }
+        var overwriteExisting by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { showScriptPreannotateDialog = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("离线全书剧本预标注", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "使用本地大模型在空闲/后台低优先级提前完成对白与心理归属，听书实时命中 0ms 零延迟且可直接导/入标准 JSON 剧本。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            val entries = bookScriptStats?.entryCount ?: 0
+                            val chaps = bookScriptStats?.chapterCount ?: 0
+                            if (entries > 0) {
+                                Text(
+                                    "当前已标注：$chaps 章 · $entries 条台词归属",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                                val sizeKb = (bookScriptStats?.fileSizeBytes ?: 0L) / 1024L
+                                Text(
+                                    "来源模型：${bookScriptStats?.modelName?.ifBlank { "默认" }} · 体积 ${sizeKb.coerceAtLeast(1)} KB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary
+                                )
+                            } else {
+                                Text(
+                                    "当前书籍暂无已缓存剧本，可直接离线预标注或导入 JSON 剧本",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        "标注范围",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        com.multitts.assigner.engine.ScriptPreannotateRange.entries.forEach { range ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedRange = range },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = selectedRange == range,
+                                    onClick = { selectedRange = range },
+                                    colors = RadioButtonDefaults.colors(selectedColor = palette.accent)
+                                )
+                                Text(
+                                    text = range.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    if (selectedRange == com.multitts.assigner.engine.ScriptPreannotateRange.FIRST_N_CHAPTERS) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("前 N 章:", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                            listOf(20, 50, 100, 200).forEach { count ->
+                                val active = maxChapters == count
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (active) palette.accent else palette.nestedTile,
+                                    modifier = Modifier.clickable { maxChapters = count }
+                                ) {
+                                    Text(
+                                        text = "${count}章",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) Color.White else palette.textPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { skipAlreadyAnnotated = !skipAlreadyAnnotated },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = skipAlreadyAnnotated,
+                            onCheckedChange = { skipAlreadyAnnotated = it },
+                            colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                        )
+                        Text(
+                            "跳过已标注章节（支持中途停止后续标）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val next = !overwriteExisting
+                                overwriteExisting = next
+                                if (next) skipAlreadyAnnotated = false
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = overwriteExisting,
+                            onCheckedChange = { next ->
+                                overwriteExisting = next
+                                if (next) skipAlreadyAnnotated = false
+                            },
+                            colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                        )
+                        Text(
+                            "覆盖已有台词标注（重刷时启用）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onImportBookScript() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                        ) {
+                            Text("导入 JSON", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            enabled = (bookScriptStats?.entryCount ?: 0) > 0,
+                            onClick = { onExportBookScript() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                        ) {
+                            Text("导出 JSON", style = MaterialTheme.typography.labelMedium)
+                        }
+                        TextButton(
+                            enabled = (bookScriptStats?.entryCount ?: 0) > 0,
+                            onClick = { onClearBookScript() },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                        ) {
+                            Text("清空", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showScriptPreannotateDialog = false
+                        onStartBookScriptPreannotate(
+                            com.multitts.assigner.engine.ScriptPreannotateOptions(
+                                range = selectedRange,
+                                maxChapters = maxChapters,
+                                skipAlreadyAnnotated = skipAlreadyAnnotated,
+                                overwriteExisting = overwriteExisting
+                            )
+                        )
+                    }
+                ) {
+                    Text("开始后台预标注", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showScriptPreannotateDialog = false }) {
+                    Text("关闭")
+                }
+            }
+        )
+    }
+
     if (showNoKeyHint) {
         AlertDialog(
             onDismissRequest = { showNoKeyHint = false },
@@ -953,6 +1217,15 @@ fun RolesScreen(
                     Text("知道了", color = palette.accent)
                 }
             }
+        )
+    }
+
+    roleChapterPreview?.let { preview ->
+        RoleChapterPreviewDialog(
+            preview = preview,
+            isLegadoBook = book.legadoBookUrl.isNotBlank(),
+            onRelinkBookSource = onRelinkBookSource,
+            onDismiss = onDismissRoleChapterPreview
         )
     }
 }
@@ -1015,7 +1288,8 @@ private fun BentoRoleCard(
     onPickVoice: () -> Unit,
     onToggleLock: () -> Unit,
     onToggleHidden: () -> Unit,
-    onMerge: () -> Unit
+    onMerge: () -> Unit,
+    onViewChapter: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     var expandedContext by remember { mutableStateOf(false) }
@@ -1155,15 +1429,31 @@ private fun BentoRoleCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (expandedContext) "收起语境" else "查看语境 (${role.sampleContexts.size})",
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.accent,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { expandedContext = !expandedContext }
-                    .padding(horizontal = 4.dp, vertical = 4.dp)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (expandedContext) "收起语境" else "查看语境 (${role.sampleContexts.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { expandedContext = !expandedContext }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                )
+                Text(
+                    text = "查看原文章节",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.accentSoft)
+                        .clickable(onClick = onViewChapter)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
 
             Row {
                 IconButton(onClick = onToggleLock, modifier = Modifier.size(34.dp)) {
@@ -1276,12 +1566,28 @@ private fun VoicePickerDialog(
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        vp.speakerName,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.textPrimary
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            vp.speakerName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (entity.isMissingInMultiTts) {
+                                            Text(
+                                                "[未导入Multitts]",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.textSecondary.copy(alpha = 0.72f),
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                     Text(
                                         "${vp.pool.label} · ${vp.sampleRate / 1000}k · ${vp.desc}",
                                         style = MaterialTheme.typography.bodySmall,
@@ -1299,4 +1605,175 @@ private fun VoicePickerDialog(
             TextButton(onClick = onDismiss) { Text("关闭") }
         }
     )
+}
+
+@Composable
+private fun RoleChapterPreviewDialog(
+    preview: MainViewModel.RoleChapterPreviewState,
+    isLegadoBook: Boolean,
+    onRelinkBookSource: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    var viewTab by remember(preview.roleName, preview.chapter?.chapterTitle) { mutableIntStateOf(0) }
+    val terms = remember(preview.roleName, preview.aliases) {
+        (listOf(preview.roleName) + preview.aliases)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sortedByDescending { it.length }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        shape = RoundedCornerShape(22.dp),
+        title = {
+            Column {
+                Text(
+                    text = preview.chapter?.chapterTitle?.ifBlank { "原文章节正文" } ?: "定位「${preview.roleName}」原文章节",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "高亮角色：${preview.roleName}" + if (preview.aliases.isNotEmpty()) " (${preview.aliases.joinToString(" / ")})" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 160.dp, max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when {
+                    preview.isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(color = palette.accent)
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text("正在定位章节并读取正文...", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                            }
+                        }
+                    }
+
+                    preview.errorMessage != null -> {
+                        Text(
+                            text = preview.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.danger
+                        )
+                        if (preview.isSourceUnavailable && !isLegadoBook) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Button(
+                                onClick = onRelinkBookSource,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("补选原书 TXT / EPUB 文件")
+                            }
+                        }
+                    }
+
+                    preview.chapter != null -> {
+                        BentoSegmentedBar(
+                            items = listOf(0, 1),
+                            selected = viewTab,
+                            labelProvider = { idx -> if (idx == 0) "聚焦剧情片段" else "整章完整正文" },
+                            onSelect = { viewTab = it }
+                        )
+                        val rawBody = if (viewTab == 0) {
+                            preview.chapter.focusedWindow.ifBlank { preview.chapter.fullText }
+                        } else {
+                            preview.chapter.fullText
+                        }
+                        val highlighted = remember(rawBody, terms, palette) {
+                            buildHighlightedChapterText(
+                                text = rawBody,
+                                terms = terms,
+                                highlightBg = palette.accentSoft,
+                                highlightFg = palette.accent
+                            )
+                        }
+                        BentoNestedTile(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                            cornerRadius = 14.dp
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = highlighted,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 320.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(12.dp),
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 21.sp,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = palette.accent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+private fun buildHighlightedChapterText(
+    text: String,
+    terms: List<String>,
+    highlightBg: Color,
+    highlightFg: Color
+) = buildAnnotatedString {
+    if (text.isEmpty() || terms.isEmpty()) {
+        append(text)
+        return@buildAnnotatedString
+    }
+    var pos = 0
+    while (pos < text.length) {
+        var bestIdx = -1
+        var bestLen = 0
+        for (term in terms) {
+            val found = text.indexOf(term, startIndex = pos)
+            if (found >= 0 && (bestIdx < 0 || found < bestIdx || (found == bestIdx && term.length > bestLen))) {
+                bestIdx = found
+                bestLen = term.length
+            }
+        }
+        if (bestIdx < 0 || bestLen <= 0) {
+            append(text.substring(pos))
+            break
+        }
+        if (bestIdx > pos) {
+            append(text.substring(pos, bestIdx))
+        }
+        withStyle(
+            SpanStyle(
+                background = highlightBg,
+                color = highlightFg,
+                fontWeight = FontWeight.Bold
+            )
+        ) {
+            append(text.substring(bestIdx, bestIdx + bestLen))
+        }
+        pos = bestIdx + bestLen
+    }
 }

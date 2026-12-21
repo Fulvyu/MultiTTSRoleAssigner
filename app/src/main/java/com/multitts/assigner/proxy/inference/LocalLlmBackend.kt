@@ -45,6 +45,16 @@ data class ChapterRoleAuditVerdict(
 )
 
 /**
+ * 批量对白归属推理条目（供离线全书剧本预标注等块级上下文批处理场景使用）。
+ */
+data class BatchDialogueQuery(
+    val index: Int,
+    val utterance: String,
+    val isThought: Boolean = false,
+    val previousSpeakerHint: String? = null
+)
+
+/**
  * 增强档端侧小参数 LLM 封闭单选后端接口。
  */
 interface LocalLlmBackend {
@@ -96,6 +106,42 @@ interface LocalLlmBackend {
         options: SmallModelVerifyOptions
     ): ChapterRoleAuditVerdict? = null
 
+    /**
+     * 批量对白归属推理：对同一上下文片段内的多条待裁决句返回 `index -> Pair(角色名, 依据简述)`。
+     * 默认回退为逐条调用 [chooseSpeaker]；支持批处理的后端可复用上下文一次解码多句。
+     */
+    suspend fun chooseSpeakersBatch(
+        items: List<BatchDialogueQuery>,
+        recentAnnotatedLines: List<String>,
+        candidates: List<Pair<String, String>>,
+        contextAfter: List<String> = emptyList(),
+        allowBlockForLock: Boolean = true,
+        lowPriority: Boolean = false
+    ): Map<Int, Pair<String, String>> {
+        if (items.isEmpty() || candidates.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Int, Pair<String, String>>(items.size)
+        val rolling = recentAnnotatedLines.toMutableList()
+        for (item in items) {
+            val ctx = if (!item.previousSpeakerHint.isNullOrBlank()) {
+                (rolling + "前句说话人:${item.previousSpeakerHint}").takeLast(6)
+            } else {
+                rolling.takeLast(6)
+            }
+            val picked = chooseSpeaker(
+                recentAnnotatedLines = ctx,
+                targetUtterance = item.utterance,
+                candidates = candidates,
+                allowBlockForLock = allowBlockForLock
+            )
+            if (picked != null) {
+                result[item.index] = picked
+                val tag = if (item.isThought) "心理" else "对话"
+                rolling.add("[${picked.first}($tag)] ${item.utterance.take(90)}")
+            }
+        }
+        return result
+    }
+
     suspend fun probeReady(): Boolean
     fun isModelLoadedInMemory(): Boolean = false
     fun release()
@@ -145,12 +191,13 @@ object GgufHeaderInspector {
                         advice = "魔数校验失败，文件不是标准 GGUF 格式"
                     )
                 }
-                // 经验估算：Q4 量化权重 + 1024 上下文 KV Cache 约占文件大小的 1.35x + 160MB 运行开销
-                val estRam = (sizeMb * 1.35 + 160).toLong()
+                // 经验估算：Q4 量化权重 + KV Cache 约占文件大小的 1.35x + 180MB 运行开销
+                val estRam = (sizeMb * 1.35 + 180).toLong()
                 val advice = when {
-                    estRam <= 750 -> "轻量级 GGUF（预计占内存 ~${estRam}MB），8GB 内存手机可稳妥运行"
-                    estRam <= 1550 -> "中等体积 GGUF（预计占内存 ~${estRam}MB），推荐 12GB+ 内存手机或开启门控节省唤醒"
-                    else -> "大体积模型（预计占内存 ~${estRam}MB），后台与阅读+MultiTTS同驻较易被杀，建议换用 0.5B~1.5B Q4"
+                    estRam <= 750 -> "轻量级 GGUF（预计占内存 ~${estRam}MB），8GB+ 内存设备可流畅运行"
+                    estRam <= 1850 -> "均衡端侧 GGUF（预计占内存 ~${estRam}MB，约 1.5B~2B Q4），推荐 12GB+ 内存设备"
+                    estRam <= 3450 -> "高精端侧 GGUF（预计占内存 ~${estRam}MB，约 3B~4B Q4），推荐 16GB 内存设备，建议开启门控或剧本预标注"
+                    else -> "超大体积模型（预计占内存 ~${estRam}MB），后台与阅读+MultiTTS同驻较易被杀，建议换用 <=4B Q4_K_M"
                 }
                 GgufInspection(
                     isValid = true,
@@ -232,15 +279,30 @@ class LocalLlamaServerBackend(
 
         // 1. 优先使用内置 llama.cpp 进程内直跑已导入的 GGUF 专项/通用模型
         if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val isSpecialist = isSpecialistDialogueModel(ggufModelPath)
+            val mayThink = mayEmitThinkingChain(ggufModelPath)
+            val adaptedPrompt = if (mayThink && !prompt.endsWith("/no_think")) {
+                "$prompt\n/no_think"
+            } else {
+                prompt
+            }
+            val maxTok = when {
+                isSpecialist -> 4
+                mayThink -> 160
+                else -> 16
+            }
             val out = completeEmbedded(
                 systemPrompt = DIALOGUE_SYSTEM_PROMPT,
-                userPrompt = prompt,
-                maxTokens = 2,
-                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 6000L) else maxOf(requestTimeoutMs, 1800L),
+                userPrompt = adaptedPrompt,
+                maxTokens = maxTok,
+                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 10_000L) else maxOf(requestTimeoutMs, 2200L),
                 allowBlockForLock = allowBlockForLock
             )
-            val parsed = parseChoiceIndex(out, candidates)
-            if (parsed != null) return@withContext parsed to "内置llama.cpp专项单选"
+            val parsed = parseChoiceIndex(stripThinkingContent(out), candidates)
+            if (parsed != null) {
+                val tag = if (isSpecialist) "内置llama.cpp专项单选" else "内置llama.cpp自适应单选"
+                return@withContext parsed to tag
+            }
         }
 
         // 2. 回落本机离线 llama-server 回环端口（/completion 支持 GBNF grammar）
@@ -525,6 +587,111 @@ class LocalLlamaServerBackend(
         }
     }
 
+    override suspend fun chooseSpeakersBatch(
+        items: List<BatchDialogueQuery>,
+        recentAnnotatedLines: List<String>,
+        candidates: List<Pair<String, String>>,
+        contextAfter: List<String>,
+        allowBlockForLock: Boolean,
+        lowPriority: Boolean
+    ): Map<Int, Pair<String, String>> = withContext(Dispatchers.IO) {
+        if (items.isEmpty() || candidates.isEmpty()) return@withContext emptyMap()
+        val hasGguf = ggufModelPath.isNotBlank() && File(ggufModelPath).exists()
+        val result = LinkedHashMap<Int, Pair<String, String>>(items.size)
+
+        // 专项微调模型（按单句单数字 Prompt 分布训练）：共享热模型 + lowPriority 逐条串行推进（保持最高准确率）
+        if (hasGguf && isSpecialistDialogueModel(ggufModelPath)) {
+            val rolling = recentAnnotatedLines.toMutableList()
+            for (item in items) {
+                val ctx = if (!item.previousSpeakerHint.isNullOrBlank()) {
+                    (rolling + "前句说话人:${item.previousSpeakerHint}").takeLast(6)
+                } else {
+                    rolling.takeLast(6)
+                }
+                val prompt = buildClosedChoicePrompt(
+                    recentAnnotatedLines = ctx,
+                    targetUtterance = item.utterance,
+                    candidates = candidates
+                )
+                val out = completeEmbedded(
+                    systemPrompt = DIALOGUE_SYSTEM_PROMPT,
+                    userPrompt = prompt,
+                    maxTokens = 4,
+                    callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 12_000L) else maxOf(requestTimeoutMs, 2200L),
+                    allowBlockForLock = allowBlockForLock,
+                    lowPriority = lowPriority
+                )
+                val picked = parseChoiceIndex(stripThinkingContent(out), candidates)
+                if (picked != null) {
+                    result[item.index] = picked to "内置llama.cpp专项批量"
+                    val tag = if (item.isThought) "心理" else "对话"
+                    rolling.add("[$picked($tag)] ${item.utterance.take(90)}")
+                }
+            }
+            return@withContext result
+        }
+
+        // 通用大/中模型（如 Qwen3.5-2B/4B、Qwen3-4B-Instruct）：同一片段打包一次推理，显著节省预填开销
+        val mayThink = hasGguf && mayEmitThinkingChain(ggufModelPath)
+        val batchPrompt = buildBatchClosedChoicePrompt(
+            items = items,
+            recentAnnotatedLines = recentAnnotatedLines,
+            candidates = candidates,
+            contextAfter = contextAfter,
+            appendNoThink = mayThink
+        )
+        val rawBatch = if (hasGguf) {
+            completeEmbedded(
+                systemPrompt = BATCH_DIALOGUE_SYSTEM_PROMPT,
+                userPrompt = batchPrompt,
+                maxTokens = if (mayThink) 220 else (items.size * 10 + 16).coerceIn(32, 96),
+                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 35_000L) else maxOf(requestTimeoutMs, 4000L),
+                allowBlockForLock = allowBlockForLock,
+                lowPriority = lowPriority
+            )
+        } else {
+            val base = endpointBaseUrl.trimEnd('/')
+            if (isLoopbackUrl(base)) {
+                runSingleCompletion(
+                    systemPrompt = BATCH_DIALOGUE_SYSTEM_PROMPT,
+                    userPrompt = batchPrompt,
+                    maxTokens = (items.size * 10 + 24).coerceIn(48, 128),
+                    callTimeoutMs = 20_000L
+                )
+            } else null
+        }
+
+        val parsedMap = parseBatchChoiceReplies(rawBatch, items, candidates)
+        parsedMap.forEach { (idx, speaker) ->
+            result[idx] = speaker to if (hasGguf) "内置llama.cpp块级批注" else "本地LLM块级批注"
+        }
+
+        // 若少数句子被截断或未严格按行输出，仅对缺漏条目单句补齐
+        if (result.size < items.size) {
+            val rolling = recentAnnotatedLines.toMutableList()
+            for (item in items) {
+                val existing = result[item.index]
+                if (existing != null) {
+                    val tag = if (item.isThought) "心理" else "对话"
+                    rolling.add("[${existing.first}($tag)] ${item.utterance.take(90)}")
+                    continue
+                }
+                val single = chooseSpeaker(
+                    recentAnnotatedLines = rolling.takeLast(6),
+                    targetUtterance = item.utterance,
+                    candidates = candidates,
+                    allowBlockForLock = allowBlockForLock
+                )
+                if (single != null) {
+                    result[item.index] = single
+                    val tag = if (item.isThought) "心理" else "对话"
+                    rolling.add("[${single.first}($tag)] ${item.utterance.take(90)}")
+                }
+            }
+        }
+        result
+    }
+
     private suspend fun ensureEmbeddedModelLoaded(): LlamaModel? {
         embeddedModel?.takeIf { it.isLoaded }?.let { return it }
         if (ggufModelPath.isBlank()) return null
@@ -532,12 +699,19 @@ class LocalLlamaServerBackend(
         if (!file.exists() || !file.isFile) return null
         return inferenceMutex.withLock {
             embeddedModel?.takeIf { it.isLoaded }?.let { return@withLock it }
-            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+            val isLargeModel = file.length() >= 1_100L * 1024L * 1024L
+            val threads = if (isLargeModel) {
+                (cores / 2).coerceIn(4, 6).coerceAtMost(cores)
+            } else {
+                (cores / 2).coerceIn(2, 4)
+            }
+            val ctxSize = if (isLargeModel || cores >= 8) 4096 else 2048
             val loaded = try {
                 Llama.loadModel(
                     modelPath = file.absolutePath,
                     config = LlamaConfig(
-                        contextSize = 2048,
+                        contextSize = ctxSize,
                         threads = threads,
                         temperature = 0.0f
                     )
@@ -559,7 +733,8 @@ class LocalLlamaServerBackend(
         userPrompt: String,
         maxTokens: Int,
         callTimeoutMs: Long,
-        allowBlockForLock: Boolean = true
+        allowBlockForLock: Boolean = true,
+        lowPriority: Boolean = false
     ): String? {
         if (!allowBlockForLock) {
             // 实时听书绝不阻塞等锁：若后台预读或上一条 JNI 推理仍在占用，0ms 秒退交由规则兜底防卡死
@@ -568,16 +743,7 @@ class LocalLlamaServerBackend(
             return try {
                 val active = embeddedModel?.takeIf { it.isLoaded } ?: return null
                 withTimeoutOrNull(callTimeoutMs) {
-                    try {
-                        Llama.complete(
-                            model = active,
-                            prompt = userPrompt,
-                            systemPrompt = systemPrompt,
-                            maxTokens = maxTokens
-                        ).text
-                    } catch (_: Throwable) {
-                        null
-                    }
+                    runLlamaCompleteWithPriority(active, systemPrompt, userPrompt, maxTokens, lowPriority)
                 }
             } finally {
                 inferenceMutex.unlock()
@@ -587,16 +753,39 @@ class LocalLlamaServerBackend(
         return inferenceMutex.withLock {
             val active = embeddedModel?.takeIf { it.isLoaded } ?: return@withLock null
             withTimeoutOrNull(callTimeoutMs) {
-                try {
-                    Llama.complete(
-                        model = active,
-                        prompt = userPrompt,
-                        systemPrompt = systemPrompt,
-                        maxTokens = maxTokens
-                    ).text
-                } catch (_: Throwable) {
-                    null
-                }
+                runLlamaCompleteWithPriority(active, systemPrompt, userPrompt, maxTokens, lowPriority)
+            }
+        }
+    }
+
+    private suspend fun runLlamaCompleteWithPriority(
+        model: LlamaModel,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        lowPriority: Boolean
+    ): String? {
+        val prevPriority = if (lowPriority) {
+            runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrNull()
+        } else {
+            null
+        }
+        if (lowPriority) {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+        }
+        return try {
+            val raw = Llama.complete(
+                model = model,
+                prompt = userPrompt,
+                systemPrompt = systemPrompt,
+                maxTokens = maxTokens
+            ).text
+            stripThinkingContent(raw)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (prevPriority != null) {
+                runCatching { android.os.Process.setThreadPriority(prevPriority) }
             }
         }
     }
@@ -604,6 +793,99 @@ class LocalLlamaServerBackend(
     companion object {
         const val DIALOGUE_SYSTEM_PROMPT =
             "你是中文小说对白与心理归属专家。结合前文动作神态与对话轮换，判断【目标句】的发声归属，只输出对应编号（0=旁白，1=路人，2~9=候选角色）。"
+
+        const val BATCH_DIALOGUE_SYSTEM_PROMPT =
+            "你是中文小说对白与心理归属专家。请结合前文语境与对话交替规律，为每条带编号的【待判句】选择说话人编号（0=旁白，1=路人，2~9=候选角色）。每行只输出 `句号:角色编号`，例如 `0:2`，不要输出任何解释。"
+
+        private val THINK_BLOCK_REGEX = Regex("(?is)<think>.*?</think>")
+        private val UNCLOSED_THINK_REGEX = Regex("(?is)<think>.*$")
+        private val CLOSE_THINK_TAG_REGEX = Regex("(?i)</think>")
+
+        /**
+         * 剥离 Qwen3/Qwen3.5 等推理模型可能输出的 `<think>...</think>` 或未闭合思考前缀。
+         */
+        internal fun stripThinkingContent(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            var cleaned = THINK_BLOCK_REGEX.replace(raw, "")
+            cleaned = UNCLOSED_THINK_REGEX.replace(cleaned, "")
+            cleaned = CLOSE_THINK_TAG_REGEX.replace(cleaned, "")
+            return cleaned.trim()
+        }
+
+        internal fun isSpecialistDialogueModel(modelPathOrName: String): Boolean {
+            val name = File(modelPathOrName).name.lowercase()
+            return name.contains("multitts") || name.contains("dialogue")
+        }
+
+        internal fun mayEmitThinkingChain(modelPathOrName: String): Boolean {
+            if (isSpecialistDialogueModel(modelPathOrName)) return false
+            val name = File(modelPathOrName).name.lowercase()
+            if (name.contains("instruct-2507") || name.contains("no_think") || name.contains("nothink")) {
+                return false
+            }
+            return name.contains("qwen3") || name.contains("thinking") || name.contains("r1")
+        }
+
+        internal fun buildBatchClosedChoicePrompt(
+            items: List<BatchDialogueQuery>,
+            recentAnnotatedLines: List<String>,
+            candidates: List<Pair<String, String>>,
+            contextAfter: List<String> = emptyList(),
+            appendNoThink: Boolean = false
+        ): String {
+            val sb = StringBuilder(960)
+            sb.append("候选：0=旁白，1=路人")
+            candidates.take(8).forEachIndexed { idx, (name, genderLabel) ->
+                sb.append("，").append(idx + 2).append('=').append(name).append('(').append(genderLabel).append(')')
+            }
+            if (recentAnnotatedLines.isNotEmpty()) {
+                sb.append("\n前文：\n")
+                for (line in recentAnnotatedLines.takeLast(6)) {
+                    sb.append(line.take(120)).append('\n')
+                }
+            }
+            sb.append("待判句列表：\n")
+            for (item in items) {
+                val typeLabel = if (item.isThought) "心理" else "对话"
+                sb.append('[').append(item.index).append("](").append(typeLabel)
+                if (!item.previousSpeakerHint.isNullOrBlank()) {
+                    sb.append(",前句:").append(item.previousSpeakerHint)
+                }
+                sb.append(") ").append(item.utterance.take(140)).append('\n')
+            }
+            if (contextAfter.isNotEmpty()) {
+                sb.append("下文参考：\n")
+                for (line in contextAfter.take(2)) {
+                    sb.append(line.take(100)).append('\n')
+                }
+            }
+            sb.append("请严格按 `句号:角色编号` 逐行输出：")
+            if (appendNoThink) {
+                sb.append("\n/no_think")
+            }
+            return sb.toString()
+        }
+
+        internal fun parseBatchChoiceReplies(
+            raw: String?,
+            items: List<BatchDialogueQuery>,
+            candidates: List<Pair<String, String>>
+        ): Map<Int, String> {
+            val cleaned = stripThinkingContent(raw)
+            if (cleaned.isBlank()) return emptyMap()
+            val expectedIndices = items.map { it.index }.toSet()
+            val out = LinkedHashMap<Int, String>(items.size)
+            val linePattern = Regex("""^\s*\[?(\d+)]?\s*[:：=\-\s]+\s*(\d)""")
+            for (line in cleaned.lineSequence()) {
+                val m = linePattern.find(line) ?: continue
+                val qIdx = m.groupValues[1].toIntOrNull() ?: continue
+                if (qIdx !in expectedIndices) continue
+                val choiceDigit = m.groupValues[2]
+                val speaker = parseChoiceIndex(choiceDigit, candidates) ?: continue
+                out[qIdx] = speaker
+            }
+            return out
+        }
 
         internal fun buildClosedChoicePrompt(
             recentAnnotatedLines: List<String>,
@@ -675,7 +957,8 @@ class LocalLlamaServerBackend(
         }
 
         internal fun parseNameVerificationReply(raw: String?, originalName: String): String? {
-            val line = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+            val cleaned = stripThinkingContent(raw)
+            val line = cleaned.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return null
             val upper = line.uppercase()
             if (upper.startsWith("KEEP")) return "KEEP"
             if (upper.startsWith("DROP")) return "DROP"
@@ -718,7 +1001,8 @@ class LocalLlamaServerBackend(
         }
 
         internal fun parseTitleAliasMatchReply(raw: String?, candidateNames: List<String>): String? {
-            val line = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+            val cleaned = stripThinkingContent(raw)
+            val line = cleaned.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return null
             val upper = line.uppercase()
             if (upper.startsWith("NONE") || line.contains("不确定") || line.contains("不是同一人") || line.contains("无匹配")) {
                 return "NONE"
@@ -735,8 +1019,9 @@ class LocalLlamaServerBackend(
         }
 
         internal fun parseChoiceIndex(raw: String?, candidates: List<Pair<String, String>>): String? {
-            if (raw.isNullOrBlank()) return null
-            val digit = raw.trim().firstOrNull { it in '0'..'9' } ?: return null
+            val cleaned = stripThinkingContent(raw)
+            if (cleaned.isBlank()) return null
+            val digit = cleaned.firstOrNull { it in '0'..'9' } ?: return null
             return when (val idx = digit - '0') {
                 0 -> SpecialRoles.NARRATOR_KEY
                 1 -> SpecialRoles.PASSERBY_KEY
@@ -806,7 +1091,8 @@ class LocalLlamaServerBackend(
             titleCandidates: List<String>,
             options: SmallModelVerifyOptions
         ): ChapterRoleAuditVerdict? {
-            if (raw.isNullOrBlank()) return null
+            val cleanedRaw = stripThinkingContent(raw)
+            if (cleanedRaw.isBlank()) return null
             var nameAction = "KEEP"
             var mergeTarget: String? = null
             var gender: Gender? = null
@@ -816,7 +1102,7 @@ class LocalLlamaServerBackend(
 
             val allowedMergePool = (titleCandidates + knownRoster).filter { it != originalName }.toSet()
 
-            for (rawLine in raw.lineSequence()) {
+            for (rawLine in cleanedRaw.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
                 val upper = line.uppercase()
@@ -877,7 +1163,7 @@ class LocalLlamaServerBackend(
 
             // 容错回退：若模型未带 KEY 前缀但直接输出了 KEEP/DROP/FIX:...
             if (!parsedAny && options.checkNamePurify) {
-                val fallback = parseNameVerificationReply(raw, originalName)
+                val fallback = parseNameVerificationReply(cleanedRaw, originalName)
                 if (fallback != null) {
                     nameAction = fallback
                     parsedAny = true

@@ -226,7 +226,8 @@ object MultiTtsDirectorySync {
                         existing = old,
                         isPendingReviewOverride = old.isPendingReview,
                         sourceRelativePathOverride = item.sourceRelativePath,
-                        discoveredAtMsOverride = if (old.discoveredAtMs > 0L) old.discoveredAtMs else nowMs
+                        discoveredAtMsOverride = if (old.discoveredAtMs > 0L) old.discoveredAtMs else nowMs,
+                        isMissingInMultiTtsOverride = false
                     )
                 )
             } else {
@@ -238,7 +239,8 @@ object MultiTtsDirectorySync {
                         existing = null,
                         isPendingReviewOverride = markNewAsPending,
                         sourceRelativePathOverride = item.sourceRelativePath,
-                        discoveredAtMsOverride = nowMs
+                        discoveredAtMsOverride = nowMs,
+                        isMissingInMultiTtsOverride = false
                     )
                 )
             }

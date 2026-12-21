@@ -176,11 +176,17 @@ fun VoicesScreen(
     onUpdateVoiceAudioParams: (voiceId: String, speed: Float, pitch: Float, volume: Float) -> Unit = { _, _, _, _ -> },
     onUpdateGlobalAudioParams: (speed: Float, pitch: Float, volume: Float) -> Unit = { _, _, _ -> },
     onResetAllVoiceAudioParams: () -> Unit = {},
-    onSyncAudioParamsToMultiTts: () -> Unit = {}
+    onSyncAudioParamsToMultiTts: () -> Unit = {},
+    onReconcileMultiTtsVoices: () -> Unit = {},
+    onDeleteMissingVoices: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+
+    LaunchedEffect(Unit) {
+        onReconcileMultiTtsVoices()
+    }
 
     var tabFilter by remember { mutableStateOf(VoiceTabFilter.POOL) }
     var selectedPool by remember { mutableStateOf<VoicePool?>(VoicePool.YOUNG_MALE) }
@@ -206,6 +212,8 @@ fun VoicesScreen(
 
     val pendingNewCount = remember(engineVisibleVoices) { engineVisibleVoices.count { it.isPendingReview } }
     val excludedCount = remember(engineVisibleVoices) { engineVisibleVoices.count { it.isBlacklisted && !it.isPendingReview } }
+    val missingInMultiTtsCount = remember(voices) { voices.count { it.isMissingInMultiTts } }
+    var showDeleteMissingConfirm by remember { mutableStateOf(false) }
     val totalSoundEffectCount = userSoundEffects.size + packAudioAssets.size
 
     val dynamicTierMap = remember(voices, enabledEngineSet, excludeAllNarrators, tierCutoffs) {
@@ -1070,6 +1078,54 @@ fun VoicesScreen(
                         checked = excludeAllNarrators,
                         onCheckedChange = onToggleExcludeNarrators
                     )
+
+                    BentoNestedTile(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 14.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "未导入 MultiTTS 声音管理（当前 $missingInMultiTtsCount 个）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "恢复备份后暂未装入 MultiTTS 的音色会保留评级与调音参数并标注 [未导入Multitts]；补装声音后同步即可自动恢复可用，也可在此一键清理。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary
+                            )
+                            OutlinedButton(
+                                onClick = { showDeleteMissingConfirm = true },
+                                enabled = missingInMultiTtsCount > 0,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = if (missingInMultiTtsCount > 0) palette.danger else palette.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (missingInMultiTtsCount > 0) {
+                                        "一键删除未导入声音 ($missingInMultiTtsCount)"
+                                    } else {
+                                        "一键删除未导入声音（暂无）"
+                                    },
+                                    color = if (missingInMultiTtsCount > 0) palette.danger else palette.textMuted,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1078,6 +1134,35 @@ fun VoicesScreen(
                     showCutoffsDialog = false
                 }) {
                     Text("完成", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showDeleteMissingConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteMissingConfirm = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("确认删除未导入声音？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "将永久移除音色库中带 [未导入Multitts] 标记的 $missingInMultiTtsCount 个声音配置（含对应评级与语速/音调/音量设置）。已在 MultiTTS 中导入的声音不受影响。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteMissingConfirm = false
+                    onDeleteMissingVoices()
+                }) {
+                    Text("确认删除", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteMissingConfirm = false }) {
+                    Text("取消")
                 }
             }
         )
@@ -1934,14 +2019,30 @@ private fun VoiceRowCard(
                         .weight(1f)
                         .clickable(onClick = onClickBody)
                 ) {
-                    Text(
-                        text = shortTitle,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (dimmed) palette.textSecondary else palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = shortTitle,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (dimmed) palette.textSecondary else palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (voice.isMissingInMultiTts) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "[未导入Multitts]",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textMuted,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                     val subtitle = buildList {
                         if (voice.isPendingReview) add("NEW")
                         if (voice.isPinned) add("置顶")

@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
  *   L6 置信度门控（标记低置信度或多人歧义句供增强档端侧小 LLM 裁决）。
  */
 class DialogueStateMachine(
-    private val modelData: NerModelData,
+    internal val modelData: NerModelData,
     private val roleRegistry: RoleRegistry
 ) {
     private val fastNer = FastChineseNer(modelData)

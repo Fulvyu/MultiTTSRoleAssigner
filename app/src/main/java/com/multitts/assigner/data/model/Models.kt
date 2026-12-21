@@ -225,7 +225,8 @@ data class VoicePreference(
     val isNarratorExcluded: Boolean = false,
     val customBoost: Double = 0.0,
     val customOrder: Int = -1,
-    val isPendingReview: Boolean = false
+    val isPendingReview: Boolean = false,
+    val isMissingInMultiTts: Boolean = false
 )
 
 /**

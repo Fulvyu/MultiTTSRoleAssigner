@@ -307,12 +307,19 @@ object MultiTtsRuleCodec {
         return v
     }
 
+    private const val MAX_YAML_ENTRY_BYTES = 10 * 1024 * 1024
+
     private fun readUtf8(zis: ZipInputStream): String {
         val bos = ByteArrayOutputStream()
         val buf = ByteArray(8192)
+        var total = 0
         while (true) {
             val n = zis.read(buf)
             if (n <= 0) break
+            total += n
+            if (total > MAX_YAML_ENTRY_BYTES) {
+                throw IllegalArgumentException("规则 ZIP 条目解压后超过 10MB 安全限制")
+            }
             bos.write(buf, 0, n)
         }
         return bos.toByteArray().toString(StandardCharsets.UTF_8)

@@ -84,12 +84,22 @@ class LegadoHttpTtsServer(
         acceptJob = null
     }
 
-    private fun handleConnection(socket: Socket) {
+    private suspend fun handleConnection(socket: Socket) {
         socket.use { sock ->
             try {
                 sock.soTimeout = 30000
                 val input = BufferedInputStream(sock.getInputStream())
                 val req = readHttpRequest(input) ?: return
+                val originHeader = req.headers["origin"]
+                if (!originHeader.isNullOrBlank()) {
+                    writeResponse(
+                        sock,
+                        403,
+                        "text/plain; charset=utf-8",
+                        "Forbidden: cross-origin request rejected".toByteArray(StandardCharsets.UTF_8)
+                    )
+                    return
+                }
                 val pathOnly = req.target.substringBefore('?')
                 val queryParams = parseFormParams(req.target.substringAfter('?', ""))
 
@@ -135,42 +145,43 @@ class LegadoHttpTtsServer(
                         val preloadedWav = audioPreloader?.lookupCachedWav(resolvedBook, text, settings)
                         val wavBytes = if (preloadedWav != null && preloadedWav.size > 44) {
                             audioPreloader.onParagraphServed(resolvedBook, text, settings)
-                            // 异步推进实时日志与上下文窗口，绝不阻塞音频返回
+                            // 仅轻量更新诊断日志与状态机上下文，跳过 ONNX/LLM 推理，受互斥锁串行保护防止乱序
                             scope.launch {
                                 runCatching {
-                                    coordinator.attributeParagraph(
-                                        bookName = book,
-                                        paragraph = text,
-                                        settings = settings,
-                                        lookaheadParagraph = lookahead,
-                                        recordToLiveLog = true
-                                    )
+                                    synthesisOrderMutex.withLock {
+                                        coordinator.attributeParagraph(
+                                            bookName = book,
+                                            paragraph = text,
+                                            settings = settings,
+                                            lookaheadParagraph = lookahead,
+                                            recordToLiveLog = true,
+                                            skipNeuralInference = true
+                                        )
+                                    }
                                 }
                             }
                             preloadedWav
                         } else {
                             audioPreloader?.onLiveRequestStart()
                             try {
-                                runBlocking {
-                                    synthesisOrderMutex.withLock {
-                                        val decisions = coordinator.attributeParagraph(
-                                            bookName = book,
-                                            paragraph = text,
-                                            settings = settings,
-                                            lookaheadParagraph = lookahead,
-                                            recordToLiveLog = true
-                                        )
-                                        val wavChunks = downstream.synthesizeDecisionsWav(
-                                            decisions = decisions,
-                                            bookKey = resolvedBook,
-                                            speed = speed,
-                                            settings = settings,
-                                            roleRegistry = coordinator.roleRegistry,
-                                            diagnostics = diagnostics,
-                                            originalParagraph = text
-                                        )
-                                        wavChunks.wavBytes
-                                    }
+                                synthesisOrderMutex.withLock {
+                                    val decisions = coordinator.attributeParagraph(
+                                        bookName = book,
+                                        paragraph = text,
+                                        settings = settings,
+                                        lookaheadParagraph = lookahead,
+                                        recordToLiveLog = true
+                                    )
+                                    val wavChunks = downstream.synthesizeDecisionsWav(
+                                        decisions = decisions,
+                                        bookKey = resolvedBook,
+                                        speed = speed,
+                                        settings = settings,
+                                        roleRegistry = coordinator.roleRegistry,
+                                        diagnostics = diagnostics,
+                                        originalParagraph = text
+                                    )
+                                    wavChunks.wavBytes
                                 }
                             } finally {
                                 audioPreloader?.onLiveRequestEnd()
@@ -192,7 +203,7 @@ class LegadoHttpTtsServer(
                         sock,
                         500,
                         "text/plain; charset=utf-8",
-                        "SmartProxy Error: $msg".toByteArray(StandardCharsets.UTF_8)
+                        "SmartProxy Internal Error".toByteArray(StandardCharsets.UTF_8)
                     )
                 }
             }
@@ -299,6 +310,7 @@ class LegadoHttpTtsServer(
     private fun writeResponse(socket: Socket, status: Int, contentType: String, body: ByteArray) {
         val statusText = when (status) {
             200 -> "OK"
+            403 -> "Forbidden"
             404 -> "Not Found"
             else -> "Internal Server Error"
         }
@@ -306,7 +318,6 @@ class LegadoHttpTtsServer(
             append("HTTP/1.1 ").append(status).append(' ').append(statusText).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(body.size).append("\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(StandardCharsets.US_ASCII)
         val out = socket.getOutputStream()

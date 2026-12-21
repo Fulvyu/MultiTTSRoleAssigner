@@ -84,6 +84,8 @@ fun BooksScreen(
     onExportBookZip: (Long) -> Unit,
     onShareBookZip: (Long) -> Unit,
     onDeleteBook: (Long) -> Unit,
+    unreadableLocalBookIds: Set<Long> = emptySet(),
+    onRelinkBookSource: (Long) -> Unit = {},
     // 合并「阅读」书架联动
     legadoState: LegadoBridgeState = LegadoBridgeState(),
     appSettings: AppSettings = AppSettings(),
@@ -375,7 +377,9 @@ fun BooksScreen(
                     BentoBookCard(
                         book = book,
                         isActiveListening = (book.id == activeBookId),
+                        isSourceMissing = book.id in unreadableLocalBookIds,
                         onSetActiveBook = { onSetActiveBook(book.id) },
+                        onRelinkSource = { onRelinkBookSource(book.id) },
                         onClick = { onOpenBook(book.id) },
                         onExport = { onExportBookZip(book.id) },
                         onShare = { onShareBookZip(book.id) },
@@ -413,7 +417,9 @@ fun BooksScreen(
 private fun BentoBookCard(
     book: BookProjectEntity,
     isActiveListening: Boolean,
+    isSourceMissing: Boolean = false,
     onSetActiveBook: () -> Unit,
+    onRelinkSource: () -> Unit = {},
     onClick: () -> Unit,
     onExport: () -> Unit,
     onShare: () -> Unit,
@@ -463,12 +469,20 @@ private fun BentoBookCard(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     val isOnlineLegado = book.legadoBookUrl.isNotBlank() ||
-                        book.format.equals("LEGADO", ignoreCase = true)
+                        book.format.equals("LEGADO", ignoreCase = true) ||
+                        book.format.startsWith("阅读")
                     StatusTagChip(
-                        text = if (isOnlineLegado) "在线" else "离线",
+                        text = if (isOnlineLegado) "阅读" else "离线",
                         containerColor = if (isOnlineLegado) palette.accentSoft else palette.nestedTile,
                         textColor = if (isOnlineLegado) palette.accent else palette.textSecondary
                     )
+                    if (!isOnlineLegado && isSourceMissing) {
+                        StatusTagChip(
+                            text = "原文待关联",
+                            containerColor = palette.amberSoft,
+                            textColor = palette.amber
+                        )
+                    }
                     if (isActiveListening) {
                         StatusTagChip(
                             text = "听书中",
@@ -514,6 +528,36 @@ private fun BentoBookCard(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        if (isSourceMissing && book.legadoBookUrl.isBlank() && !book.format.startsWith("阅读")) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.amberSoft)
+                    .clickable(onClick = onRelinkSource)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "本地原书权限已失效，点此关联原 TXT/EPUB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.amber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "关联原文",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.accent
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         BentoNestedTile(
             modifier = Modifier.fillMaxWidth(),

@@ -1,6 +1,6 @@
 # MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v6.0.0`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.1`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
@@ -21,7 +21,12 @@
 
 4. **全应用统一音色库 & 端侧 GGUF 增强模型支持**
    - 统一音色池直接支持单条音色**真声试听**、一键设为「默认旁白 / 第一人称主角 / 系统提示」、从 MultiTTS `/voices` 同步实时音色以及轻量化语音包直读导入；
-   - 「增强档端侧大模型 (GGUF)」与「疑难判定中心」页面附带可长按选择与点击一键复制的推荐 GGUF 模型下载链接。
+   - 「增强档端侧大模型 (GGUF)」支持 `Qwen3.5-2B` / `Qwen3-4B-Instruct-2507` / `Qwen3.5-4B` 等推荐模型，支持过滤 `<think>` 思考链与剧本预标注。
+
+5. **轻量备份、两级音频预读与安全加固（v8.0）**
+   - **导出/导入备份**：一键导出音色评级与书库全部角色分配为 JSON（自动剥离在线引擎敏感密钥）；导入后若某音色尚未导入 MultiTTS，会在音色名右侧显示灰色 `[未导入Multitts]` 标记，并支持书库定位与「查看原文章节」高亮阅读；
+   - **防卡顿预读**：L1 内存 + L2 磁盘两级 WAV 音频缓存（`>=85%` 模糊命中）、8774 端口 60s 熔断器与前台实时抢占，显著降低听书卡顿；
+   - **安全与并发加固**：`android:allowBackup="false"`、Shizuku Shell 参数严格转义与路径校验、`LegadoHttpTtsServer` 协程化与来源校验、`LlmRefiner` 拒绝公网明文 HTTP、导入与音频读取大小上限保护。
 
 ---
 
@@ -44,4 +49,4 @@ python tools/download_bert_ner.py
 .\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-输出 Release APK 位于 `release\MultiTTS听书助手-v6.0.0.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版 `v5.0` 配角助手）。
+输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.1.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。

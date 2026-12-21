@@ -1,7 +1,7 @@
 # MultiTTS 听书助手（MultiTTSRoleAssigner）v7.1.0 → v7.3.0 开发与对话归档
 
 - **归档日期**：2026-12-19
-- **项目路径**：`D:\Tools\Multitts\MultiTTSRoleAssigner`
+- **项目目录**：`MultiTTSRoleAssigner`
 - **版本演进**：`v6.2.0` → `v7.1.0` → `v7.2.0` → `v7.3.0` (`versionCode = 12`)
 
 ---
@@ -65,5 +65,5 @@
 - **构建命令**：`.\build-apk.ps1 -BuildType Release`（离线模式 `--offline`，含单元测试 `:app:testDebugUnitTest` + R8 混淆压缩 `:app:assembleRelease`）
 - **结果**：`BUILD SUCCESSFUL`（全部单元测试通过）
 - **产物路径**：
-  - `D:\Tools\Multitts\MultiTTSRoleAssigner\release\MultiTTS听书助手-v7.3.0.apk`（117.43 MB）
-  - `D:\Tools\Multitts\MultiTTSRoleAssigner\release\MultiTTS听书助手-latest.apk`
+  - `release/MultiTTS听书助手-v7.3.0.apk`（117.43 MB）
+  - `release/MultiTTS听书助手-latest.apk`

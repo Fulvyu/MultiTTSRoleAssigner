@@ -86,7 +86,9 @@ fun MoreHubScreen(
     onOpenAdvanced: () -> Unit,
     onOpenAssignerSettings: () -> Unit,
     onUpdateScanThreadCount: (Int) -> Unit = {},
-    onClearAllVoices: () -> Unit = {}
+    onClearAllVoices: () -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalBentoPalette.current
@@ -115,6 +117,42 @@ fun MoreHubScreen(
             fontWeight = FontWeight.Bold,
             color = palette.textPrimary
         )
+
+        // 全量轻量 JSON 备份与智能合并恢复
+        BentoCard {
+            Text(
+                text = "数据备份与恢复",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = palette.textPrimary
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "导出音色库 S/A/B/C/D 评级、语速/音调/音量调音、全书库角色分配、黑名单与纠错学习记录（轻量 JSON，不含正文）。换机导入时未装语音将自动标为 [未导入Multitts]。",
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onExportBackup,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("导出备份", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+                OutlinedButton(
+                    onClick = onImportBackup,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("导入备份", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
+        }
 
         val enabledReadingRules = remember(readingRules) { readingRules.count { it.activate } }
         val totalSoundEffects = userSoundEffects.size + packAudioAssets.size
@@ -219,8 +257,8 @@ fun MoreHubScreen(
             Text(
                 text = when (currentPreload) {
                     0 -> "已关闭音频预加载（仅实时合成当前句，内存占用最低）"
-                    1 -> "提前预加载当前章剩余段落（纯内存缓冲，实时听书优先抢占）"
-                    else -> "提前预加载当前章 + 后续 ${currentPreload - 1} 章（共 $currentPreload 章，纯内存缓冲，实时听书优先抢占）"
+                    1 -> "提前预加载当前章剩余段落（热内存+本地磁盘二级缓存，实时听书优先抢占）"
+                    else -> "提前预加载当前章 + 后续 ${currentPreload - 1} 章（共 $currentPreload 章，热内存+最高250MB磁盘二级缓存，换书/调音自动清理）"
                 },
                 fontSize = 12.sp,
                 color = palette.textSecondary
@@ -489,7 +527,7 @@ fun LocalLlmSubScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("导入本地 .gguf 模型（建议 0.5B~1.5B Q4）")
+                    Text("导入本地 .gguf 模型（支持 0.5B~4B，推荐 Qwen3.5-2B/4B）")
                 }
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(

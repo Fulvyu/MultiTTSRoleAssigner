@@ -141,6 +141,7 @@ class ProxyBridgeSync(
                         VoiceSourceScope.ONLINE_ONLY -> isOnline
                     }
                     scopeAllowed &&
+                        !v.isMissingInMultiTts &&
                         v.engineCode in enabledEngineCodes &&
                         v.isEnabled &&
                         !v.isBlacklisted &&
@@ -265,6 +266,16 @@ class ProxyBridgeSync(
             )
         }
         roleRegistry.replaceBookRoles(book.title, entries)
+    }
+
+    /** 全量刷新所有书库工程至 RoleRegistry（用于备份恢复后的即时生效）。 */
+    suspend fun syncAllBooksToRegistry() = withContext(Dispatchers.IO) {
+        val books = db.bookDao().getAll()
+        booksSnapshot = books
+        for (book in books) {
+            initiallySyncedBookIds.add(book.id)
+            syncBookToRegistry(book.id)
+        }
     }
 
     /**

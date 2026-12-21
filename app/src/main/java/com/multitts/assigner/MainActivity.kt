@@ -138,6 +138,10 @@ class MainActivity : ComponentActivity() {
                 val failedAuditionPrompt by proxyViewModel.failedAuditionPrompt.collectAsState()
                 val userSoundEffects by proxyViewModel.userSoundEffects.collectAsState()
                 val packAudioAssets by proxyViewModel.packAudioAssets.collectAsState()
+                val roleChapterPreview by viewModel.roleChapterPreview.collectAsState()
+                val unreadableLocalBookIds by viewModel.unreadableLocalBookIds.collectAsState()
+                val backupImportSummary by viewModel.backupImportSummary.collectAsState()
+                val currentBookScriptStats by viewModel.currentBookScriptStats.collectAsState()
                 val pendingNewVoiceCount = remember(voices) { voices.count { it.isPendingReview } }
 
                 val activeBookId = remember(books, proxySettings.activeBookId) {
@@ -152,6 +156,9 @@ class MainActivity : ComponentActivity() {
                 var pendingIncrementalBookId by remember { mutableStateOf<Long?>(null) }
                 var pendingScanChoice by remember { mutableStateOf<Pair<Uri, Long?>?>(null) }
                 var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
+                var pendingBackupJson by remember { mutableStateOf<String?>(null) }
+                var pendingBookScriptJson by remember { mutableStateOf<String?>(null) }
+                var pendingBookScriptImportBookId by remember { mutableStateOf<Long?>(null) }
 
                 LaunchedEffect(Unit) {
                     viewModel.refreshShizukuStatus()
@@ -239,6 +246,62 @@ class MainActivity : ComponentActivity() {
                         }.onSuccess {
                             snackbarHostState.tryShow(this, "已导出 MultiTTS 配置包")
                         }
+                    }
+                }
+
+                // 导出 / 导入全量轻量 JSON 备份
+                val exportBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { uri ->
+                    val raw = pendingBackupJson
+                    pendingBackupJson = null
+                    if (uri != null && raw != null) {
+                        runCatching {
+                            contentResolver.openOutputStream(uri)?.use {
+                                it.write(raw.toByteArray(Charsets.UTF_8))
+                            }
+                        }.onSuccess {
+                            snackbarHostState.tryShow(this, "已导出全量配置备份 JSON")
+                        }.onFailure { err ->
+                            snackbarHostState.tryShow(this, "写出备份失败：${err.message}")
+                        }
+                    }
+                }
+
+                val importBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importBackupFromUri(uri)
+                    }
+                }
+
+                // 导出 / 导入单本书籍的离线预标注剧本 JSON
+                val exportBookScriptLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { uri ->
+                    val raw = pendingBookScriptJson
+                    pendingBookScriptJson = null
+                    if (uri != null && raw != null) {
+                        runCatching {
+                            contentResolver.openOutputStream(uri)?.use {
+                                it.write(raw.toByteArray(Charsets.UTF_8))
+                            }
+                        }.onSuccess {
+                            snackbarHostState.tryShow(this, "已导出本书剧本 JSON")
+                        }.onFailure { err ->
+                            snackbarHostState.tryShow(this, "导出剧本失败：${err.message}")
+                        }
+                    }
+                }
+
+                val importBookScriptLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    val bookId = pendingBookScriptImportBookId
+                    pendingBookScriptImportBookId = null
+                    if (uri != null && bookId != null) {
+                        viewModel.importBookScriptFromUri(bookId, uri, overwriteExisting = true)
                     }
                 }
 
@@ -343,6 +406,31 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onMergeRoleInto = { src, tgt ->
                                     viewModel.mergeRoleInto(src, tgt)
+                                },
+                                isLocalSourceReadable = activeBook.id !in unreadableLocalBookIds,
+                                roleChapterPreview = roleChapterPreview,
+                                onViewRoleChapter = { role ->
+                                    viewModel.openRoleChapterPreview(activeBook.id, role)
+                                },
+                                onDismissRoleChapterPreview = {
+                                    viewModel.dismissRoleChapterPreview()
+                                },
+                                bookScriptStats = currentBookScriptStats,
+                                onStartBookScriptPreannotate = { options ->
+                                    viewModel.startBookScriptPreannotate(activeBook.id, options)
+                                },
+                                onExportBookScript = {
+                                    viewModel.prepareBookScriptExportJson(activeBook.id) { suggestedName, rawJson ->
+                                        pendingBookScriptJson = rawJson
+                                        exportBookScriptLauncher.launch(suggestedName)
+                                    }
+                                },
+                                onImportBookScript = {
+                                    pendingBookScriptImportBookId = activeBook.id
+                                    importBookScriptLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                },
+                                onClearBookScript = {
+                                    viewModel.clearCurrentBookScript(activeBook.id)
                                 }
                             )
                         }
@@ -449,6 +537,13 @@ class MainActivity : ComponentActivity() {
                                         onExportBookZip = { id -> launchExportZip(id) },
                                         onShareBookZip = { id -> launchShareZip(id) },
                                         onDeleteBook = { id -> viewModel.deleteBook(id) },
+                                        unreadableLocalBookIds = unreadableLocalBookIds,
+                                        onRelinkBookSource = { id ->
+                                            pendingRelinkBookId = id
+                                            relinkBookSourceLauncher.launch(
+                                                arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
+                                            )
+                                        },
                                         legadoState = legadoState,
                                         appSettings = settings,
                                         onRefreshLegado = { viewModel.refreshLegadoBookshelf() },
@@ -587,6 +682,12 @@ class MainActivity : ComponentActivity() {
                                                 globalPitch = proxySettings.globalVoicePitch,
                                                 globalVolume = proxySettings.globalVoiceVolume
                                             )
+                                        },
+                                        onReconcileMultiTtsVoices = {
+                                            viewModel.reconcileMultiTtsVoices()
+                                        },
+                                        onDeleteMissingVoices = {
+                                            viewModel.deleteMissingMultiTtsVoices()
                                         }
                                     )
 
@@ -606,7 +707,16 @@ class MainActivity : ComponentActivity() {
                                         onOpenAdvanced = { subPage = ProxySubPage.ADVANCED },
                                         onOpenAssignerSettings = { subPage = ProxySubPage.ASSIGNER_SETTINGS },
                                         onUpdateScanThreadCount = { count -> viewModel.setScanThreadCount(count) },
-                                        onClearAllVoices = { viewModel.clearAllVoices() }
+                                        onClearAllVoices = { viewModel.clearAllVoices() },
+                                        onExportBackup = {
+                                            viewModel.prepareBackupJson { suggestedName, jsonStr ->
+                                                pendingBackupJson = jsonStr
+                                                exportBackupLauncher.launch(suggestedName)
+                                            }
+                                        },
+                                        onImportBackup = {
+                                            importBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                                        }
                                     )
                                 }
                             }
@@ -621,6 +731,41 @@ class MainActivity : ComponentActivity() {
                         scanProgress = activeScanProgress,
                         onMinimizeToBackground = { viewModel.minimizeScanToBackground() },
                         onStopScan = { viewModel.stopBookScan() }
+                    )
+                }
+
+                // 全量备份导入结果摘要弹窗
+                backupImportSummary?.let { summary ->
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissBackupImportSummary() },
+                        containerColor = palette.card,
+                        shape = RoundedCornerShape(24.dp),
+                        title = { Text("备份恢复完成", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("· 恢复音色配置：${summary.restoredVoicesCount} 个（含 S/A/B/C/D 评级与调音）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                                if (summary.missingInMultiTtsCount > 0) {
+                                    Text("· 未装入 MultiTTS：${summary.missingInMultiTtsCount} 个（已在音色库标注 [未导入Multitts] 并跳过自动配音）", style = MaterialTheme.typography.bodySmall, color = palette.amber)
+                                }
+                                Text("· 智能合并书库：${summary.restoredBooksCount} 本书、共 ${summary.restoredRolesCount} 个角色", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                                if (summary.reboundLegadoBooksCount > 0) {
+                                    Text("· 自动重绑阅读书架：${summary.reboundLegadoBooksCount} 本", style = MaterialTheme.typography.bodySmall, color = palette.statusGreen)
+                                }
+                                if (summary.localBooksNeedingRelink.isNotEmpty()) {
+                                    Text(
+                                        "· 待关联本地原书 (${summary.localBooksNeedingRelink.size} 本)：${summary.localBooksNeedingRelink.joinToString("、")}\n请在书库卡片或角色页点击「关联原文」补选原 TXT/EPUB。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.amber
+                                    )
+                                }
+                                Text("· 同步黑名单 ${summary.mergedBlacklistCount} 条 · 纠错记录 ${summary.mergedCorrectionsCount} 条", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { viewModel.dismissBackupImportSummary() }) {
+                                Text("知道了", color = palette.accent, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     )
                 }
 
@@ -731,7 +876,7 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> intent.data
             else -> null
         }
-        if (uri != null) {
+        if (uri != null && uri.scheme.equals("content", ignoreCase = true)) {
             proxyViewModel.importRolesZip(uri)
         }
     }

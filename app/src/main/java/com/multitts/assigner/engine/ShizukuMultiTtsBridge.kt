@@ -206,18 +206,19 @@ object ShizukuMultiTtsBridge {
         var scannedCount = 0
 
         if (activeRoot != null) {
-            val findCmd = "find '$activeRoot' -maxdepth 5 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' -o -name 'engines.yaml' \\) 2>/dev/null"
+            val safeRoot = shellQuote(activeRoot)
+            val findCmd = "find $safeRoot -maxdepth 5 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' -o -name 'engines.yaml' \\) 2>/dev/null"
             val (rc, out) = execPrivilegedShell(findCmd)
             if (rc == 0 && out.isNotBlank()) {
                 val allPaths = out.lineSequence()
                     .map { it.trim() }
-                    .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) }
+                    .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) && isSafeSubpath(it, activeRoot) }
                     .toList()
 
                 // 先读根目录 engines.yaml（如果存在，用于记录 MultiTTS 引擎管理的正式声明）
                 val rootEnginesPath = allPaths.firstOrNull { it == "$activeRoot/engines.yaml" }
                 if (rootEnginesPath != null) {
-                    val rootEngText = execPrivilegedShell("cat '$rootEnginesPath'").second
+                    val rootEngText = execPrivilegedShell("cat ${shellQuote(rootEnginesPath)}").second
                     if (rootEngText.isNotBlank()) {
                         scannedCount++
                         val decls = runCatching {
@@ -237,9 +238,9 @@ object ShizukuMultiTtsBridge {
                 for ((_, groupPaths) in byParent) {
                     val cfgPath = groupPaths.firstOrNull { it.endsWith("/config.yaml") } ?: continue
                     val engPath = groupPaths.firstOrNull { it.endsWith("/engines.yaml") }
-                    val cfgText = execPrivilegedShell("cat '$cfgPath'").second
+                    val cfgText = execPrivilegedShell("cat ${shellQuote(cfgPath)}").second
                     if (cfgText.isBlank()) continue
-                    val engText = engPath?.let { execPrivilegedShell("cat '$it'").second }
+                    val engText = engPath?.let { execPrivilegedShell("cat ${shellQuote(it)}").second }
                     scannedCount++
                     val pack = runCatching {
                         VoicePackImporter.parseYamlPairRich(engText, cfgText)
@@ -261,7 +262,7 @@ object ShizukuMultiTtsBridge {
                 // Step 2: voice_pool.yaml 仅作为次级展示名/描述补全字典，绝不作为主名单覆盖 config.yaml 或活体数据库
                 val poolPaths = allPaths.filter { it.endsWith("/voice_pool.yaml") || it == "$activeRoot/voice_pool.yaml" }
                 for (p in poolPaths) {
-                    val content = execPrivilegedShell("cat '$p'").second
+                    val content = execPrivilegedShell("cat ${shellQuote(p)}").second
                     if (content.isBlank()) continue
                     scannedCount++
                     val pack = runCatching {
@@ -569,11 +570,17 @@ object ShizukuMultiTtsBridge {
 
     /** 直接绑定原版 org.nobody.multitts 的 TextToSpeechService，获取其 AppDatabase 实时活跃音色表 */
     private suspend fun queryLiveMultiTtsVoices(context: Context): List<LiveTtsVoiceSnapshot> {
+        return queryLiveMultiTtsVoicesWithStatus(context).second
+    }
+
+    private suspend fun queryLiveMultiTtsVoicesWithStatus(
+        context: Context
+    ): Pair<Boolean, List<LiveTtsVoiceSnapshot>> {
         val installed = runCatching {
             context.packageManager.getPackageInfo("org.nobody.multitts", 0)
             true
         }.getOrDefault(false)
-        if (!installed) return emptyList()
+        if (!installed) return false to emptyList()
 
         val ready = CompletableDeferred<Boolean>()
         var tts: TextToSpeech? = null
@@ -584,9 +591,9 @@ object ShizukuMultiTtsBridge {
                 "org.nobody.multitts"
             )
             val ok = withTimeoutOrNull(6000L) { ready.await() } == true
-            if (!ok) return emptyList()
+            if (!ok) return false to emptyList()
             val rawVoices = runCatching { tts.voices }.getOrNull().orEmpty()
-            rawVoices.map { v ->
+            true to rawVoices.map { v ->
                 LiveTtsVoiceSnapshot(
                     name = v.name.orEmpty(),
                     isNetworkRequired = v.isNetworkConnectionRequired,
@@ -594,10 +601,76 @@ object ShizukuMultiTtsBridge {
                 )
             }
         } catch (_: Throwable) {
-            emptyList()
+            false to emptyList()
         } finally {
             runCatching { tts?.shutdown() }
         }
+    }
+
+    /**
+     * 轻量检测原版 MultiTTS 当前真正存在的音色 ID 集合（优先活体 TTSService，其次 Shizuku/Root 磁盘）。
+     * 若既无法绑定 MultiTTS 又无法直读磁盘（如未安装或无权限），返回 null 以避免误标已有音色。
+     */
+    suspend fun queryInstalledMultiTtsVoiceIds(context: Context): Set<String>? = withContext(Dispatchers.IO) {
+        val (boundOk, liveSnapshots) = queryLiveMultiTtsVoicesWithStatus(context)
+        if (boundOk && liveSnapshots.isNotEmpty()) {
+            val filtered = LinkedHashSet<String>()
+            for (lv in liveSnapshots) {
+                val rawName = lv.name.trim()
+                if (rawName.isBlank() || isVirtualMultiTtsVoice(rawName)) continue
+                val enginePrefix = rawName.substringBefore('_', "")
+                if (enginePrefix.equals("audios", ignoreCase = true) ||
+                    enginePrefix.equals("audio", ignoreCase = true) ||
+                    enginePrefix.equals("sfx", ignoreCase = true) ||
+                    enginePrefix.equals("sound", ignoreCase = true) ||
+                    enginePrefix.equals("sounds", ignoreCase = true) ||
+                    enginePrefix.equals("effects", ignoreCase = true)
+                ) continue
+                val parsedFeatures = parseMultiTtsVoiceFeatures(lv.features, rawName)
+                if (parsedFeatures.isAudioEffect) continue
+                val extractedName = parsedFeatures.displayName?.takeIf { it.isNotBlank() && !isOpaqueInternalId(it) }
+                if (isOpaqueInternalId(rawName) && extractedName == null) continue
+                filtered.add(rawName)
+            }
+            return@withContext filtered
+        }
+
+        val status = inspectStatus(context)
+        val activeRoot = if (status.canDirectRead) findActiveMultiTtsRoot() else null
+        if (activeRoot != null) {
+            val safeRoot = shellQuote(activeRoot)
+            val findCmd = "find $safeRoot -maxdepth 5 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' \\) 2>/dev/null"
+            val (rc, out) = execPrivilegedShell(findCmd)
+            if (rc == 0 && out.isNotBlank()) {
+                val ids = LinkedHashSet<String>()
+                var scannedFiles = 0
+                val allPaths = out.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) && isSafeSubpath(it, activeRoot) }
+                    .toList()
+                for (path in allPaths) {
+                    val content = execPrivilegedShell("cat ${shellQuote(path)}").second
+                    if (content.isBlank()) continue
+                    scannedFiles++
+                    val pack = runCatching {
+                        if (path.endsWith("voice_pool.yaml")) {
+                            VoicePackImporter.parseVoicePoolYamlRich(content)
+                        } else {
+                            VoicePackImporter.parseYamlPairRich(null, content)
+                        }
+                    }.getOrNull() ?: continue
+                    for (v in pack.voices) {
+                        if (!v.engineCode.equals("audios", ignoreCase = true)) {
+                            ids.add(v.id)
+                        }
+                    }
+                }
+                if (scannedFiles > 0) {
+                    return@withContext ids
+                }
+            }
+        }
+        null
     }
 
     /**
@@ -619,7 +692,7 @@ object ShizukuMultiTtsBridge {
         val activeRoot = findActiveMultiTtsRoot()
             ?: return@withContext false to "未找到 MultiTTS 数据目录"
 
-        val findCmd = "find '$activeRoot' -maxdepth 4 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' \\) 2>/dev/null"
+        val findCmd = "find ${shellQuote(activeRoot)} -maxdepth 4 -type f \\( -name 'voice_pool.yaml' -o -name 'config.yaml' \\) 2>/dev/null"
         val (rc, out) = execPrivilegedShell(findCmd)
         if (rc != 0 || out.isBlank()) {
             return@withContext false to "未扫描到 MultiTTS 配置文件"
@@ -627,9 +700,9 @@ object ShizukuMultiTtsBridge {
 
         val candidatePaths = out.lineSequence()
             .map { it.trim() }
-            .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) }
+            .filter { it.isNotEmpty() && !isExcludedMultiTtsPath(it) && isSafeSubpath(it, activeRoot) }
             .toMutableList()
-        if (sourceHintPath.startsWith("/") && sourceHintPath !in candidatePaths) {
+        if (isSafeSubpath(sourceHintPath, activeRoot) && sourceHintPath !in candidatePaths) {
             candidatePaths.add(0, sourceHintPath)
         }
 
@@ -637,7 +710,7 @@ object ShizukuMultiTtsBridge {
         val engineDirsToCheck = LinkedHashSet<String>()
 
         for (path in candidatePaths) {
-            val content = execPrivilegedShell("cat '$path'").second
+            val content = execPrivilegedShell("cat ${shellQuote(path)}").second
             if (content.isBlank()) continue
             val isPool = path.endsWith("voice_pool.yaml")
             val updated = if (isPool) {
@@ -656,14 +729,16 @@ object ShizukuMultiTtsBridge {
             }
         }
 
-        // 清理同目录下独立命名的模型文件（如 qingyan.bin / qingyan.onnx / qingyan.pt）
+        // 清理同目录下独立命名的模型文件（严格白名单校验 speakerCode 与子路径，防止注入与通配符误删）
         val safeCode = speakerCode.trim()
-        if (safeCode.isNotEmpty() && !safeCode.contains('/') && !safeCode.contains('\'')) {
+        if (isSafeSpeakerCodeForDeletion(safeCode)) {
             for (dir in engineDirsToCheck) {
-                if (dir.isBlank()) continue
+                if (!isSafeSubpath(dir, activeRoot)) continue
+                val baseQuoted = shellQuote("$dir/$safeCode")
                 execPrivilegedShell(
                     "for ext in bin onnx pt wav mp3; do " +
-                        "if [ -f '$dir/$safeCode.'\$ext ]; then rm -f '$dir/$safeCode.'\$ext; fi; " +
+                        "f=$baseQuoted.\$ext; " +
+                        "if [ -f \"\$f\" ]; then rm -f \"\$f\"; fi; " +
                         "done"
                 )
             }
@@ -831,9 +906,30 @@ object ShizukuMultiTtsBridge {
 
     private fun findActiveMultiTtsRoot(): String? {
         return MULTITTS_CANDIDATE_DIRS.firstOrNull { dir ->
-            val check = execPrivilegedShell("test -d '$dir' && echo OK")
+            val check = execPrivilegedShell("test -d ${shellQuote(dir)} && echo OK")
             check.first == 0 && check.second.contains("OK")
         }
+    }
+
+    private val SAFE_SPEAKER_CODE_REGEX = Regex("^[A-Za-z0-9._-]{1,128}$")
+
+    internal fun shellQuote(arg: String): String {
+        return "'${arg.replace("'", "'\\''")}'"
+    }
+
+    internal fun isSafeSubpath(path: String, rootDir: String): Boolean {
+        val clean = path.trim()
+        val cleanRoot = rootDir.trimEnd('/')
+        if (clean.isEmpty() || cleanRoot.isEmpty()) return false
+        if (clean.contains('\u0000') || clean.contains('\n') || clean.contains('\r')) return false
+        if (clean.split('/').any { it == ".." }) return false
+        return clean == cleanRoot || clean.startsWith("$cleanRoot/")
+    }
+
+    internal fun isSafeSpeakerCodeForDeletion(code: String): Boolean {
+        val trimmed = code.trim()
+        if (!SAFE_SPEAKER_CODE_REGEX.matches(trimmed)) return false
+        return !trimmed.contains("..")
     }
 
     private fun writeTextWithBackup(targetPath: String, content: String): Boolean {
@@ -842,8 +938,9 @@ object ShizukuMultiTtsBridge {
             android.util.Base64.NO_WRAP
         )
         // 为避免超长参数触发 ARG_MAX，采用标准输入喂给 base64 -d
-        val safePath = targetPath.replace("'", "'\\''")
-        val cmd = "if [ -f '$safePath' ]; then cp '$safePath' '${safePath}.bak'; fi && base64 -d > '$safePath'"
+        val quotedTarget = shellQuote(targetPath)
+        val quotedBackup = shellQuote("${targetPath}.bak")
+        val cmd = "if [ -f $quotedTarget ]; then cp $quotedTarget $quotedBackup; fi && base64 -d > $quotedTarget"
         val (rc, _) = execPrivilegedShellWithStdin(cmd, b64)
         return rc == 0
     }

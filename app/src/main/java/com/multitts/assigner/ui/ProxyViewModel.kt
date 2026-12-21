@@ -16,6 +16,7 @@ import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
 import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
+import com.multitts.assigner.proxy.bridge.AudioPreloadStats
 import com.multitts.assigner.proxy.bridge.AuditionPlayer
 import com.multitts.assigner.proxy.bridge.DownstreamProbeResult
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
@@ -89,6 +90,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<ProxySettings> = app.proxySettingsStore.settingsFlow
     val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
     val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
+    val preloadStats: StateFlow<AudioPreloadStats> = app.chapterAudioPreloader.stats
     val soundRuleStats: StateFlow<SoundAndRuleStats> = app.soundAndRuleRepository.stats
     val customReadingRules: StateFlow<List<CustomReadingRule>> = app.soundAndRuleRepository.customRules
     val readingRules: StateFlow<List<EditableReadingRule>> = app.soundAndRuleRepository.readingRules
@@ -903,6 +905,12 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 newVoiceName = chosenVoice?.speakerName ?: targetSpeakerName,
                 newVoiceId = chosenVoice?.effectiveVoiceKey() ?: logItem.assignedVoiceId
             )
+            app.bookScriptStore.updateSingleEntry(
+                bookTitle = logItem.bookName,
+                utteranceText = logItem.utteranceText,
+                newSpeaker = targetSpeakerName,
+                segmentType = if (logItem.segmentType == com.multitts.assigner.proxy.compat.SegmentType.THOUGHT) "THOUGHT" else "DIALOGUE"
+            )
             // 纠错即联动失效后续预加载缓存，防止一步错引起后续连续串音
             app.chapterPreloader.clearCache()
             app.chapterAudioPreloader.invalidateCache()
@@ -1391,16 +1399,34 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         val RECOMMENDED_GGUF_MODELS = listOf(
             RecommendedGgufModel(
-                title = "Qwen2.5-0.5B-Instruct Q4_K_M",
-                spec = "~398MB，8GB 内存首选",
-                officialUrl = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                mirrorUrl = "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+                title = "Qwen3.5-2B Q4_K_M",
+                spec = "~1.3GB，12GB+ 内存推荐，新一代高性价比底座",
+                officialUrl = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+                mirrorUrl = "https://hf-mirror.com/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf"
+            ),
+            RecommendedGgufModel(
+                title = "Qwen3-4B-Instruct-2507 Q4_K_M",
+                spec = "~2.5GB，非思考高速指令版（无<think>延迟，适合预标注）",
+                officialUrl = "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+                mirrorUrl = "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+            ),
+            RecommendedGgufModel(
+                title = "Qwen3.5-4B Q4_K_M",
+                spec = "~2.7GB，大内存设备推荐，适合离线剧本预标注",
+                officialUrl = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+                mirrorUrl = "https://hf-mirror.com/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
             ),
             RecommendedGgufModel(
                 title = "Qwen2.5-1.5B-Instruct Q4_K_M",
-                spec = "~986MB，12GB+ 内存更精准",
+                spec = "~986MB，12GB 内存流畅均衡",
                 officialUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
                 mirrorUrl = "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            ),
+            RecommendedGgufModel(
+                title = "Qwen2.5-0.5B-Instruct Q4_K_M",
+                spec = "~398MB，8GB 内存轻量快速",
+                officialUrl = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                mirrorUrl = "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
             )
         )
     }
