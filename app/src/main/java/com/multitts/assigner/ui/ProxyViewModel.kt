@@ -784,14 +784,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             emptyList()
         }
-        val femaleRole = explicitRoles.firstOrNull { it.gender == com.multitts.assigner.data.model.Gender.FEMALE }?.name ?: "刘小雨"
-        val maleRole = explicitRoles.firstOrNull { it.gender == com.multitts.assigner.data.model.Gender.MALE }?.name ?: "杨间"
+        val femaleRole = explicitRoles.firstOrNull { it.gender == com.multitts.assigner.data.model.Gender.FEMALE }?.name ?: "苏晴"
+        val maleRole = explicitRoles.firstOrNull { it.gender == com.multitts.assigner.data.model.Gender.MALE }?.name ?: "林深"
 
         val sample = """
-            $femaleRole 调来了档案，秀眉微皱。
-            “档案显示这里的情况比预想更复杂，你那边有什么办法吗？”
-            “先核对触发条件和行为规律，保持警戒。”${maleRole}道。
-            “明白，我们分头行动。”
+            $femaleRole 翻开调查记录，眉头微微皱起。
+            “记录显示现场的时间线有几处对不上，你那边查到什么线索了吗？”
+            “先把出入名单和监控节点核对一遍，保持联络。”${maleRole}道。
+            “明白，我们分头排查。”
         """.trimIndent()
         auditionCustomNovel(sample, markVerifiedOnSuccess = true, bookTitleOverride = activeBook?.title)
     }

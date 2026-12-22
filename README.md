@@ -1,6 +1,6 @@
 # MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.2`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.3`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
@@ -33,6 +33,9 @@
    - **模型管理与状态检测 + 首页状态栏**：实时显示各模型驻留与 Native 内存占用、支持「暂停模型（锁定防重载）」「卸载内存（展示释放前后对比）」「移除模型文件」三动作及「一键实测推理」；
    - **按需保活与后台零唤醒**：前台生命周期驱动 UI 刷新（切后台/熄屏零轮询），关闭 ONNX 线程自旋，仅在真实听书期间动态续期防休眠锁，连续 5 分钟无请求自动停止预读、卸载模型并解绑下游 MultiTTS。
 
+7. **后台运行稳定性优化（v8.0.3）**
+   - 修复端侧本地模型在后台持续执行任务期间意外停止运行的问题，优化长任务生命周期管理与异常恢复表现，提升后台推理稳定性。
+
 ---
 
 ## 本地开发与构建
@@ -54,4 +57,4 @@ python tools/download_bert_ner.py
 .\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.2.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。
+输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.3.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。

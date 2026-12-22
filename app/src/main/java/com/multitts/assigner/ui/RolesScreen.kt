@@ -1,5 +1,11 @@
 package com.multitts.assigner.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,6 +73,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,7 +85,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1002,6 +1013,20 @@ fun RolesScreen(
     }
 
     if (showScriptPreannotateDialog) {
+        val dialogContext = LocalContext.current
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var batteryOptIgnored by remember {
+            mutableStateOf(isBatteryOptIgnoredInRoles(dialogContext))
+        }
+        DisposableEffect(lifecycleOwner, dialogContext) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    batteryOptIgnored = isBatteryOptIgnoredInRoles(dialogContext)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
         var selectedRange by remember {
             mutableStateOf(com.multitts.assigner.engine.ScriptPreannotateRange.REMAINING_CHAPTERS)
         }
@@ -1020,10 +1045,44 @@ fun RolesScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "使用本地大模型在空闲/后台低优先级提前完成对白与心理归属，听书实时命中 0ms 零延迟且可直接导/入标准 JSON 剧本。",
+                        "使用本地大模型在后台提前完成对白与心理归属，听书实时命中 0ms 零延迟且可直接导/入标准 JSON 剧本。",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )
+                    if (!batteryOptIgnored) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.amber.copy(alpha = 0.12f),
+                            border = BorderStroke(0.8.dp, palette.amber.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "未关闭电池优化，长时间后台运行可能被系统暂停",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { requestIgnoreBatteryOptInRoles(dialogContext) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "去设置",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent
+                                    )
+                                }
+                            }
+                        }
+                    }
                     BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
                         Column(
                             modifier = Modifier.padding(10.dp),
@@ -1775,5 +1834,27 @@ private fun buildHighlightedChapterText(
             append(text.substring(bestIdx, bestIdx + bestLen))
         }
         pos = bestIdx + bestLen
+    }
+}
+
+private fun isBatteryOptIgnoredInRoles(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun requestIgnoreBatteryOptInRoles(context: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching {
+        context.startActivity(direct)
+    }.onFailure {
+        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallback) }
     }
 }

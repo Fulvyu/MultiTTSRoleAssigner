@@ -21,6 +21,7 @@ import com.multitts.assigner.proxy.inference.BatchDialogueQuery
 import com.multitts.assigner.proxy.inference.LocalLlmBackend
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -93,145 +94,224 @@ class BookScriptPreannotator(
         legadoConfig: LegadoConfig,
         options: ScriptPreannotateOptions = ScriptPreannotateOptions(),
         isCancelled: () -> Boolean = { false },
+        onHeartbeat: () -> Unit = {},
         onProgress: (ScanProgress) -> Unit = {}
     ): Result<ScriptPreannotateSummary> = withContext(Dispatchers.IO) {
-        var tempParagraphFile: File? = null
-        try {
-            val book = db.bookDao().getById(bookId)
-                ?: return@withContext Result.failure(IllegalArgumentException("未找到指定书籍"))
-            val safeBook = bookGroupResolver(book.title).trim().ifEmpty { book.title }
+        modelLifecycleManager.withActiveLongTask("离线剧本预标注") {
+            var tempParagraphFile: File? = null
+            try {
+                val book = db.bookDao().getById(bookId)
+                    ?: return@withActiveLongTask Result.failure(IllegalArgumentException("未找到指定书籍"))
+                val safeBook = bookGroupResolver(book.title).trim().ifEmpty { book.title }
 
-            onProgress(
-                ScanProgress(
-                    stage = "准备离线剧本预标注",
-                    progress = 0.02f,
-                    detail = "正在校验本地推理模型...",
-                    canStopEarly = true
-                )
-            )
-
-            if (modelLifecycleManager.isModelPaused()) {
-                return@withContext Result.failure(
-                    IllegalStateException("端侧模型已手动暂停，请先在首页或「更多 -> 端侧大模型」点击恢复后再试")
-                )
-            }
-            val backend = modelLifecycleManager.acquireLocalLlmOrNull(
-                settings = settings,
-                allowCoResideWithOnnx = false
-            ) ?: return@withContext Result.failure(
-                IllegalStateException("未配置可用本地 LLM，请先在「更多 -> 端侧大模型」导入 Qwen3.5-2B/4B .gguf")
-            )
-            if (!backend.probeReady()) {
-                val reason = backend.lastLoadError()?.takeIf { it.isNotBlank() }
-                    ?: "请检查已导入的 .gguf 模型文件或本地 llama-server"
-                return@withContext Result.failure(
-                    IllegalStateException("本地模型未就绪：$reason")
-                )
-            }
-            val modelLabel = File(settings.ggufModelPath).name.ifBlank { "LocalLLM" }
-
-            // 加载待标注章节来源（Legado 阅读书源优先，或本地 TXT/EPUB）
-            val extractionResult = prepareChapterSources(book, legadoConfig, options, onProgress)
-            tempParagraphFile = extractionResult.second
-            val chapters = extractionResult.first
-            if (chapters.isEmpty()) {
-                return@withContext Result.failure(
-                    IllegalStateException("未获取到可预标注的章节，请检查原书权限或 Legado 连接")
-                )
-            }
-
-            // 创建完全隔离的预标注状态机，保证听书进行时不窜线
-            val isolatedSm = DialogueStateMachine(stateMachineModelData, roleRegistry).apply {
-                commonBigrams = this@BookScriptPreannotator.commonBigrams
-                learningEngine = this@BookScriptPreannotator.learningEngine
-            }
-
-            val alreadyAnnotated = if (options.skipAlreadyAnnotated && !options.overwriteExisting) {
-                bookScriptStore.getAnnotatedChapters(safeBook)
-            } else {
-                emptySet()
-            }
-
-            var processedChapters = 0
-            var skippedChapters = 0
-            var totalEntriesWritten = 0
-            var stoppedEarly = false
-
-            for ((idx, chapter) in chapters.withIndex()) {
-                coroutineContext.ensureActive()
-                if (isCancelled()) {
-                    stoppedEarly = true
-                    break
-                }
-                if (chapter.chapterIndex in alreadyAnnotated) {
-                    skippedChapters++
-                    continue
-                }
-
-                val basePct = 0.08f + 0.90f * (idx.toFloat() / chapters.size.coerceAtLeast(1))
                 onProgress(
                     ScanProgress(
-                        stage = "剧本预标注 (${idx + 1}/${chapters.size})",
-                        progress = basePct,
-                        detail = "正在标注《${chapter.title}》 · 已入库 $totalEntriesWritten 句",
+                        stage = "准备离线剧本预标注",
+                        progress = 0.02f,
+                        detail = "正在校验本地推理模型...",
                         canStopEarly = true
                     )
                 )
 
-                val paragraphs = runCatching { chapter.paragraphsProvider() }.getOrNull().orEmpty()
-                if (paragraphs.isEmpty()) continue
-
-                val entries = annotateSingleChapter(
-                    safeBook = safeBook,
-                    chapterIndex = chapter.chapterIndex,
-                    paragraphs = paragraphs,
-                    isolatedSm = isolatedSm,
-                    backend = backend,
-                    settings = settings,
-                    isCancelled = isCancelled
-                )
-
-                if (entries.isNotEmpty()) {
-                    bookScriptStore.mergeAndSave(
-                        bookTitle = safeBook,
-                        modelName = modelLabel,
-                        newEntries = entries,
-                        overwriteExisting = options.overwriteExisting
+                if (modelLifecycleManager.isModelPaused()) {
+                    return@withActiveLongTask Result.failure(
+                        IllegalStateException("端侧模型已手动暂停，请先在首页或「更多 -> 端侧大模型」点击恢复后再试")
                     )
-                    totalEntriesWritten += entries.size
                 }
-                processedChapters++
-                if (isCancelled()) {
-                    stoppedEarly = true
-                    break
+                val backend = modelLifecycleManager.acquireLocalLlmOrNull(
+                    settings = settings,
+                    allowCoResideWithOnnx = false
+                ) ?: return@withActiveLongTask Result.failure(
+                    IllegalStateException("未配置可用本地 LLM，请先在「更多 -> 端侧大模型」导入 Qwen3.5-2B/4B .gguf")
+                )
+                if (!backend.probeReady()) {
+                    val reason = backend.lastLoadError()?.takeIf { it.isNotBlank() }
+                        ?: "请检查已导入的 .gguf 模型文件或本地 llama-server"
+                    return@withActiveLongTask Result.failure(
+                        IllegalStateException("本地模型未就绪：$reason")
+                    )
                 }
+                val modelLabel = File(settings.ggufModelPath).name.ifBlank { "LocalLLM" }
+
+                // 加载待标注章节来源（Legado 阅读书源优先，或本地 TXT/EPUB）
+                val extractionResult = prepareChapterSources(book, legadoConfig, options, onProgress)
+                tempParagraphFile = extractionResult.second
+                val chapters = extractionResult.first
+                if (chapters.isEmpty()) {
+                    return@withActiveLongTask Result.failure(
+                        IllegalStateException("未获取到可预标注的章节，请检查原书权限或 Legado 连接")
+                    )
+                }
+
+                // 创建完全隔离的预标注状态机，保证听书进行时不窜线
+                val isolatedSm = DialogueStateMachine(stateMachineModelData, roleRegistry).apply {
+                    commonBigrams = this@BookScriptPreannotator.commonBigrams
+                    learningEngine = this@BookScriptPreannotator.learningEngine
+                }
+
+                val alreadyAnnotated = if (options.skipAlreadyAnnotated && !options.overwriteExisting) {
+                    bookScriptStore.getAnnotatedChapters(safeBook)
+                } else {
+                    emptySet()
+                }
+
+                var processedChapters = 0
+                var skippedChapters = 0
+                var totalEntriesWritten = 0
+                var stoppedEarly = false
+                var consecutiveFetchFailures = 0
+                var consecutiveModelFailures = 0
+
+                for ((idx, chapter) in chapters.withIndex()) {
+                    coroutineContext.ensureActive()
+                    if (isCancelled()) {
+                        stoppedEarly = true
+                        break
+                    }
+                    if (modelLifecycleManager.isModelPaused()) {
+                        return@withActiveLongTask Result.failure(
+                            IllegalStateException("端侧模型已暂停（已保存前 $processedChapters 章进度），恢复模型后可断点续标")
+                        )
+                    }
+                    if (chapter.chapterIndex in alreadyAnnotated) {
+                        skippedChapters++
+                        continue
+                    }
+
+                    modelLifecycleManager.touchActivity()
+                    onHeartbeat()
+
+                    val chapterSpan = 0.90f / chapters.size.coerceAtLeast(1)
+                    val basePct = 0.08f + chapterSpan * idx
+                    onProgress(
+                        ScanProgress(
+                            stage = "剧本预标注 (${idx + 1}/${chapters.size})",
+                            progress = basePct,
+                            detail = "正在读取《${chapter.title}》 · 已入库 $totalEntriesWritten 句",
+                            canStopEarly = true
+                        )
+                    )
+
+                    val paragraphs = fetchParagraphsWithRetry(
+                        provider = chapter.paragraphsProvider,
+                        isCancelled = isCancelled,
+                        onPulse = {
+                            modelLifecycleManager.touchActivity()
+                            onHeartbeat()
+                        }
+                    )
+                    if (isCancelled()) {
+                        stoppedEarly = true
+                        break
+                    }
+                    if (paragraphs.isEmpty()) {
+                        consecutiveFetchFailures++
+                        if (consecutiveFetchFailures >= MAX_CONSECUTIVE_FETCH_FAILURES) {
+                            return@withActiveLongTask Result.failure(
+                                IllegalStateException(
+                                    "连续 $consecutiveFetchFailures 章未能获取到正文（已保存前 $processedChapters 章进度），请检查阅读 App 连接或原书文件后继续断点续标"
+                                )
+                            )
+                        }
+                        continue
+                    }
+                    consecutiveFetchFailures = 0
+
+                    val chapterOutcome = annotateSingleChapter(
+                        safeBook = safeBook,
+                        chapterIndex = chapter.chapterIndex,
+                        paragraphs = paragraphs,
+                        isolatedSm = isolatedSm,
+                        backend = backend,
+                        settings = settings,
+                        isCancelled = isCancelled,
+                        onHeartbeat = {
+                            modelLifecycleManager.touchActivity()
+                            onHeartbeat()
+                        },
+                        onBatchProgress = { batchIdx, totalBatches ->
+                            val innerRatio = if (totalBatches > 0) batchIdx.toFloat() / totalBatches.toFloat() else 0f
+                            onProgress(
+                                ScanProgress(
+                                    stage = "剧本预标注 (${idx + 1}/${chapters.size})",
+                                    progress = (basePct + chapterSpan * innerRatio).coerceAtMost(0.98f),
+                                    detail = "正在标注《${chapter.title}》 · 批次 ${batchIdx + 1}/$totalBatches · 已入库 $totalEntriesWritten 句",
+                                    canStopEarly = true
+                                )
+                            )
+                        }
+                    )
+
+                    if (chapterOutcome.modelInterruptedReason != null) {
+                        consecutiveModelFailures++
+                        if (consecutiveModelFailures >= MAX_CONSECUTIVE_MODEL_FAILURES) {
+                            return@withActiveLongTask Result.failure(
+                                IllegalStateException(
+                                    "端侧模型推理中断（已保存前 $processedChapters 章进度）：${chapterOutcome.modelInterruptedReason}"
+                                )
+                            )
+                        }
+                    } else {
+                        consecutiveModelFailures = 0
+                    }
+
+                    // 若本章中途被用户取消且只标了一半，避免写入未完成的半成品章节覆盖断点判定
+                    if (isCancelled()) {
+                        stoppedEarly = true
+                        break
+                    }
+
+                    if (chapterOutcome.entries.isNotEmpty()) {
+                        bookScriptStore.mergeAndSave(
+                            bookTitle = safeBook,
+                            modelName = modelLabel,
+                            newEntries = chapterOutcome.entries,
+                            overwriteExisting = options.overwriteExisting
+                        )
+                        totalEntriesWritten += chapterOutcome.entries.size
+                    }
+                    processedChapters++
+                }
+
+                onProgress(
+                    ScanProgress(
+                        stage = if (stoppedEarly) "已停止并保存已完成章节" else "全书剧本预标注完成",
+                        progress = 1f,
+                        detail = "处理 $processedChapters 章，跳过 $skippedChapters 章，新增/更新 $totalEntriesWritten 条台词归属",
+                        canStopEarly = false
+                    )
+                )
+
+                Result.success(
+                    ScriptPreannotateSummary(
+                        bookTitle = safeBook,
+                        processedChapters = processedChapters,
+                        skippedChapters = skippedChapters,
+                        annotatedEntriesCount = totalEntriesWritten,
+                        stoppedEarly = stoppedEarly,
+                        backendLabel = modelLabel
+                    )
+                )
+            } catch (t: Throwable) {
+                Result.failure(t)
+            } finally {
+                runCatching { tempParagraphFile?.delete() }
             }
-
-            onProgress(
-                ScanProgress(
-                    stage = if (stoppedEarly) "已停止并保存已完成章节" else "全书剧本预标注完成",
-                    progress = 1f,
-                    detail = "处理 $processedChapters 章，跳过 $skippedChapters 章，新增/更新 $totalEntriesWritten 条台词归属",
-                    canStopEarly = false
-                )
-            )
-
-            Result.success(
-                ScriptPreannotateSummary(
-                    bookTitle = safeBook,
-                    processedChapters = processedChapters,
-                    skippedChapters = skippedChapters,
-                    annotatedEntriesCount = totalEntriesWritten,
-                    stoppedEarly = stoppedEarly,
-                    backendLabel = modelLabel
-                )
-            )
-        } catch (t: Throwable) {
-            Result.failure(t)
-        } finally {
-            runCatching { tempParagraphFile?.delete() }
         }
     }
+
+    private data class ChapterAnnotateOutcome(
+        val entries: List<BookScriptEntry>,
+        val modelInterruptedReason: String? = null
+    )
+
+    private data class PlannedLlmBatch(
+        val batchIndices: List<Int>,
+        val batchQueries: List<BatchDialogueQuery>,
+        val candidatesWithGender: List<Pair<String, String>>,
+        val contextLinesSnapshot: List<String>,
+        val afterLines: List<String>
+    )
 
     private suspend fun annotateSingleChapter(
         safeBook: String,
@@ -240,8 +320,10 @@ class BookScriptPreannotator(
         isolatedSm: DialogueStateMachine,
         backend: LocalLlmBackend,
         settings: ProxySettings,
-        isCancelled: () -> Boolean
-    ): List<BookScriptEntry> {
+        isCancelled: () -> Boolean,
+        onHeartbeat: () -> Unit,
+        onBatchProgress: (batchIdx: Int, totalBatches: Int) -> Unit
+    ): ChapterAnnotateOutcome {
         val stagedSegments = ArrayList<StagedSegment>(paragraphs.size * 2)
         val rollingRawContext = ArrayDeque<String>(8)
         var lastDecidedSpeaker: String? = null
@@ -317,22 +399,17 @@ class BookScriptPreannotator(
             rollingRawContext.addLast(para.take(130))
         }
 
-        if (stagedSegments.isEmpty()) return emptyList()
+        if (stagedSegments.isEmpty()) return ChapterAnnotateOutcome(emptyList())
 
-        // 第 2 遍：把需要 LLM 裁决的片段打包为 <= 6 句的连续窗口批注
-        val resolvedOverrides = HashMap<Int, Pair<String, String>>(stagedSegments.size)
+        // 预先规划本章全部连续疑难对话批次，便于汇报精确章内进度
+        val plannedBatches = ArrayList<PlannedLlmBatch>()
         var cursor = 0
         while (cursor < stagedSegments.size) {
-            coroutineContext.ensureActive()
-            if (isCancelled()) break
-
             val item = stagedSegments[cursor]
             if (!item.smIsAmbiguous) {
                 cursor++
                 continue
             }
-
-            // 向前收集同一连续对话群（最多 6 条疑难句，段落跨度 <= 12 段）
             val batchIndices = ArrayList<Int>(6)
             val batchQueries = ArrayList<BatchDialogueQuery>(6)
             val mergedCandNames = LinkedHashSet<String>()
@@ -355,7 +432,6 @@ class BookScriptPreannotator(
                 }
                 scan++
             }
-
             val candidatesWithGender = mergedCandNames.take(8).map { name ->
                 val genderLabel = when (roleRegistry.inferGenderForName(safeBook, name)) {
                     Gender.FEMALE -> "女"
@@ -364,34 +440,88 @@ class BookScriptPreannotator(
                 }
                 name to genderLabel
             }
-
             val lastParaInWindow = stagedSegments[batchIndices.last()].paragraphIdx
             val afterLines = ((lastParaInWindow + 1)..minOf(paragraphs.lastIndex, lastParaInWindow + 2))
                 .map { paragraphs[it].trim().take(100) }
                 .filter { it.isNotEmpty() }
 
             if (candidatesWithGender.isNotEmpty() || batchQueries.isNotEmpty()) {
-                val batchResults = runCatching {
-                    backend.chooseSpeakersBatch(
-                        items = batchQueries,
-                        recentAnnotatedLines = item.contextLinesSnapshot,
-                        candidates = candidatesWithGender,
-                        contextAfter = afterLines,
-                        allowBlockForLock = true,
-                        lowPriority = true
+                plannedBatches.add(
+                    PlannedLlmBatch(
+                        batchIndices = batchIndices,
+                        batchQueries = batchQueries,
+                        candidatesWithGender = candidatesWithGender,
+                        contextLinesSnapshot = item.contextLinesSnapshot,
+                        afterLines = afterLines
                     )
-                }.getOrDefault(emptyMap())
-
-                batchResults.forEach { (segIdx, pair) ->
-                    resolvedOverrides[segIdx] = pair
-                    isolatedSm.overrideLastSpeaker(safeBook, pair.first)
-                }
+                )
             }
             cursor = scan
         }
 
+        // 第 2 遍：按规划批次调用本地 LLM 推理并实时刷新进度与心跳
+        val resolvedOverrides = HashMap<Int, Pair<String, String>>(stagedSegments.size)
+        var modelInterruptedReason: String? = null
+        val totalBatches = plannedBatches.size
+        for (batchIdx in plannedBatches.indices) {
+            coroutineContext.ensureActive()
+            if (isCancelled()) break
+            if (modelLifecycleManager.isModelPaused()) {
+                modelInterruptedReason = "端侧模型已手动暂停"
+                break
+            }
+            onHeartbeat()
+            onBatchProgress(batchIdx, totalBatches)
+
+            val plan = plannedBatches[batchIdx]
+            var batchResults = runCatching {
+                backend.chooseSpeakersBatch(
+                    items = plan.batchQueries,
+                    recentAnnotatedLines = plan.contextLinesSnapshot,
+                    candidates = plan.candidatesWithGender,
+                    contextAfter = plan.afterLines,
+                    allowBlockForLock = true,
+                    lowPriority = true,
+                    isCancelled = isCancelled,
+                    onProgressPulse = onHeartbeat
+                )
+            }.getOrDefault(emptyMap())
+
+            // 若本批全空且检测到模型意外掉线，尝试自愈重载一次并重跑本批
+            if (batchResults.isEmpty() && !isCancelled() && !backend.isModelLoadedInMemory()) {
+                val recovered = runCatching {
+                    backend.resetLoadFailureCircuitBreaker()
+                    backend.probeReady()
+                }.getOrDefault(false)
+                if (recovered) {
+                    onHeartbeat()
+                    batchResults = runCatching {
+                        backend.chooseSpeakersBatch(
+                            items = plan.batchQueries,
+                            recentAnnotatedLines = plan.contextLinesSnapshot,
+                            candidates = plan.candidatesWithGender,
+                            contextAfter = plan.afterLines,
+                            allowBlockForLock = true,
+                            lowPriority = true,
+                            isCancelled = isCancelled,
+                            onProgressPulse = onHeartbeat
+                        )
+                    }.getOrDefault(emptyMap())
+                } else {
+                    modelInterruptedReason = backend.lastLoadError()?.takeIf { it.isNotBlank() }
+                        ?: "本地模型已离线且自动恢复失败"
+                    break
+                }
+            }
+
+            batchResults.forEach { (segIdx, pair) ->
+                resolvedOverrides[segIdx] = pair
+                isolatedSm.overrideLastSpeaker(safeBook, pair.first)
+            }
+        }
+
         // 汇总本章输出条目
-        return stagedSegments.mapIndexed { idx, seg ->
+        val entries = stagedSegments.mapIndexed { idx, seg ->
             val override = resolvedOverrides[idx]
             val finalSpeaker = override?.first ?: seg.smSpeakerKey
             val sourceTag = when {
@@ -412,6 +542,38 @@ class BookScriptPreannotator(
                 confidence = confidence,
                 source = sourceTag
             )
+        }
+        return ChapterAnnotateOutcome(
+            entries = entries,
+            modelInterruptedReason = modelInterruptedReason
+        )
+    }
+
+    companion object {
+        internal const val CHAPTER_FETCH_MAX_RETRIES = 2
+        internal val CHAPTER_FETCH_RETRY_DELAYS_MS = listOf(1500L, 3000L)
+        internal const val MAX_CONSECUTIVE_FETCH_FAILURES = 3
+        internal const val MAX_CONSECUTIVE_MODEL_FAILURES = 2
+
+        internal suspend fun fetchParagraphsWithRetry(
+            provider: suspend () -> List<String>,
+            isCancelled: () -> Boolean,
+            onPulse: () -> Unit = {},
+            maxRetries: Int = CHAPTER_FETCH_MAX_RETRIES,
+            retryDelaysMs: List<Long> = CHAPTER_FETCH_RETRY_DELAYS_MS
+        ): List<String> {
+            val totalAttempts = (maxRetries + 1).coerceAtLeast(1)
+            for (attempt in 0 until totalAttempts) {
+                if (isCancelled()) return emptyList()
+                onPulse()
+                val paras = runCatching { provider() }.getOrNull().orEmpty()
+                if (paras.isNotEmpty()) return paras
+                if (attempt < totalAttempts - 1) {
+                    val waitMs = retryDelaysMs.getOrElse(attempt) { retryDelaysMs.lastOrNull() ?: 1500L }
+                    if (waitMs > 0L) delay(waitMs)
+                }
+            }
+            return emptyList()
         }
     }
 

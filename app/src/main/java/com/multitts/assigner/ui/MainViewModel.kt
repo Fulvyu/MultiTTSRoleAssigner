@@ -30,12 +30,10 @@ import com.multitts.assigner.engine.LlmRefiner
 import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.ScriptPreannotateOptions
 import com.multitts.assigner.proxy.attribution.BookScriptStats
-import com.multitts.assigner.proxy.bridge.BookScanForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,16 +80,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else repo.observeRoles(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _scanProgress = MutableStateFlow<ScanProgress?>(null)
-    val scanProgress: StateFlow<ScanProgress?> = _scanProgress.asStateFlow()
+    private val taskCoordinator = app.backgroundTaskCoordinator
 
-    private val _scanMinimizedToBackground = MutableStateFlow(false)
-    val scanMinimizedToBackground: StateFlow<Boolean> = _scanMinimizedToBackground.asStateFlow()
+    val scanProgress: StateFlow<ScanProgress?> = taskCoordinator.scanProgress
 
-    private val cancelScanFlag = AtomicBoolean(false)
-
-    private var lastNotificationUpdateMs = 0L
-    private var lastNotificationStage = ""
+    val scanMinimizedToBackground: StateFlow<Boolean> = taskCoordinator.scanMinimizedToBackground
 
     private val _llmProgress = MutableStateFlow<String?>(null)
     val llmProgress: StateFlow<String?> = _llmProgress.asStateFlow()
@@ -141,6 +134,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             currentBook.collect { book ->
                 refreshCurrentBookScriptStats(book?.title)
+            }
+        }
+        viewModelScope.launch {
+            taskCoordinator.toastEvents.collect { msg ->
+                _toastEvent.tryEmit(msg)
+            }
+        }
+        viewModelScope.launch {
+            taskCoordinator.bookSelectedEvents.collect { bookId ->
+                _selectedBookId.value = bookId
+            }
+        }
+        viewModelScope.launch {
+            taskCoordinator.scriptStatsRefreshEvents.collect { title ->
+                refreshCurrentBookScriptStats(title)
             }
         }
     }
@@ -279,55 +287,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startBookScriptPreannotate(bookId: Long, options: ScriptPreannotateOptions) {
-        viewModelScope.launch {
-            val targetBook = books.value.firstOrNull { it.id == bookId }
-            val bookTitle = targetBook?.title ?: "当前书籍"
-            cancelScanFlag.set(false)
-            _scanMinimizedToBackground.value = false
-            lastNotificationUpdateMs = 0L
-            lastNotificationStage = ""
-            BookScanForegroundService.onStopRequested = { stopBookScan() }
-
-            val initProgress = ScanProgress("准备离线剧本预标注", 0.02f, "正在初始化本地推理引擎...", canStopEarly = true)
-            _scanProgress.value = initProgress
-            updateScanNotificationThrottled(bookTitle, initProgress, force = true)
-
-            val cfgSnapshot = settingsStore.settings.value
-            val legadoCfg = com.multitts.assigner.engine.LegadoConfig(
-                mode = cfgSnapshot.legadoMode,
-                customPackage = cfgSnapshot.legadoCustomPackage,
-                httpBaseUrl = cfgSnapshot.legadoHttpBaseUrl
-            )
-            val result = try {
-                app.bookScriptPreannotator.annotateBook(
-                    bookId = bookId,
-                    settings = app.proxySettingsStore.currentSettings(),
-                    legadoConfig = legadoCfg,
-                    options = options,
-                    isCancelled = { cancelScanFlag.get() }
-                ) { progress ->
-                    _scanProgress.value = progress
-                    updateScanNotificationThrottled(bookTitle, progress)
-                }
-            } finally {
-                BookScanForegroundService.onStopRequested = null
-                BookScanForegroundService.stop(app)
-                _scanProgress.value = null
-                _scanMinimizedToBackground.value = false
-            }
-
-            result.onSuccess { summary ->
-                app.chapterPreloader.clearCache()
-                app.chapterAudioPreloader.invalidateCache()
-                refreshCurrentBookScriptStats(bookTitle)
-                val prefix = if (summary.stoppedEarly) "已停止并保存已完成章节：" else "剧本预标注完成："
-                _toastEvent.tryEmit(
-                    "$prefix 新标 ${summary.processedChapters} 章（跳过 ${summary.skippedChapters} 章，入库 ${summary.annotatedEntriesCount} 句）"
-                )
-            }.onFailure { err ->
-                _toastEvent.tryEmit("离线剧本预标注失败：${err.message ?: "未知错误"}")
-            }
-        }
+        val targetBook = books.value.firstOrNull { it.id == bookId } ?: currentBook.value
+        val bookTitle = targetBook?.title ?: "当前书籍"
+        taskCoordinator.startBookScriptPreannotate(
+            bookId = bookId,
+            bookTitle = bookTitle,
+            options = options
+        )
     }
 
     fun prepareBookScriptExportJson(bookId: Long, onReady: (suggestedName: String, rawJson: String) -> Unit) {
@@ -401,48 +367,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopBookScan() {
-        cancelScanFlag.set(true)
-        _toastEvent.tryEmit("正在停止扫描并保留已识别角色...")
+        taskCoordinator.stopActiveTask()
     }
 
     fun minimizeScanToBackground() {
-        _scanMinimizedToBackground.value = true
-        val stage = _scanProgress.value?.stage.orEmpty()
-        val msg = if (stage.contains("复核")) {
-            "小模型复核已切入后台运行，可在通知栏查看进度"
-        } else {
-            "已切入后台低占用扫描，可在通知栏查看进度"
-        }
-        _toastEvent.tryEmit(msg)
+        taskCoordinator.minimizeToBackground()
     }
 
     fun restoreScanDialog() {
-        _scanMinimizedToBackground.value = false
+        taskCoordinator.restoreDialog()
     }
 
     fun setScanThreadCount(count: Int) {
         val clamped = count.coerceIn(1, 4)
         settingsStore.update { it.copy(scanThreadCount = clamped) }
         _toastEvent.tryEmit("后台扫描线程数已设为 $clamped 线程")
-    }
-
-    private fun updateScanNotificationThrottled(
-        bookTitle: String,
-        progress: ScanProgress,
-        force: Boolean = false
-    ) {
-        val now = System.currentTimeMillis()
-        if (!force && progress.stage == lastNotificationStage && now - lastNotificationUpdateMs < 400L) {
-            return
-        }
-        lastNotificationUpdateMs = now
-        lastNotificationStage = progress.stage
-        BookScanForegroundService.startOrUpdate(
-            context = app,
-            progress = progress.copy(
-                stage = if (bookTitle.isNotBlank()) "《$bookTitle》· ${progress.stage}" else progress.stage
-            )
-        )
     }
 
     fun importBook(
@@ -452,51 +391,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         voiceSourceScope: VoiceSourceScope? = null,
         openAfter: Boolean = true
     ) {
-        viewModelScope.launch {
-            if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
-                settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
-            }
-            cancelScanFlag.set(false)
-            _scanMinimizedToBackground.value = false
-            lastNotificationUpdateMs = 0L
-            lastNotificationStage = ""
-            BookScanForegroundService.onStopRequested = { stopBookScan() }
-            val initProgress = ScanProgress("准备中", 0.02f, "正在打开文件...")
-            _scanProgress.value = initProgress
-            val notifTitle = existingBookId?.let { id -> books.value.firstOrNull { it.id == id }?.title } ?: "本地小说"
-            updateScanNotificationThrottled(notifTitle, initProgress, force = true)
-            val result = try {
-                repo.importAndAnalyzeBook(
-                    uri = uri,
-                    existingBookId = existingBookId,
-                    scanMode = scanMode,
-                    voiceSourceScope = voiceSourceScope,
-                    isCancelled = { cancelScanFlag.get() }
-                ) { progress ->
-                    _scanProgress.value = progress
-                    updateScanNotificationThrottled(notifTitle, progress)
-                }
-            } finally {
-                BookScanForegroundService.onStopRequested = null
-                BookScanForegroundService.stop(app)
-                _scanProgress.value = null
-                _scanMinimizedToBackground.value = false
-            }
-            val wasStopped = cancelScanFlag.get()
-            result.onSuccess { bookId ->
-                if (openAfter) {
-                    _selectedBookId.value = bookId
-                }
-                val msg = when {
-                    wasStopped -> "已保留中断前扫描出的角色并完成配音"
-                    existingBookId != null -> "追更增量分析完成"
-                    else -> "小说解析与自动配音完成"
-                }
-                _toastEvent.tryEmit(msg)
-            }.onFailure { err ->
-                _toastEvent.tryEmit("导入失败：${err.message ?: "未知错误"}")
-            }
+        if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
+            settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
         }
+        val notifTitle = existingBookId?.let { id -> books.value.firstOrNull { it.id == id }?.title } ?: "本地小说"
+        taskCoordinator.startImportBook(
+            uri = uri,
+            existingBookId = existingBookId,
+            notifTitle = notifTitle,
+            scanMode = scanMode,
+            voiceSourceScope = voiceSourceScope,
+            openAfter = openAfter
+        )
     }
 
     fun deleteBook(bookId: Long) {
@@ -604,62 +510,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         options: com.multitts.assigner.engine.SmallModelVerifyOptions = com.multitts.assigner.engine.SmallModelVerifyOptions()
     ) {
         val bookId = _selectedBookId.value ?: return
-        if (_scanProgress.value != null) {
-            _scanMinimizedToBackground.value = false
-            _toastEvent.tryEmit("已有后台扫描或复核任务运行中")
-            return
-        }
-        viewModelScope.launch {
-            cancelScanFlag.set(false)
-            _scanMinimizedToBackground.value = false
-            lastNotificationUpdateMs = 0L
-            lastNotificationStage = ""
-            BookScanForegroundService.onStopRequested = { stopBookScan() }
-
-            val notifTitle = books.value.firstOrNull { it.id == bookId }?.title ?: "当前书籍"
-            val initProgress = ScanProgress("小模型章节复核", 0.02f, "正在准备端侧小模型与原文章节...", canStopEarly = true)
-            _scanProgress.value = initProgress
-            updateScanNotificationThrottled(notifTitle, initProgress, force = true)
-
-            val res = try {
-                repo.verifyBookRolesWithSmallModel(
-                    bookId = bookId,
-                    options = options,
-                    autoModeOnlyIfModelReady = false,
-                    isCancelled = { cancelScanFlag.get() }
-                ) { p ->
-                    _scanProgress.value = p
-                    updateScanNotificationThrottled(notifTitle, p)
-                }
-            } finally {
-                BookScanForegroundService.onStopRequested = null
-                BookScanForegroundService.stop(app)
-                _scanProgress.value = null
-                _scanMinimizedToBackground.value = false
-            }
-
-            res.onSuccess { r ->
-                val engineNote = if (r.usedLocalSmallModel) {
-                    if (r.chaptersReadCount > 0) "（已回读 ${r.chaptersReadCount} 章）" else "（已联动端侧小模型）"
-                } else {
-                    "（未检测到端侧小模型，已执行规则深度净化）"
-                }
-                val prefix = if (r.stoppedEarly) "已停止并保留结果" else "章节复核完成"
-                val parts = buildList {
-                    if (r.mergedOrFixedCount > 0) add("修正/合并 ${r.mergedOrFixedCount} 个")
-                    if (r.droppedCount > 0) add("剔除 ${r.droppedCount} 个误判")
-                    if (r.profileAdjustedCount > 0) add("性别/年龄纠偏 ${r.profileAdjustedCount} 个")
-                }
-                val msg = if (parts.isEmpty()) {
-                    "$prefix：未发现需要调整的角色$engineNote"
-                } else {
-                    "$prefix：${parts.joinToString("、")}$engineNote"
-                }
-                _toastEvent.tryEmit(msg)
-            }.onFailure { err ->
-                _toastEvent.tryEmit("章节复核失败：${err.message ?: "未知错误"}")
-            }
-        }
+        val notifTitle = books.value.firstOrNull { it.id == bookId }?.title ?: "当前书籍"
+        taskCoordinator.startSmallModelVerify(
+            bookId = bookId,
+            bookTitle = notifTitle,
+            options = options
+        )
     }
 
     fun runLlmRefineForCurrentBook() {
@@ -1038,48 +894,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanMode: ScanMode,
         voiceSourceScope: VoiceSourceScope? = null
     ) {
-        viewModelScope.launch {
-            if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
-                settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
-            }
-            cancelScanFlag.set(false)
-            _scanMinimizedToBackground.value = false
-            lastNotificationUpdateMs = 0L
-            lastNotificationStage = ""
-            BookScanForegroundService.onStopRequested = { stopBookScan() }
-            val initProgress = ScanProgress("准备联动阅读", 0.02f, "正在连接阅读书架...")
-            _scanProgress.value = initProgress
-            updateScanNotificationThrottled(legadoBook.name, initProgress, force = true)
-            val result = try {
-                repo.importAndAnalyzeLegadoBook(
-                    legadoBook = legadoBook,
-                    resolvedAuthority = lastLegadoAuthority,
-                    rangeMode = rangeMode,
-                    customStartOneBased = customStartOneBased,
-                    customEndOneBased = customEndOneBased,
-                    scanMode = scanMode,
-                    voiceSourceScope = voiceSourceScope,
-                    isCancelled = { cancelScanFlag.get() },
-                    onResetCancelForAnalysis = { cancelScanFlag.set(false) }
-                ) { progress ->
-                    _scanProgress.value = progress
-                    updateScanNotificationThrottled(legadoBook.name, progress)
-                }
-            } finally {
-                BookScanForegroundService.onStopRequested = null
-                BookScanForegroundService.stop(app)
-                _scanProgress.value = null
-                _scanMinimizedToBackground.value = false
-            }
-            val wasStopped = cancelScanFlag.get()
-            result.onSuccess { bookId ->
-                _selectedBookId.value = bookId
-                val msg = if (wasStopped) "已保留中断前识别出的角色并完成配音"
-                else "《${legadoBook.name}》提取与配音完成"
-                _toastEvent.tryEmit(msg)
-            }.onFailure { err ->
-                _toastEvent.tryEmit("阅读联动提取失败：${err.message ?: "未知错误"}")
-            }
+        if (voiceSourceScope != null && voiceSourceScope != settings.value.defaultVoiceSourceScope) {
+            settingsStore.update { it.copy(defaultVoiceSourceScope = voiceSourceScope) }
         }
+        taskCoordinator.startImportFromLegado(
+            legadoBook = legadoBook,
+            resolvedAuthority = lastLegadoAuthority,
+            rangeMode = rangeMode,
+            customStartOneBased = customStartOneBased,
+            customEndOneBased = customEndOneBased,
+            scanMode = scanMode,
+            voiceSourceScope = voiceSourceScope
+        )
     }
 }

@@ -10,28 +10,45 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.multitts.assigner.MainActivity
 import com.multitts.assigner.R
 import com.multitts.assigner.data.model.ScanProgress
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * 后台低占用文本扫描前台服务：
- * 在通知栏实时展示小说扫描阶段、进度条与已发现角色数，并提供“停止扫描”快捷按钮，
- * 避免切后台使用其他软件时被系统杀进程。
+ * 后台低占用文本扫描与离线剧本预标注前台服务：
+ * - 在通知栏实时展示任务阶段、进度条与已发现角色数，并提供“停止并保留”快捷按钮；
+ * - 任务运行期间持有动态分段续期的 PARTIAL_WAKE_LOCK，保障长时间后台推理与息屏场景下 CPU 持续调度；
+ * - 服务已处前台态时直接进程内刷新通知与唤醒锁，避免 Android 12+ 切后台后重复调起 startForegroundService 被系统拦截；
+ * - 任务完成/取消/销毁时立即释放唤醒锁并退出前台，保持空闲待机零耗电。
  */
 class BookScanForegroundService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeKeepAliveJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         ensureChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = this
         when (intent?.action) {
             ACTION_STOP_SCAN -> {
                 onStopRequested?.invoke()
@@ -45,7 +62,7 @@ class BookScanForegroundService : Service() {
             else -> {
                 val reqGen = intent?.getLongExtra(EXTRA_SESSION_GEN, -1L) ?: -1L
                 val isStaleSession = reqGen >= 0L && reqGen < activeSessionGen.get()
-                val stage = intent?.getStringExtra(EXTRA_STAGE).orEmpty().ifBlank { "后台文本扫描中" }
+                val stage = intent?.getStringExtra(EXTRA_STAGE).orEmpty().ifBlank { "后台任务运行中" }
                 val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
                 val progressPct = intent?.getIntExtra(EXTRA_PROGRESS_PCT, 0)?.coerceIn(0, 100) ?: 0
                 val roles = intent?.getIntExtra(EXTRA_ROLES, 0) ?: 0
@@ -72,13 +89,60 @@ class BookScanForegroundService : Service() {
                     stopSelfSafely()
                     return START_NOT_STICKY
                 }
+                renewWakeLockWindow()
+                ensureWakeKeepAliveLoop()
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun updateLiveNotification(stage: String, detail: String, progressPct: Int, roles: Int) {
+        if (!isForeground) return
+        renewWakeLockWindow()
+        ensureWakeKeepAliveLoop()
+        val notification = buildNotification(stage, detail, progressPct, roles)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(NOTIFICATION_ID, notification) }
+    }
+
+    /** 分段续期限时 PARTIAL_WAKE_LOCK，防止异常退出导致永久锁死 CPU */
+    private fun renewWakeLockWindow() {
+        runCatching {
+            val wl = wakeLock ?: run {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).also {
+                    it.setReferenceCounted(false)
+                    wakeLock = it
+                }
+            }
+            wl.acquire(WAKE_LOCK_WINDOW_MS)
+        }
+    }
+
+    private fun ensureWakeKeepAliveLoop() {
+        if (wakeKeepAliveJob?.isActive == true) return
+        wakeKeepAliveJob = serviceScope.launch {
+            while (isActive && isForeground) {
+                delay(WAKE_LOCK_RENEW_INTERVAL_MS)
+                if (isForeground) {
+                    renewWakeLockWindow()
+                }
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeKeepAliveJob?.cancel()
+        wakeKeepAliveJob = null
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        wakeLock = null
+    }
+
     private fun stopSelfSafely() {
         isForeground = false
+        releaseWakeLock()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
@@ -148,12 +212,20 @@ class BookScanForegroundService : Service() {
 
     override fun onDestroy() {
         isForeground = false
+        releaseWakeLock()
+        serviceScope.cancel()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         super.onDestroy()
     }
 
     companion object {
         private const val CHANNEL_ID = "book_scan_channel_v2"
         private const val NOTIFICATION_ID = 18776
+        private const val WAKE_LOCK_TAG = "MultiTTSAssigner::BackgroundTaskWakeLock"
+        private const val WAKE_LOCK_WINDOW_MS = 15 * 60_000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60_000L
         private const val ACTION_UPDATE = "com.multitts.assigner.action.BOOK_SCAN_UPDATE"
         private const val ACTION_STOP_SCAN = "com.multitts.assigner.action.BOOK_SCAN_STOP"
         private const val ACTION_FINISH = "com.multitts.assigner.action.BOOK_SCAN_FINISH"
@@ -166,19 +238,33 @@ class BookScanForegroundService : Service() {
         @Volatile
         private var isForeground: Boolean = false
 
+        @Volatile
+        private var activeInstance: BookScanForegroundService? = null
+
         private val activeSessionGen = java.util.concurrent.atomic.AtomicLong(0L)
 
         @Volatile
         var onStopRequested: (() -> Unit)? = null
 
         fun startOrUpdate(context: Context, progress: ScanProgress) {
+            val stage = progress.stage.ifBlank { "后台任务运行中" }
+            val detail = progress.detail
+            val pct = (progress.progress.coerceIn(0f, 1f) * 100f).roundToInt()
+            val roles = progress.discoveredRoles
+
+            val running = activeInstance
+            if (running != null && isForeground) {
+                running.updateLiveNotification(stage, detail, pct, roles)
+                return
+            }
+
             val gen = activeSessionGen.get()
             val intent = Intent(context, BookScanForegroundService::class.java).apply {
                 action = ACTION_UPDATE
-                putExtra(EXTRA_STAGE, progress.stage)
-                putExtra(EXTRA_DETAIL, progress.detail)
-                putExtra(EXTRA_PROGRESS_PCT, (progress.progress.coerceIn(0f, 1f) * 100f).roundToInt())
-                putExtra(EXTRA_ROLES, progress.discoveredRoles)
+                putExtra(EXTRA_STAGE, stage)
+                putExtra(EXTRA_DETAIL, detail)
+                putExtra(EXTRA_PROGRESS_PCT, pct)
+                putExtra(EXTRA_ROLES, roles)
                 putExtra(EXTRA_SESSION_GEN, gen)
             }
             runCatching {
@@ -186,8 +272,20 @@ class BookScanForegroundService : Service() {
             }
         }
 
+        /** 后台推理心跳续期：轻量刷新唤醒锁窗口而不重复发送 Service Intent */
+        fun pulseWakeLock() {
+            val running = activeInstance
+            if (running != null && isForeground) {
+                running.renewWakeLockWindow()
+            }
+        }
+
         fun stop(context: Context) {
             activeSessionGen.incrementAndGet()
+            val running = activeInstance
+            if (running != null) {
+                runCatching { running.stopSelfSafely() }
+            }
             val intent = Intent(context, BookScanForegroundService::class.java).apply {
                 action = ACTION_FINISH
             }

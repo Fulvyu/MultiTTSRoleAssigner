@@ -137,8 +137,9 @@ class AppRepository(
         isCancelled: () -> Boolean = { false },
         onProgress: (ScanProgress) -> Unit
     ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            ensureSeeded()
+        modelLifecycleManager.withActiveLongTask("本地全书角色扫描") {
+            runCatching {
+                ensureSeeded()
             val fileName = resolveDisplayName(uri)
             val baseBookTitle = fileName
                 .substringBeforeLast('.')
@@ -174,6 +175,7 @@ class AppRepository(
                     threadCount = scanThreads,
                     isCancelled = isCancelled
                 ) { p ->
+                    modelLifecycleManager.touchActivity()
                     onProgress(
                         ScanProgress(
                             stage = p.stage,
@@ -304,6 +306,7 @@ class AppRepository(
                 tmpFile.delete()
                 modelLifecycleManager.releaseOnnxNerNow()
             }
+            }
         }
     }
 
@@ -335,8 +338,9 @@ class AppRepository(
         onResetCancelForAnalysis: () -> Unit,
         onProgress: (ScanProgress) -> Unit
     ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            ensureSeeded()
+        modelLifecycleManager.withActiveLongTask("阅读联动扫描") {
+            runCatching {
+                ensureSeeded()
             val settings = settingsStore.settings.value
             val cfg = LegadoConfig(
                 mode = settings.legadoMode,
@@ -619,6 +623,7 @@ class AppRepository(
             } finally {
                 tmpFile.delete()
                 modelLifecycleManager.releaseOnnxNerNow()
+            }
             }
         }
     }
@@ -929,8 +934,9 @@ class AppRepository(
         isCancelled: () -> Boolean = { false },
         onProgress: ((ScanProgress) -> Unit)? = null
     ): Result<SmallModelVerifyResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val book = db.bookDao().getById(bookId)
+        modelLifecycleManager.withActiveLongTask("小模型章节复核") {
+            runCatching {
+                val book = db.bookDao().getById(bookId)
             val allRoles = db.roleDao().getByBook(bookId).map { it.toDomain() }
             val activeRoles = allRoles.filter { !it.isHidden }
             if (activeRoles.isEmpty()) {
@@ -1216,6 +1222,7 @@ class AppRepository(
 
                     for (idx in targetRoles.indices) {
                         if (isCancelled()) break
+                        modelLifecycleManager.touchActivity()
                         val roleSnapshot = targetRoles[idx]
                         // AI 精准聚焦早停：无名/称谓/疑似词查完后，仅当发现过异常且存在未知性别角色时才顺带扩查，连续 4 个无异常自动收尾
                         if (options.scope == com.multitts.assigner.engine.VerifyScope.AI_ADAPTIVE && idx >= tier1Size) {
@@ -1351,6 +1358,7 @@ class AppRepository(
                 remainingActiveCount = byName.size,
                 stoppedEarly = isCancelled()
             )
+            }
         }
     }
 

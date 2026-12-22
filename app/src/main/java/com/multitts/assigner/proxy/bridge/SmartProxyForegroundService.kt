@@ -156,11 +156,17 @@ class SmartProxyForegroundService : Service() {
                     releaseWakeLock()
                     app.chapterAudioPreloader.pausePrebuildingForIdle()
                     app.chapterPreloader.pauseForIdle()
-                    app.modelLifecycleManager.unloadAllWithReport("听书空闲 5 分钟自动卸载模型")
+                    val unloaded = app.modelLifecycleManager.unloadAllIfIdle("听书空闲 5 分钟自动卸载模型")
                     app.downstreamClient.release()
                     val st = app.proxySettingsStore.currentSettings()
                     if (app.httpServer.isRunning) {
-                        updateNotification(buildProxyRunningNotification(st, idleSleeping = true))
+                        updateNotification(
+                            buildProxyRunningNotification(
+                                st,
+                                idleSleeping = true,
+                                modelKeptForBackgroundTask = !unloaded
+                            )
+                        )
                     }
                     break
                 }
@@ -200,12 +206,14 @@ class SmartProxyForegroundService : Service() {
 
     private fun buildProxyRunningNotification(
         settings: com.multitts.assigner.proxy.compat.ProxySettings,
-        idleSleeping: Boolean
+        idleSleeping: Boolean,
+        modelKeptForBackgroundTask: Boolean = false
     ): Notification {
         if (idleSleeping) {
+            val modelNote = if (modelKeptForBackgroundTask) "后台任务保留模型" else "模型已卸载"
             return buildNotification(
                 title = "MultiTTS 听书代理待机中（已深度省电）",
-                text = "监听 127.0.0.1:${settings.httpServerPort} · 模型已卸载 · 唤醒锁已释放",
+                text = "监听 127.0.0.1:${settings.httpServerPort} · $modelNote · 唤醒锁已释放",
                 isProxyRunning = true
             )
         }

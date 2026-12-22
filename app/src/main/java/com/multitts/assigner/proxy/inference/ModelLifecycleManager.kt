@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class ModelHealthState {
     PAUSED,
@@ -77,6 +78,9 @@ class ModelLifecycleManager(
     private var modelsPaused: Boolean = false
     private var watchdogJob: Job? = null
     private var currentOnnxThreads: Int = -1
+    private val activeLongTaskCount = AtomicInteger(0)
+    @Volatile
+    private var activeLongTaskLabel: String = ""
 
     private val _runtimeStatus = MutableStateFlow(ModelRuntimeStatus())
     val runtimeStatus: StateFlow<ModelRuntimeStatus> = _runtimeStatus.asStateFlow()
@@ -98,6 +102,51 @@ class ModelLifecycleManager(
 
     fun touchActivity() {
         lastActivityMs = System.currentTimeMillis()
+    }
+
+    /** 是否存在正在运行的离线长任务（剧本预标注、小模型复核、全书扫描等） */
+    fun hasActiveLongTask(): Boolean = activeLongTaskCount.get() > 0
+
+    /** 登记长任务租约：期间禁止空闲看门狗与听书空闲休眠自动卸载端侧模型 */
+    fun beginLongTask(label: String = "后台推理任务") {
+        activeLongTaskCount.incrementAndGet()
+        if (label.isNotBlank()) {
+            activeLongTaskLabel = label
+        }
+        touchActivity()
+    }
+
+    /** 释放长任务租约：全部长任务结束后重新按需激活空闲自动卸载计时 */
+    fun endLongTask() {
+        val remaining = activeLongTaskCount.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+        if (remaining == 0) {
+            activeLongTaskLabel = ""
+        }
+        touchActivity()
+        if (remaining == 0 && hasAnyActiveModelOrHandle()) {
+            ensureWatchdogRunning()
+        }
+    }
+
+    /** 在长任务保护租约内执行挂起代码块，确保任意异常/取消路径都会成对释放租约 */
+    suspend inline fun <T> withActiveLongTask(label: String, block: () -> T): T {
+        beginLongTask(label)
+        return try {
+            block()
+        } finally {
+            endLongTask()
+        }
+    }
+
+    /** 仅当当前无活跃长任务时执行空闲卸载，避免听书空闲休眠误杀正在进行的预标注/复核模型 */
+    @Synchronized
+    fun unloadAllIfIdle(reason: String): Boolean {
+        if (hasActiveLongTask()) {
+            touchActivity()
+            return false
+        }
+        unloadAllInternal(reason)
+        return true
     }
 
     /** 配置空闲卸载时长；仅在当前已有模型驻留时按需启动看门狗，无模型时不空转唤醒 CPU */
@@ -122,7 +171,16 @@ class ModelLifecycleManager(
                     // 已无任何常驻模型或句柄，立刻退出看门狗实现待机 0 唤醒
                     break
                 }
+                if (hasActiveLongTask()) {
+                    // 后台预标注/扫描/复核任务进行中，持续刷新活动时间戳，绝不中途卸载模型
+                    touchActivity()
+                    continue
+                }
                 if (System.currentTimeMillis() - lastActivityMs >= idleLimitMs) {
+                    if (hasActiveLongTask()) {
+                        touchActivity()
+                        continue
+                    }
                     unloadAllWithReport(reason = "空闲超时自动卸载全部模型")
                     runCatching { onIdleUnloadComplete?.invoke() }
                     break
@@ -327,7 +385,8 @@ class ModelLifecycleManager(
             LocalLlamaServerBackend(
                 endpointBaseUrl = settings.localLlmEndpoint,
                 ggufModelPath = settings.ggufModelPath,
-                timeoutMs = settings.localLlmTimeoutMs
+                timeoutMs = settings.localLlmTimeoutMs,
+                onActivityPulse = { touchActivity() }
             )
         }
         currentLlmKey = key

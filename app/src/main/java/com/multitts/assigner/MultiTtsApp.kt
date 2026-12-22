@@ -123,6 +123,10 @@ class MultiTtsApp : Application() {
         )
     }
 
+    val backgroundTaskCoordinator: com.multitts.assigner.proxy.bridge.BackgroundTaskCoordinator by lazy {
+        com.multitts.assigner.proxy.bridge.BackgroundTaskCoordinator(this)
+    }
+
     val stateMachine: DialogueStateMachine by lazy {
         DialogueStateMachine(nerModelData, roleRegistry).apply {
             commonBigrams = loadCommonBigrams()
