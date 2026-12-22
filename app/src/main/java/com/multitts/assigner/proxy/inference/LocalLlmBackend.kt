@@ -144,8 +144,29 @@ interface LocalLlmBackend {
 
     suspend fun probeReady(): Boolean
     fun isModelLoadedInMemory(): Boolean = false
+    fun lastLoadError(): String? = null
+    fun lastLoadMs(): Long = 0L
+    fun lastInferenceMs(): Long = 0L
+    fun resetLoadFailureCircuitBreaker() {}
+    suspend fun runSelfTest(): LlmSelfTestResult = LlmSelfTestResult(
+        ok = probeReady(),
+        errorDetail = lastLoadError()
+    )
     fun release()
 }
+
+/** 端侧 LLM 一键实测推理诊断结果 */
+@Serializable
+data class LlmSelfTestResult(
+    val ok: Boolean,
+    val loadMs: Long = 0L,
+    val inferMs: Long = 0L,
+    val rawOutput: String = "",
+    val parsedSpeaker: String = "",
+    val compatPatched: Boolean = false,
+    val compatMessage: String = "",
+    val errorDetail: String? = null
+)
 
 /** 外置 GGUF 模型文件头检视信息 */
 @Serializable
@@ -156,68 +177,19 @@ data class GgufInspection(
     val formatVersion: Int = 0,
     val tensorCount: Long = 0,
     val estimatedRamMb: Long = 0,
-    val advice: String
+    val advice: String,
+    val architecture: String = "",
+    val modelName: String = "",
+    val blockCount: Int = 0,
+    val needsCompatPatch: Boolean = false,
+    val compatSummary: String = ""
 )
 
 /**
- * 零依赖 GGUF 二进制头检查器：验证用户导入的外部 .gguf 合法性并评估手机内存兼容性。
+ * 零依赖 GGUF 二进制头检查器：深度解析外部 .gguf 合法性、架构、张量布局与内存兼容性。
  */
 object GgufHeaderInspector {
-    private const val GGUF_MAGIC_LE = 0x46554747 // 'G','G','U','F'
-
-    fun inspect(file: File): GgufInspection {
-        if (!file.exists() || !file.isFile || file.length() < 24) {
-            return GgufInspection(
-                isValid = false,
-                fileName = file.name,
-                fileSizeMb = 0,
-                advice = "文件不存在或不是有效的 GGUF 模型文件"
-            )
-        }
-        val sizeMb = file.length() / (1024L * 1024L)
-        return runCatching {
-            RandomAccessFile(file, "r").use { raf ->
-                val buf = ByteArray(24)
-                raf.readFully(buf)
-                val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
-                val magic = bb.int
-                val version = bb.int
-                val tensorCount = bb.long
-                if (magic != GGUF_MAGIC_LE) {
-                    return@runCatching GgufInspection(
-                        isValid = false,
-                        fileName = file.name,
-                        fileSizeMb = sizeMb,
-                        advice = "魔数校验失败，文件不是标准 GGUF 格式"
-                    )
-                }
-                // 经验估算：Q4 量化权重 + KV Cache 约占文件大小的 1.35x + 180MB 运行开销
-                val estRam = (sizeMb * 1.35 + 180).toLong()
-                val advice = when {
-                    estRam <= 750 -> "轻量级 GGUF（预计占内存 ~${estRam}MB），8GB+ 内存设备可流畅运行"
-                    estRam <= 1850 -> "均衡端侧 GGUF（预计占内存 ~${estRam}MB，约 1.5B~2B Q4），推荐 12GB+ 内存设备"
-                    estRam <= 3450 -> "高精端侧 GGUF（预计占内存 ~${estRam}MB，约 3B~4B Q4），推荐 16GB 内存设备，建议开启门控或剧本预标注"
-                    else -> "超大体积模型（预计占内存 ~${estRam}MB），后台与阅读+MultiTTS同驻较易被杀，建议换用 <=4B Q4_K_M"
-                }
-                GgufInspection(
-                    isValid = true,
-                    fileName = file.name,
-                    fileSizeMb = sizeMb,
-                    formatVersion = version,
-                    tensorCount = tensorCount,
-                    estimatedRamMb = estRam,
-                    advice = advice
-                )
-            }
-        }.getOrElse {
-            GgufInspection(
-                isValid = false,
-                fileName = file.name,
-                fileSizeMb = sizeMb,
-                advice = "读取 GGUF 文件头失败: ${it.message}"
-            )
-        }
-    }
+    fun inspect(file: File): GgufInspection = GgufCompatPatcher.inspectDeep(file)
 }
 
 /**
@@ -236,6 +208,16 @@ class LocalLlamaServerBackend(
     private val inferenceMutex = Mutex()
     @Volatile
     private var embeddedModel: LlamaModel? = null
+    @Volatile
+    private var lastErrorMessage: String? = null
+    @Volatile
+    private var failedFileFingerprint: String? = null
+    @Volatile
+    private var lastLoadDurationMs: Long = 0L
+    @Volatile
+    private var lastInferDurationMs: Long = 0L
+    @Volatile
+    private var lastCompatPatchNotice: String = ""
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(350, TimeUnit.MILLISECONDS)
@@ -247,9 +229,25 @@ class LocalLlamaServerBackend(
 
     override fun isModelLoadedInMemory(): Boolean = embeddedModel?.isLoaded == true
 
+    override fun lastLoadError(): String? = lastErrorMessage
+
+    override fun lastLoadMs(): Long = lastLoadDurationMs
+
+    override fun lastInferenceMs(): Long = lastInferDurationMs
+
+    override fun resetLoadFailureCircuitBreaker() {
+        failedFileFingerprint = null
+        lastErrorMessage = null
+    }
+
     override suspend fun probeReady(): Boolean = withContext(Dispatchers.IO) {
-        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
-            if (ensureEmbeddedModelLoaded() != null) return@withContext true
+        if (ggufModelPath.isNotBlank()) {
+            val f = File(ggufModelPath)
+            if (f.exists()) {
+                if (ensureEmbeddedModelLoaded() != null) return@withContext true
+            } else {
+                lastErrorMessage = "已配置的 GGUF 模型文件不存在：${f.name}"
+            }
         }
         val base = endpointBaseUrl.trimEnd('/')
         if (!isLoopbackUrl(base)) return@withContext false
@@ -257,6 +255,75 @@ class LocalLlamaServerBackend(
         runCatching {
             client.newCall(req).execute().use { resp -> resp.isSuccessful }
         }.getOrDefault(false)
+    }
+
+    override suspend fun runSelfTest(): LlmSelfTestResult = withContext(Dispatchers.IO) {
+        resetLoadFailureCircuitBreaker()
+        lastCompatPatchNotice = ""
+        val hasGguf = ggufModelPath.isNotBlank() && File(ggufModelPath).exists()
+        var patched = false
+        var patchMsg = ""
+        if (hasGguf) {
+            val file = File(ggufModelPath)
+            val preInspect = GgufCompatPatcher.inspectDeep(file)
+            if (!preInspect.isValid) {
+                lastErrorMessage = preInspect.advice
+                return@withContext LlmSelfTestResult(ok = false, errorDetail = preInspect.advice)
+            }
+            if (preInspect.needsCompatPatch) {
+                val patchRes = GgufCompatPatcher.ensureEngineCompatible(file)
+                if (!patchRes.success) {
+                    lastErrorMessage = patchRes.message
+                    return@withContext LlmSelfTestResult(ok = false, errorDetail = patchRes.message)
+                }
+                patched = patchRes.patched
+                patchMsg = patchRes.message
+                lastCompatPatchNotice = patchRes.message
+            }
+        }
+        val tLoad0 = System.currentTimeMillis()
+        val ready = probeReady()
+        val loadCost = if (lastLoadDurationMs > 0L) lastLoadDurationMs else (System.currentTimeMillis() - tLoad0)
+        if (!ready) {
+            return@withContext LlmSelfTestResult(
+                ok = false,
+                loadMs = loadCost,
+                compatPatched = patched,
+                compatMessage = patchMsg,
+                errorDetail = lastErrorMessage ?: "内置引擎加载失败且本机 $endpointBaseUrl 无响应"
+            )
+        }
+        val tInf0 = System.currentTimeMillis()
+        val candidates = listOf("杨间" to "男", "刘小雨" to "女")
+        val picked = chooseSpeaker(
+            recentAnnotatedLines = listOf("刘小雨调来了档案，秀眉微皱。"),
+            targetUtterance = "档案显示这里的情况比预想更复杂，你那边有什么办法吗？",
+            candidates = candidates,
+            currentParagraph = "“档案显示这里的情况比预想更复杂，你那边有什么办法吗？”",
+            allowBlockForLock = true
+        )
+        val inferCost = System.currentTimeMillis() - tInf0
+        lastInferDurationMs = inferCost
+        if (picked != null) {
+            LlmSelfTestResult(
+                ok = true,
+                loadMs = loadCost,
+                inferMs = inferCost,
+                rawOutput = "${picked.first} (${picked.second})",
+                parsedSpeaker = picked.first,
+                compatPatched = patched,
+                compatMessage = patchMsg.ifBlank { lastCompatPatchNotice }
+            )
+        } else {
+            LlmSelfTestResult(
+                ok = false,
+                loadMs = loadCost,
+                inferMs = inferCost,
+                compatPatched = patched,
+                compatMessage = patchMsg.ifBlank { lastCompatPatchNotice },
+                errorDetail = lastErrorMessage ?: "模型已加载但推理未返回有效选项，请检查模型格式或增大超时限制"
+            )
+        }
     }
 
     override suspend fun chooseSpeaker(
@@ -692,13 +759,38 @@ class LocalLlamaServerBackend(
         result
     }
 
+    private fun fileFingerprint(file: File): String =
+        "${file.absolutePath}|${file.length()}|${file.lastModified()}"
+
     private suspend fun ensureEmbeddedModelLoaded(): LlamaModel? {
         embeddedModel?.takeIf { it.isLoaded }?.let { return it }
         if (ggufModelPath.isBlank()) return null
         val file = File(ggufModelPath)
-        if (!file.exists() || !file.isFile) return null
+        if (!file.exists() || !file.isFile) {
+            lastErrorMessage = "模型文件不存在：${file.name}"
+            return null
+        }
+        val currentFp = fileFingerprint(file)
+        if (failedFileFingerprint == currentFp) {
+            // 同一份已失败的模型文件触发熔断，避免后台预读反复从磁盘加载造成发热与耗电
+            return null
+        }
         return inferenceMutex.withLock {
             embeddedModel?.takeIf { it.isLoaded }?.let { return@withLock it }
+            val lockFp = fileFingerprint(file)
+            if (failedFileFingerprint == lockFp) return@withLock null
+
+            // 加载前自动检测是否为新版 Qwen3.5 融合张量格式（attn_qkv_gate / ssm_beta_alpha），必要时原地零损适配
+            val compatRes = GgufCompatPatcher.ensureEngineCompatible(file)
+            if (!compatRes.success) {
+                lastErrorMessage = compatRes.message
+                failedFileFingerprint = fileFingerprint(file)
+                return@withLock null
+            }
+            if (compatRes.patched) {
+                lastCompatPatchNotice = compatRes.message
+            }
+
             val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
             val isLargeModel = file.length() >= 1_100L * 1024L * 1024L
             val threads = if (isLargeModel) {
@@ -706,23 +798,42 @@ class LocalLlamaServerBackend(
             } else {
                 (cores / 2).coerceIn(2, 4)
             }
-            val ctxSize = if (isLargeModel || cores >= 8) 4096 else 2048
-            val loaded = try {
-                Llama.loadModel(
-                    modelPath = file.absolutePath,
-                    config = LlamaConfig(
-                        contextSize = ctxSize,
-                        threads = threads,
-                        temperature = 0.0f
+            val primaryCtx = if (isLargeModel || cores >= 8) 4096 else 2048
+            val ctxAttempts = if (primaryCtx > 2048) listOf(primaryCtx, 2048) else listOf(primaryCtx)
+            var lastErr: Throwable? = null
+            var loaded: LlamaModel? = null
+            val t0 = System.currentTimeMillis()
+            for (ctxSize in ctxAttempts) {
+                try {
+                    val candidate = Llama.loadModel(
+                        modelPath = file.absolutePath,
+                        config = LlamaConfig(
+                            contextSize = ctxSize,
+                            threads = threads,
+                            temperature = 0.0f
+                        )
                     )
-                )
-            } catch (_: Throwable) {
-                null
+                    if (candidate.isLoaded) {
+                        loaded = candidate
+                        break
+                    }
+                } catch (t: Throwable) {
+                    lastErr = t
+                }
             }
             if (loaded != null && loaded.isLoaded) {
                 embeddedModel = loaded
+                lastLoadDurationMs = System.currentTimeMillis() - t0
+                lastErrorMessage = null
+                failedFileFingerprint = null
                 loaded
             } else {
+                val errDetail = lastErr?.let { e ->
+                    val raw = e.message?.trim().orEmpty()
+                    if (raw.isNotEmpty()) "${e::class.java.simpleName}: $raw" else e::class.java.simpleName
+                } ?: "引擎返回空句柄（可能是可用内存不足或架构不支持）"
+                lastErrorMessage = "内置 llama.cpp 加载失败（$errDetail）"
+                failedFileFingerprint = fileFingerprint(file)
                 null
             }
         }
@@ -774,14 +885,17 @@ class LocalLlamaServerBackend(
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
         }
         return try {
+            val t0 = System.currentTimeMillis()
             val raw = Llama.complete(
                 model = model,
                 prompt = userPrompt,
                 systemPrompt = systemPrompt,
                 maxTokens = maxTokens
             ).text
+            lastInferDurationMs = System.currentTimeMillis() - t0
             stripThinkingContent(raw)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastErrorMessage = "推理执行异常：${t.message ?: t::class.java.simpleName}"
             null
         } finally {
             if (prevPriority != null) {

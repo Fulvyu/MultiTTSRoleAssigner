@@ -63,7 +63,16 @@ class MultiTtsApp : Application() {
     }
 
     val modelLifecycleManager: ModelLifecycleManager by lazy {
-        ModelLifecycleManager(applicationContext, nerModelData)
+        ModelLifecycleManager(applicationContext, nerModelData).apply {
+            val st = proxySettingsStore.currentSettings()
+            setInitialPausedState(st.modelsPaused)
+            startIdleWatchdog(st.idleUnloadMinutes)
+            onIdleUnloadComplete = {
+                if (!httpServer.isRunning) {
+                    downstreamClient.release()
+                }
+            }
+        }
     }
 
     val onlineEngineConfigStore: OnlineEngineConfigStore by lazy {
@@ -190,7 +199,10 @@ class MultiTtsApp : Application() {
             coordinator = coordinator,
             downstream = downstreamClient,
             diagnostics = diagnostics,
-            audioPreloader = chapterAudioPreloader
+            audioPreloader = chapterAudioPreloader,
+            onLiveTtsActivity = {
+                com.multitts.assigner.proxy.bridge.SmartProxyForegroundService.notifyLiveTtsActivity(applicationContext)
+            }
         ) { proxySettingsStore.currentSettings() }
     }
 

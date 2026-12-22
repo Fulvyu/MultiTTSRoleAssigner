@@ -85,9 +85,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
+import com.multitts.assigner.proxy.inference.ModelHealthState
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoIconSegmentedBar
 import com.multitts.assigner.ui.components.BentoMemoryProgressBar
@@ -120,6 +122,8 @@ fun ProxyHomeScreen(
     val logs by viewModel.liveLogs.collectAsState()
     val diagnostics by viewModel.diagnostics.collectAsState()
     val preloadStats by viewModel.preloadStats.collectAsState()
+    val modelStatus by viewModel.modelRuntimeStatus.collectAsState()
+    val ggufInfo by viewModel.ggufInfo.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
     val isAuditioning by viewModel.isAuditioning.collectAsState()
 
@@ -153,24 +157,28 @@ fun ProxyHomeScreen(
         }
     }
 
-    // 开启通知保活且已授权通知权限时，进入听书页即刻拉起系统通知栏常驻保活
-    LaunchedEffect(hasNotificationPermission, settings.notificationKeepAlive) {
-        if (hasNotificationPermission && settings.notificationKeepAlive) {
-            viewModel.syncKeepAliveOnStartup()
-        }
-    }
-
-    val keepAliveReady = hasNotificationPermission && settings.notificationKeepAlive && isIgnoringBatteryOpt
+    // v8.0.2 极致省电：不再在未开代理进入首页时自动拉起常驻前台服务
+    val keepAliveReady = hasNotificationPermission && isIgnoringBatteryOpt
 
     val importRolesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importRolesZip(uri)
     }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(isRunning, startedAtMs) {
-        while (isRunning) {
-            nowMs = System.currentTimeMillis()
-            delay(1000L)
+    // 严格绑定前台 STARTED 生命周期：切后台或熄屏立即挂起取消，实现夜间零唤醒
+    LaunchedEffect(lifecycleOwner, isRunning, startedAtMs) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.syncForegroundSnapshot()
+            if (!isRunning) return@repeatOnLifecycle
+            var tick = 0
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                if (tick % 2 == 0) {
+                    viewModel.syncForegroundSnapshot()
+                }
+                tick++
+                delay(1000L)
+            }
         }
     }
 
@@ -582,6 +590,96 @@ fun ProxyHomeScreen(
             }
         )
 
+        // 首页端侧模型状态栏：一眼确认是否已完全卸载 / 暂停 / 正常运行，并提供快捷暂停/恢复/卸载与状态检测入口
+        run {
+            val (statusLabel, tagBg, tagFg) = when (modelStatus.healthState) {
+                ModelHealthState.PAUSED -> Triple("已暂停", Color(0xFFFFF3E0), Color(0xFFE67E22))
+                ModelHealthState.LOADED_READY -> Triple("运行中", palette.statusGreenBg, palette.statusGreen)
+                ModelHealthState.ERROR -> Triple("加载异常", palette.dangerSoft, palette.danger)
+                ModelHealthState.UNLOADED -> Triple("已完全卸载", palette.nestedTile, palette.textSecondary)
+            }
+            val modelNamePart = settings.ggufModelName.ifBlank { "未导入 GGUF" }
+            val subLine = when (modelStatus.healthState) {
+                ModelHealthState.PAUSED -> "已锁定暂停 · 不会自动加载 · Native ${mem.nativeModelMb}MB"
+                ModelHealthState.ERROR -> modelStatus.lastLoadError ?: "模型加载失败，点击查看详情"
+                ModelHealthState.LOADED_READY -> buildString {
+                    val loaded = buildList {
+                        if (modelStatus.localLlmLoadedInMemory) add(modelNamePart)
+                        if (modelStatus.onnxNerLoaded) add("ONNX-NER")
+                        if (modelStatus.onnxAttributorLoaded) add("ONNX-归属")
+                    }.joinToString(" + ").ifBlank { "端侧引擎" }
+                    append("已驻留：").append(loaded).append(" · Native ").append(mem.nativeModelMb).append("MB")
+                }
+                ModelHealthState.UNLOADED -> {
+                    val patchHint = if (ggufInfo?.needsCompatPatch == true) " · 待自动适配" else ""
+                    "$modelNamePart$patchHint · 0MB 驻留 · Native ${mem.nativeModelMb}MB"
+                }
+            }
+            BentoCard(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                onClick = onOpenLlmSettings
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(tagFg)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "模型状态",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                BentoMiniTag(statusLabel, tagBg, tagFg)
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = subLine,
+                                fontSize = 11.sp,
+                                color = if (modelStatus.healthState == ModelHealthState.ERROR) palette.danger else palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (modelStatus.hasAnyModelInMemory) {
+                            MiniActionPill("卸载") { viewModel.releaseLoadedModels() }
+                        }
+                        MiniActionPill(if (modelStatus.isPaused) "恢复" else "暂停") {
+                            viewModel.toggleModelsPaused()
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "模型检测页",
+                            tint = palette.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // 2×2 紧凑 Bento 卡片网格
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -970,16 +1068,14 @@ fun ProxyHomeScreen(
 
                     HorizontalDivider(color = palette.border)
 
-                    // 2. 通知保活
+                    // 2. 听书期间通知保活
                     KeepAliveToggleRow(
                         icon = Icons.Default.NotificationsActive,
-                        title = "通知保活",
-                        subtitle = if (hasNotificationPermission && settings.notificationKeepAlive) {
-                            "已启用，应用已常驻系统通知栏防杀后台"
-                        } else if (!hasNotificationPermission) {
-                            "需授予系统通知权限才能进入系统通知栏"
+                        title = "听书通知栏保活（按需）",
+                        subtitle = if (hasNotificationPermission) {
+                            "仅在开启听书代理/扫描/预标注时展示通知，未开代理自动休眠零耗电"
                         } else {
-                            "开启后立即常驻系统通知栏，切后台不易被回收"
+                            "需授予系统通知权限才能在听书期间显示前台防杀通知"
                         },
                         checked = hasNotificationPermission && settings.notificationKeepAlive,
                         onCheckedChange = { wantEnable ->
@@ -1001,11 +1097,11 @@ fun ProxyHomeScreen(
 
                     HorizontalDivider(color = palette.border)
 
-                    // 3. 阻止休眠
+                    // 3. 听书动态防休眠
                     KeepAliveToggleRow(
                         icon = Icons.Default.BedtimeOff,
-                        title = "阻止休眠",
-                        subtitle = "启用唤醒锁能阻止锁屏后 CPU 休眠，但可能导致部分系统杀后台",
+                        title = "听书动态防休眠",
+                        subtitle = "仅在收到真实听书请求期间动态持锁，无请求 5 分钟后自动释放唤醒锁与模型",
                         checked = settings.preventCpuSleep,
                         onCheckedChange = { enabled ->
                             viewModel.setPreventCpuSleep(enabled)

@@ -338,8 +338,10 @@ data class ProxySettings(
     val allowLatinPinyinRules: Boolean = false,
     val enableProsodyProtection: Boolean = true,
     val soundEffectGapMs: Int = 25,
-    val notificationKeepAlive: Boolean = true,
+    val notificationKeepAlive: Boolean = false,
     val preventCpuSleep: Boolean = false,
+    /** 是否手动暂停所有端侧模型（锁定禁止后台/听书自动重载） */
+    val modelsPaused: Boolean = false,
     /** 全局基准语速倍率 (0.5x ~ 2.0x)，与单音色语速相乘生效 */
     val globalVoiceSpeed: Float = 1.0f,
     /** 全局基准音调/音色倍率 (0.5x ~ 2.0x)，与单音色音调相乘生效 */

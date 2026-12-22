@@ -246,7 +246,8 @@ class AttributionCoordinator(
                 }
             }
 
-            when (if (skipNeuralInference) null else settings.inferenceMode) {
+            val skipBecausePaused = modelLifecycleManager.isModelPaused()
+            when (if (skipNeuralInference || skipBecausePaused) null else settings.inferenceMode) {
                 InferenceMode.LIGHT_ONNX -> {
                     // 轻量离线档：疑难对白/心理独白/疑似路人 -> 本地 12 层双向 ONNX 分类器 (~40ms，无需 GGUF)
                     if (needsSemanticAttribution) {

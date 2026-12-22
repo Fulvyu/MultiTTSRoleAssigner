@@ -36,6 +36,7 @@ class LegadoHttpTtsServer(
     private val downstream: MultiTtsDownstreamClient,
     private val diagnostics: ProxyDiagnosticsTracker = ProxyDiagnosticsTracker(),
     private val audioPreloader: ChapterAudioPreloader? = null,
+    private val onLiveTtsActivity: (() -> Unit)? = null,
     private val settingsProvider: () -> ProxySettings
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -139,6 +140,7 @@ class LegadoHttpTtsServer(
                             bookName = resolvedBook,
                             textPreview = text
                         )
+                        onLiveTtsActivity?.invoke()
 
                         val settings = settingsProvider()
                         // 0ms 快路径：若整章音频预读引擎已提前合成该段 WAV，直接秒返，零卡顿！

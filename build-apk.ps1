@@ -102,7 +102,7 @@ New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 if ($BuildType -eq 'Debug') {
     $builtApk = Join-Path $projectRoot 'app\build\outputs\apk\debug\app-debug.apk'
     if (Test-Path $builtApk) {
-        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v8.0.1-debug.apk'
+        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v8.0.2-debug.apk'
         Copy-Item -Force $builtApk $outApk
         $sizeMb = [Math]::Round((Get-Item $outApk).Length / 1MB, 2)
         Write-Host "构建完成！输出 Debug APK: $outApk ($sizeMb MB)"
@@ -110,7 +110,7 @@ if ($BuildType -eq 'Debug') {
 } else {
     $builtApk = Join-Path $projectRoot 'app\build\outputs\apk\release\app-release.apk'
     if (Test-Path $builtApk) {
-        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v8.0.1.apk'
+        $outApk = Join-Path $releaseDir 'MultiTTS听书助手-v8.0.2.apk'
         $latestApk = Join-Path $releaseDir 'MultiTTS听书助手-latest.apk'
         Copy-Item -Force $builtApk $outApk
         Copy-Item -Force $builtApk $latestApk

@@ -17,16 +17,33 @@ import com.multitts.assigner.MultiTtsApp
 import com.multitts.assigner.R
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.compat.InferenceMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * 系统通知栏前台保活与听书代理服务：
- *   1. 支持「通知保活」模式：开启后即刻常驻系统通知栏，即使未启动听书代理也防止切后台/跑小模型复核被系统回收；
- *   2. 支持「阻止休眠」开关：按需持有 PARTIAL_WAKE_LOCK 防止锁屏后 CPU 休眠断流；
- *   3. 托管本地 HTTP TTS 服务端并驱动空闲模型自动释放。
+ * 按需前台听书代理服务（v8.0.2 极致省电架构）：
+ *   1. 仅在听书代理实际运行时启用前台服务，未开代理绝不常驻后台；
+ *   2. 「阻止休眠」仅在收到真实听书 /tts 请求时动态续期 5 分钟限时 PARTIAL_WAKE_LOCK，杜绝无超时永久持锁；
+ *   3. 连续 5 分钟无听书请求自动进入深度休眠：释放 WakeLock、中止后台预读、卸载全部模型并解绑原版 MultiTTS，
+ *      随后退出空闲检测协程，实现过夜待机零唤醒、零发热。
  */
 class SmartProxyForegroundService : Service() {
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var idleSleepJob: Job? = null
+
+    @Volatile
+    private var lastLiveTtsActivityMs: Long = 0L
+
+    @Volatile
+    private var isInIdleSleep: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -38,59 +55,51 @@ class SmartProxyForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = applicationContext as? MultiTtsApp
         when (intent?.action) {
-            ACTION_STOP -> {
-                app?.httpServer?.stop()
-                releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+            ACTION_STOP, ACTION_STOP_PROXY -> {
+                stopProxyAndReleaseAll(app)
+                stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_STOP_PROXY -> {
-                app?.httpServer?.stop()
+            ACTION_KEEP_ALIVE -> {
                 val settings = app?.proxySettingsStore?.currentSettings()
-                if (settings?.notificationKeepAlive == true) {
-                    syncWakeLock(settings.preventCpuSleep)
-                    val wakeTag = if (settings.preventCpuSleep) " · 防休眠已开" else ""
-                    val notif = buildNotification(
-                        title = "MultiTTS 听书助手后台保活中",
-                        text = "已常驻系统通知栏，听书/扫描/小模型复核防杀后台$wakeTag",
-                        isProxyRunning = false
-                    )
-                    enterForeground(notif)
-                    return START_STICKY
-                } else {
+                if (app == null || settings == null || !app.httpServer.isRunning) {
+                    // 极致省电：代理未运行时绝不白白常驻前台服务或持有唤醒锁
                     releaseWakeLock()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    idleSleepJob?.cancel()
+                    idleSleepJob = null
+                    stopForegroundCompat()
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (!settings.preventCpuSleep) {
+                    releaseWakeLock()
+                } else if (lastLiveTtsActivityMs > 0L && (System.currentTimeMillis() - lastLiveTtsActivityMs) < IDLE_SLEEP_TIMEOUT_MS) {
+                    acquireTimedWakeLock(IDLE_SLEEP_TIMEOUT_MS)
+                }
+                enterForeground(buildProxyRunningNotification(settings, idleSleeping = isInIdleSleep))
+                return START_STICKY
             }
-            ACTION_KEEP_ALIVE -> {
-                val settings = app?.proxySettingsStore?.currentSettings()
-                if (settings != null) {
-                    if (!settings.notificationKeepAlive && app.httpServer.isRunning.not()) {
-                        releaseWakeLock()
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
-                    syncWakeLock(settings.preventCpuSleep)
-                    val notif = if (app.httpServer.isRunning) {
-                        buildProxyRunningNotification(settings)
+            ACTION_TTS_ACTIVITY -> {
+                if (app != null && app.httpServer.isRunning) {
+                    val settings = app.proxySettingsStore.currentSettings()
+                    val wasSleeping = isInIdleSleep
+                    lastLiveTtsActivityMs = System.currentTimeMillis()
+                    isInIdleSleep = false
+                    if (settings.preventCpuSleep) {
+                        acquireTimedWakeLock(IDLE_SLEEP_TIMEOUT_MS)
                     } else {
-                        val wakeTag = if (settings.preventCpuSleep) " · 防休眠已开" else ""
-                        buildNotification(
-                            title = "MultiTTS 听书助手后台保活中",
-                            text = "已常驻系统通知栏，听书/扫描/小模型复核防杀后台$wakeTag",
-                            isProxyRunning = false
-                        )
+                        releaseWakeLock()
                     }
-                    enterForeground(notif)
+                    scheduleIdleSleepMonitor(app)
+                    if (wasSleeping) {
+                        updateNotification(buildProxyRunningNotification(settings, idleSleeping = false))
+                    }
                 }
                 return START_STICKY
             }
             else -> {
-                // ACTION_START：启动本地 HTTP TTS 代理 + 前台通知
+                // ACTION_START：启动本地 HTTP TTS 代理 + 前台通知（无听书请求前不抢先持有 WakeLock）
                 if (app != null) {
                     val settings = app.proxySettingsStore.currentSettings()
                     runCatching {
@@ -101,9 +110,9 @@ class SmartProxyForegroundService : Service() {
                         app.diagnostics.recordServerError("端口 ${settings.httpServerPort} 启动失败: ${err.message}")
                     }
                     app.modelLifecycleManager.startIdleWatchdog(settings.idleUnloadMinutes)
-                    syncWakeLock(settings.preventCpuSleep)
-                    val notif = buildProxyRunningNotification(settings)
-                    enterForeground(notif)
+                    isInIdleSleep = false
+                    releaseWakeLock()
+                    enterForeground(buildProxyRunningNotification(settings, idleSleeping = false))
                 }
                 return START_STICKY
             }
@@ -112,9 +121,53 @@ class SmartProxyForegroundService : Service() {
 
     override fun onDestroy() {
         val app = applicationContext as? MultiTtsApp
-        app?.httpServer?.stop()
-        releaseWakeLock()
+        stopProxyAndReleaseAll(app)
+        serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun stopProxyAndReleaseAll(app: MultiTtsApp?) {
+        idleSleepJob?.cancel()
+        idleSleepJob = null
+        isInIdleSleep = false
+        releaseWakeLock()
+        if (app != null) {
+            app.httpServer.stop()
+            app.chapterAudioPreloader.pausePrebuildingForIdle()
+            app.chapterPreloader.pauseForIdle()
+            app.downstreamClient.release()
+        }
+    }
+
+    /**
+     * 仅在发生过真实听书请求后启动单次空闲监控：
+     * 连续 5 分钟无新听书请求即释放 WakeLock、中止预读、卸载模型并解绑 MultiTTS，
+     * 随后退出协程（待机期间 0 唤醒）。
+     */
+    private fun scheduleIdleSleepMonitor(app: MultiTtsApp) {
+        if (idleSleepJob?.isActive == true) return
+        idleSleepJob = serviceScope.launch {
+            while (isActive && app.httpServer.isRunning) {
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastLiveTtsActivityMs
+                val remaining = IDLE_SLEEP_TIMEOUT_MS - elapsed
+                if (remaining <= 0L) {
+                    isInIdleSleep = true
+                    releaseWakeLock()
+                    app.chapterAudioPreloader.pausePrebuildingForIdle()
+                    app.chapterPreloader.pauseForIdle()
+                    app.modelLifecycleManager.unloadAllWithReport("听书空闲 5 分钟自动卸载模型")
+                    app.downstreamClient.release()
+                    val st = app.proxySettingsStore.currentSettings()
+                    if (app.httpServer.isRunning) {
+                        updateNotification(buildProxyRunningNotification(st, idleSleeping = true))
+                    }
+                    break
+                }
+                delay(remaining.coerceIn(15_000L, 60_000L))
+            }
+            idleSleepJob = null
+        }
     }
 
     private fun enterForeground(notif: Notification) {
@@ -127,7 +180,35 @@ class SmartProxyForegroundService : Service() {
         }
     }
 
-    private fun buildProxyRunningNotification(settings: com.multitts.assigner.proxy.compat.ProxySettings): Notification {
+    private fun updateNotification(notif: Notification) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, notif)
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+    }
+
+    private fun buildProxyRunningNotification(
+        settings: com.multitts.assigner.proxy.compat.ProxySettings,
+        idleSleeping: Boolean
+    ): Notification {
+        if (idleSleeping) {
+            return buildNotification(
+                title = "MultiTTS 听书代理待机中（已深度省电）",
+                text = "监听 127.0.0.1:${settings.httpServerPort} · 模型已卸载 · 唤醒锁已释放",
+                isProxyRunning = true
+            )
+        }
         val modeName = when (settings.inferenceMode) {
             InferenceMode.LIGHT_ONNX -> "轻量离线"
             InferenceMode.SMART_HYBRID -> "智能切换"
@@ -139,7 +220,7 @@ class SmartProxyForegroundService : Service() {
             DownstreamMode.HTTP_FORWARDER -> "HTTP 转发器"
             DownstreamMode.ANCHOR_COMPAT -> "隐形锚点兼容"
         }
-        val wakeTag = if (settings.preventCpuSleep) " · 防休眠" else ""
+        val wakeTag = if (settings.preventCpuSleep && wakeLock?.isHeld == true) " · 听书防休眠" else ""
         return buildNotification(
             title = "MultiTTS 听书助手代理运行中",
             text = "监听 127.0.0.1:${settings.httpServerPort} · $modeName · $driveName$wakeTag",
@@ -147,19 +228,17 @@ class SmartProxyForegroundService : Service() {
         )
     }
 
-    private fun syncWakeLock(enable: Boolean) {
-        if (enable) {
-            val current = wakeLock
-            if (current != null && current.isHeld) return
-            runCatching {
+    /** 按限时窗口动态续期 PARTIAL_WAKE_LOCK，防止异常退出或停播后永久锁死 CPU */
+    private fun acquireTimedWakeLock(timeoutMs: Long) {
+        runCatching {
+            val wl = wakeLock ?: run {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MultiTTSAssigner::KeepAliveWakeLock")
-                wl.setReferenceCounted(false)
-                wl.acquire()
-                wakeLock = wl
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MultiTTSAssigner::ActivePlaybackWakeLock").also {
+                    it.setReferenceCounted(false)
+                    wakeLock = it
+                }
             }
-        } else {
-            releaseWakeLock()
+            wl.acquire(timeoutMs.coerceIn(60_000L, 10 * 60_000L))
         }
     }
 
@@ -176,10 +255,10 @@ class SmartProxyForegroundService : Service() {
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val ch = NotificationChannel(
                     CHANNEL_ID,
-                    "MultiTTS 通知保活与听书代理",
-                    NotificationManager.IMPORTANCE_DEFAULT
+                    "MultiTTS 听书代理服务",
+                    NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "让应用常驻系统通知栏，保持听书代理、后台扫描与端侧小模型复核不被系统杀后台"
+                    description = "仅在开启听书代理时展示，空闲 5 分钟自动进入零唤醒深度省电"
                     setSound(null, null)
                     enableVibration(false)
                     setShowBadge(false)
@@ -204,7 +283,7 @@ class SmartProxyForegroundService : Service() {
             Intent(this, SmartProxyForegroundService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val actionLabel = if (isProxyRunning) "停止服务" else "关闭保活"
+        val actionLabel = if (isProxyRunning) "停止服务" else "关闭通知"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
@@ -212,7 +291,7 @@ class SmartProxyForegroundService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .addAction(0, actionLabel, stopIntent)
@@ -222,10 +301,15 @@ class SmartProxyForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "smart_proxy_channel_v2"
         const val NOTIF_ID = 18775
+        const val IDLE_SLEEP_TIMEOUT_MS = 5 * 60_000L
         const val ACTION_START = "com.multitts.assigner.proxy.START"
         const val ACTION_KEEP_ALIVE = "com.multitts.assigner.proxy.KEEP_ALIVE"
+        const val ACTION_TTS_ACTIVITY = "com.multitts.assigner.proxy.TTS_ACTIVITY"
         const val ACTION_STOP_PROXY = "com.multitts.assigner.proxy.STOP_PROXY"
         const val ACTION_STOP = "com.multitts.assigner.proxy.STOP"
+
+        @Volatile
+        private var lastActivityDispatchMs: Long = 0L
 
         fun start(context: Context) {
             val intent = Intent(context, SmartProxyForegroundService::class.java).setAction(ACTION_START)
@@ -234,7 +318,18 @@ class SmartProxyForegroundService : Service() {
 
         fun ensureKeepAlive(context: Context) {
             val intent = Intent(context, SmartProxyForegroundService::class.java).setAction(ACTION_KEEP_ALIVE)
-            startCompat(context, intent)
+            runCatching { context.startService(intent) }
+        }
+
+        /** 节流通知前台服务发生了真实听书请求（每 15 秒最多派发一次 Intent，兼顾零额外开销与动态续期） */
+        fun notifyLiveTtsActivity(context: Context) {
+            val app = context.applicationContext as? MultiTtsApp ?: return
+            if (!app.httpServer.isRunning) return
+            val now = System.currentTimeMillis()
+            if (now - lastActivityDispatchMs < 15_000L) return
+            lastActivityDispatchMs = now
+            val intent = Intent(context, SmartProxyForegroundService::class.java).setAction(ACTION_TTS_ACTIVITY)
+            runCatching { context.startService(intent) }
         }
 
         fun stopProxyOnly(context: Context) {

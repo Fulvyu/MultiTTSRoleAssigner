@@ -39,11 +39,14 @@ class OnnxDialogueAttributor(
     private val digitTokenIds: LongArray
 
     init {
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(numThreads.coerceIn(1, 4))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+        OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(numThreads.coerceIn(1, 4))
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            // 关闭 ONNX Runtime CPU 自旋等待，杜绝空闲驻留发热耗电
+            runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
+            runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+            session = env.createSession(modelFilePath, opts)
         }
-        session = env.createSession(modelFilePath, opts)
         inputNames = session.inputNames
         val eqEnc = tokenizer.encode("=", maxSeqLen = 8).inputIds
         eqTokenId = if (eqEnc.size >= 3) eqEnc[1] else -1L

@@ -63,6 +63,8 @@ class ChapterDialoguePreloader(
     @Volatile
     private var lastTriggerAtMs: Long = 0L
     @Volatile
+    private var lastLivePlayedAtMs: Long = 0L
+    @Volatile
     private var lastLocatedBook: String = ""
     @Volatile
     private var lastLocatedChapterIdx: Int = -1
@@ -80,7 +82,8 @@ class ChapterDialoguePreloader(
 
     /** 实时听书每播放一段时调用，节流触发后台滑动预读（增强精准与智能切换模式均生效） */
     fun onParagraphPlayed(bookKey: String, paragraph: String, settings: ProxySettings) {
-        if (settings.preloadChapterCount <= 0) {
+        lastLivePlayedAtMs = System.currentTimeMillis()
+        if (modelLifecycleManager.isModelPaused() || settings.preloadChapterCount <= 0) {
             activeJob?.cancel()
             return
         }
@@ -106,6 +109,11 @@ class ChapterDialoguePreloader(
                 preloadWindowForSnippet(bookKey, sampleSnippet, settings)
             }
         }
+    }
+
+    fun pauseForIdle() {
+        activeJob?.cancel()
+        activeJob = null
     }
 
     fun clearCache() {
@@ -278,6 +286,10 @@ class ChapterDialoguePreloader(
 
         for (i in paragraphs.indices) {
             yield()
+            if (modelLifecycleManager.isModelPaused()) return
+            if (lastLivePlayedAtMs > 0L && (System.currentTimeMillis() - lastLivePlayedAtMs) >= IDLE_PRELOAD_STOP_MS) {
+                return
+            }
             val para = paragraphs[i]
             val lookahead = paragraphs.getOrNull(i + 1)
             val segments = TextSegmenter.segmentParagraph(
@@ -439,6 +451,8 @@ class ChapterDialoguePreloader(
     }
 
     companion object {
+        private const val IDLE_PRELOAD_STOP_MS = 5 * 60_000L
+
         internal fun normalizeText(text: String): String {
             return text.replace(Regex("""[\s“”「」『』"'.,，。！？!?：:；;—\-…]"""), "")
         }

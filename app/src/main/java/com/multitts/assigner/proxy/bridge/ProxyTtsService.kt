@@ -57,6 +57,7 @@ class ProxyTtsService : TextToSpeechService() {
             bookName = resolvedBook,
             textPreview = text
         )
+        SmartProxyForegroundService.notifyLiveTtsActivity(app)
 
         val preloadedWav = app.chapterAudioPreloader.lookupCachedWav(resolvedBook, text, settings)
         val mergedWav = if (preloadedWav != null && preloadedWav.size > 44) {

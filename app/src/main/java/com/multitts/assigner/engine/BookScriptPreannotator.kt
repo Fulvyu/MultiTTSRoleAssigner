@@ -110,15 +110,22 @@ class BookScriptPreannotator(
                 )
             )
 
+            if (modelLifecycleManager.isModelPaused()) {
+                return@withContext Result.failure(
+                    IllegalStateException("端侧模型已手动暂停，请先在首页或「更多 -> 端侧大模型」点击恢复后再试")
+                )
+            }
             val backend = modelLifecycleManager.acquireLocalLlmOrNull(
                 settings = settings,
                 allowCoResideWithOnnx = false
             ) ?: return@withContext Result.failure(
-                IllegalStateException("未配置可用本地 LLM，请先在「更多 -> 端侧小模型」导入 Qwen3.5-2B/4B .gguf")
+                IllegalStateException("未配置可用本地 LLM，请先在「更多 -> 端侧大模型」导入 Qwen3.5-2B/4B .gguf")
             )
             if (!backend.probeReady()) {
+                val reason = backend.lastLoadError()?.takeIf { it.isNotBlank() }
+                    ?: "请检查已导入的 .gguf 模型文件或本地 llama-server"
                 return@withContext Result.failure(
-                    IllegalStateException("本地模型未就绪，请检查已导入的 .gguf 模型文件或本地 llama-server")
+                    IllegalStateException("本地模型未就绪：$reason")
                 )
             }
             val modelLabel = File(settings.ggufModelPath).name.ifBlank { "LocalLLM" }

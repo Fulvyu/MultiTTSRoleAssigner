@@ -1,6 +1,6 @@
 # MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.1`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.2`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
@@ -28,6 +28,11 @@
    - **防卡顿预读**：L1 内存 + L2 磁盘两级 WAV 音频缓存（`>=85%` 模糊命中）、8774 端口 60s 熔断器与前台实时抢占，显著降低听书卡顿；
    - **安全与并发加固**：`android:allowBackup="false"`、Shizuku Shell 参数严格转义与路径校验、`LegadoHttpTtsServer` 协程化与来源校验、`LlmRefiner` 拒绝公网明文 HTTP、导入与音频读取大小上限保护。
 
+6. **Qwen3.5 无损兼容、模型状态检测与极致省电（v8.0.2）**
+   - **Qwen3.5 融合张量零损自动适配**：自动检测并无损拆分新版 `llama.cpp` 导出的 `attn_qkv_gate` / `ssm_beta_alpha` 融合张量及孤立 MTP 层声明，透出真实加载异常并内置加载失败熔断；
+   - **模型管理与状态检测 + 首页状态栏**：实时显示各模型驻留与 Native 内存占用、支持「暂停模型（锁定防重载）」「卸载内存（展示释放前后对比）」「移除模型文件」三动作及「一键实测推理」；
+   - **按需保活与后台零唤醒**：前台生命周期驱动 UI 刷新（切后台/熄屏零轮询），关闭 ONNX 线程自旋，仅在真实听书期间动态续期防休眠锁，连续 5 分钟无请求自动停止预读、卸载模型并解绑下游 MultiTTS。
+
 ---
 
 ## 本地开发与构建
@@ -49,4 +54,4 @@ python tools/download_bert_ner.py
 .\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.1.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。
+输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.2.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。

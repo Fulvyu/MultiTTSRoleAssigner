@@ -76,11 +76,14 @@ class OnnxBertNer(
         bNameLabelIdx = idToLabel.indexOf("B-name")
         sNameLabelIdx = idToLabel.indexOf("S-name")
 
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(numThreads.coerceIn(1, 8))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+        OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(numThreads.coerceIn(1, 8))
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            // 关闭 ONNX Runtime CPU 自旋等待，彻底消除空闲与后台期间的高功耗发烫
+            runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
+            runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+            session = env.createSession(modelFilePath, opts)
         }
-        session = env.createSession(modelFilePath, opts)
         inputNames = session.inputNames
     }
 

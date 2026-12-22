@@ -327,6 +327,15 @@ class ChapterAudioPreloader(
     private var prebuildJob: Job? = null
     @Volatile
     private var lastLocateFailAtMs: Long = 0L
+    @Volatile
+    private var lastLiveServedAtMs: Long = 0L
+
+    /** 空闲或停止代理时中止后台预合成（保留已落盘音频缓存），杜绝停播后整夜后台合成发热 */
+    fun pausePrebuildingForIdle() {
+        prebuildJob?.cancel()
+        prebuildJob = null
+        emitStats(isPrebuilding = false, statusText = "空闲待机（已暂停预读）")
+    }
 
     /** 通知有实时 TTS 请求进入：立即抢占并中断正在跑的后台预读切片释放 synthMutex */
     fun onLiveRequestStart() {
@@ -375,6 +384,7 @@ class ChapterAudioPreloader(
      * 实时 TTS 返回后异步调用：推进游标并确保按用户设置的预加载章节数（0~5 章）在后台持续预合成。
      */
     fun onParagraphServed(bookKey: String, paragraph: String, settings: ProxySettings) {
+        lastLiveServedAtMs = System.currentTimeMillis()
         val preloadCount = settings.preloadChapterCount.coerceIn(0, 5)
         if (preloadCount <= 0) {
             prebuildJob?.cancel()
@@ -510,6 +520,10 @@ class ChapterAudioPreloader(
         emitStats(isPrebuilding = true, statusText = "正在预读后续章节音频...")
 
         while (scope.isActive && activeBookKey == bookKey && cacheEpoch.get() == startEpoch) {
+            if (lastLiveServedAtMs > 0L && (System.currentTimeMillis() - lastLiveServedAtMs) >= IDLE_PRELOAD_STOP_MS) {
+                emitStats(isPrebuilding = false, statusText = "听书已空闲，自动暂停预读")
+                break
+            }
             val curSettings = settingsProvider()
             val preloadCount = curSettings.preloadChapterCount.coerceIn(0, 5)
             if (preloadCount <= 0) break
@@ -910,6 +924,7 @@ class ChapterAudioPreloader(
 
     companion object {
         private const val LIVE_GRACE_DELAY_MS = 220L
+        private const val IDLE_PRELOAD_STOP_MS = 5 * 60_000L
 
         internal fun normalizeForAudioKey(text: String): String {
             return ChapterDialoguePreloader.normalizeText(

@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,17 +19,24 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Rule
@@ -36,16 +44,19 @@ import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,16 +65,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.proxy.compat.DownstreamMode
+import com.multitts.assigner.proxy.inference.ModelHealthState
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoMenuItemRow
+import com.multitts.assigner.ui.components.BentoMiniTag
 import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.BentoSubPageScaffold
 import com.multitts.assigner.ui.components.BentoSwitchRow
@@ -464,23 +481,44 @@ fun TextRulesSubScreen(
     }
 }
 
-/** 二级页：增强档端侧大模型 (GGUF) 与内存保护（下方附带灰色小字可复制下载链接） */
+/** 二级页：增强档端侧大模型 (GGUF) 管理与实时状态检测中心 */
 @Composable
 fun LocalLlmSubScreen(
     viewModel: ProxyViewModel,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalBentoPalette.current
     val settings by viewModel.settings.collectAsState()
     val ggufInfo by viewModel.ggufInfo.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
+    val modelStatus by viewModel.modelRuntimeStatus.collectAsState()
+    val selfTestResult by viewModel.selfTestResult.collectAsState()
+    val isTesting by viewModel.isRunningSelfTest.collectAsState()
+    val opProgress by viewModel.ggufOperationProgress.collectAsState()
+    var showRemoveConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.inspectImportedGgufAsync()
+            viewModel.syncForegroundSnapshot()
+        }
+    }
 
     val importGgufLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importGgufModel(uri)
     }
 
-    BentoSubPageScaffold(title = "增强档端侧大模型", onBack = onBack) { inner ->
+    val hasImportedGguf = settings.ggufModelPath.isNotBlank() && settings.ggufModelName.isNotBlank()
+    val (badgeLabel, badgeBg, badgeFg) = when (modelStatus.healthState) {
+        ModelHealthState.PAUSED -> Triple("已手动暂停", Color(0xFFFFF3E0), Color(0xFFE67E22))
+        ModelHealthState.LOADED_READY -> Triple("已驻留内存", palette.statusGreenBg, palette.statusGreen)
+        ModelHealthState.ERROR -> Triple("加载异常", palette.dangerSoft, palette.danger)
+        ModelHealthState.UNLOADED -> Triple("已完全卸载 (0MB)", palette.nestedTile, palette.textSecondary)
+    }
+
+    BentoSubPageScaffold(title = "端侧模型管理与状态检测", onBack = onBack) { inner ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -490,40 +528,265 @@ fun LocalLlmSubScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 卡片 1：实时状态检测与三动作控制（暂停模型 / 卸载内存 / 移除模型文件）
             BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("当前内存占用", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Spacer(Modifier.height(4.dp))
-                Text("${mem.totalMb} MB · ${mem.engineSummary}", fontSize = 13.sp, color = palette.textSecondary)
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = { viewModel.releaseLoadedModels() },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.padding(end = 6.dp))
-                    Text("立即释放模型内存")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(badgeFg)
+                        )
+                        Text("实时运行与卸载状态", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    }
+                    BentoMiniTag(badgeLabel, badgeBg, badgeFg)
+                }
+                Spacer(Modifier.height(10.dp))
+
+                ModelStatusDetailRow(
+                    label = "ONNX 人名识别 (NER)",
+                    value = if (modelStatus.onnxNerLoaded) "已加载驻留" else "已卸载 (0MB)",
+                    active = modelStatus.onnxNerLoaded
+                )
+                ModelStatusDetailRow(
+                    label = "ONNX 对白归属分类器",
+                    value = if (modelStatus.onnxAttributorLoaded) "已加载驻留" else "已卸载 (0MB)",
+                    active = modelStatus.onnxAttributorLoaded
+                )
+                ModelStatusDetailRow(
+                    label = "端侧大模型 (GGUF)",
+                    value = when {
+                        modelStatus.localLlmLoadedInMemory -> "已加载驻留内存"
+                        modelStatus.isPaused -> "已暂停（禁止自动重载）"
+                        hasImportedGguf -> "已导入未加载 (0MB)"
+                        else -> "未导入"
+                    },
+                    active = modelStatus.localLlmLoadedInMemory
+                )
+                ModelStatusDetailRow(
+                    label = "原生内存 / 应用总内存",
+                    value = "Native ${mem.nativeModelMb} MB / 总计 ${mem.totalMb} MB",
+                    active = modelStatus.hasAnyModelInMemory
+                )
+
+                if (modelStatus.lastActionNote.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.nestedTile)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = modelStatus.lastActionNote,
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+
+                if (!modelStatus.lastLoadError.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.dangerSoft)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = palette.danger,
+                            modifier = Modifier.size(16.dp).padding(top = 1.dp)
+                        )
+                        Text(
+                            text = "最近异常：${modelStatus.lastLoadError}",
+                            fontSize = 12.sp,
+                            color = palette.danger
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = { viewModel.toggleModelsPaused() },
+                        enabled = !isTesting && opProgress == null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (modelStatus.isPaused) Icons.Default.PlayCircle else Icons.Default.PauseCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (modelStatus.isPaused) "恢复模型" else "暂停模型", fontSize = 13.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.releaseLoadedModels() },
+                        enabled = !isTesting && opProgress == null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("卸载内存", fontSize = 13.sp)
+                    }
+                }
+                if (hasImportedGguf) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showRemoveConfirm = true },
+                        enabled = !isTesting && opProgress == null,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.danger)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteForever,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("移除已导入模型文件（释放 ${settings.ggufModelSizeMb} MB 存储）", fontSize = 13.sp)
+                    }
                 }
             }
 
+            // 卡片 2：模型兼容性检测与一键实测推理
             BentoCard(contentPadding = PaddingValues(16.dp)) {
-                Text("外置 GGUF 模型管理", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Spacer(Modifier.height(4.dp))
+                Text("模型可用性检测与一键实测", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (settings.ggufModelName.isNotBlank()) {
-                        "已导入：${settings.ggufModelName} (${settings.ggufModelSizeMb} MB) · 已内置 llama.cpp 引擎，离线直跑无需 Termux"
+                    text = if (hasImportedGguf) {
+                        "当前模型：${settings.ggufModelName} (${settings.ggufModelSizeMb} MB)"
                     } else {
-                        "未导入外置模型（已内置 llama.cpp 推理引擎，导入 .gguf 即可纯离线运行）"
+                        "尚未导入本地 .gguf 模型（已内置 arm64 llama.cpp 推理引擎，导入即可离线直跑）"
                     },
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
                 ggufInfo?.let { info ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(info.advice, fontSize = 12.sp, color = palette.accent)
+                    Spacer(Modifier.height(6.dp))
+                    if (info.compatSummary.isNotBlank()) {
+                        Text(
+                            text = info.compatSummary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (!info.isValid) palette.danger else if (info.needsCompatPatch) Color(0xFFE67E22) else palette.statusGreen
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(info.advice, fontSize = 11.sp, color = palette.textSecondary)
                 }
+
+                if (opProgress != null) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(4.dp))
+                    Text(opProgress.orEmpty(), fontSize = 12.sp, color = palette.accent)
+                }
+
+                selfTestResult?.let { test ->
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (test.ok) palette.statusGreenBg else palette.dangerSoft)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = if (test.ok) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = if (test.ok) palette.statusGreen else palette.danger,
+                            modifier = Modifier.size(16.dp).padding(top = 1.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (test.ok) {
+                                    "实测通过 · 加载 ${test.loadMs}ms · 推理 ${test.inferMs}ms"
+                                } else {
+                                    "实测失败 · ${test.errorDetail ?: "模型未能返回有效结果"}"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (test.ok) palette.statusGreen else palette.danger
+                            )
+                            if (test.ok && test.rawOutput.isNotBlank()) {
+                                Text(
+                                    text = "对白归属样测结果：${test.rawOutput}",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            if (test.compatMessage.isNotBlank()) {
+                                Text(
+                                    text = test.compatMessage,
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { viewModel.runLlmDiagnosticSelfTest() },
+                    enabled = !isTesting && opProgress == null && (hasImportedGguf || settings.localLlmEndpoint.isNotBlank()),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = when {
+                            isTesting -> "正在检测与实测推理..."
+                            modelStatus.isPaused -> "恢复并一键实测推理"
+                            ggufInfo?.needsCompatPatch == true -> "自动适配兼容格式并实测"
+                            else -> "一键检测并实测推理"
+                        },
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
+            // 卡片 3：导入新模型与推理参数配置
+            BentoCard(contentPadding = PaddingValues(16.dp)) {
+                Text("导入模型与参数配置", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "支持 0.5B~4B GGUF 模型；导入新版 Qwen3.5 融合权重时将自动无损转换适配内置引擎。",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
                 Spacer(Modifier.height(10.dp))
                 FilledTonalButton(
                     onClick = { importGgufLauncher.launch(arrayOf("*/*")) },
+                    enabled = !isTesting && opProgress == null,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -533,7 +796,7 @@ fun LocalLlmSubScreen(
                 OutlinedTextField(
                     value = settings.localLlmEndpoint,
                     onValueChange = { v -> viewModel.updateSettings { it.copy(localLlmEndpoint = v) } },
-                    label = { Text("本机离线推理地址") },
+                    label = { Text("本机离线推理地址（兜底 llama-server）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -563,6 +826,57 @@ fun LocalLlmSubScreen(
                 }
             )
         }
+    }
+
+    if (showRemoveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRemoveConfirm = false },
+            title = { Text("确认移除已导入的模型文件？") },
+            text = {
+                Text(
+                    "将立即卸载内存中的模型句柄，并从应用私有目录永久删除「${settings.ggufModelName}」（释放约 ${settings.ggufModelSizeMb} MB 存储空间）。你保存在外部存储的原始文件不受影响。",
+                    fontSize = 13.sp,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRemoveConfirm = false
+                        viewModel.removeImportedGgufModel()
+                    }
+                ) {
+                    Text("确认移除", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ModelStatusDetailRow(
+    label: String,
+    value: String,
+    active: Boolean
+) {
+    val palette = LocalBentoPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 12.sp, color = palette.textSecondary)
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (active) palette.statusGreen else palette.textPrimary
+        )
     }
 }
 

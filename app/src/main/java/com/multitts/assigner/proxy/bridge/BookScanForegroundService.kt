@@ -43,6 +43,8 @@ class BookScanForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                val reqGen = intent?.getLongExtra(EXTRA_SESSION_GEN, -1L) ?: -1L
+                val isStaleSession = reqGen >= 0L && reqGen < activeSessionGen.get()
                 val stage = intent?.getStringExtra(EXTRA_STAGE).orEmpty().ifBlank { "后台文本扫描中" }
                 val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
                 val progressPct = intent?.getIntExtra(EXTRA_PROGRESS_PCT, 0)?.coerceIn(0, 100) ?: 0
@@ -61,9 +63,14 @@ class BookScanForegroundService : Service() {
                         }
                         isForeground = true
                     }
-                } else {
+                } else if (!isStaleSession) {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     runCatching { nm.notify(NOTIFICATION_ID, notification) }
+                }
+                if (isStaleSession) {
+                    // 任务已在 startForegroundService 排队期间结束，满足系统前台契约后立即停止，防止残留常驻
+                    stopSelfSafely()
+                    return START_NOT_STICKY
                 }
             }
         }
@@ -154,20 +161,25 @@ class BookScanForegroundService : Service() {
         private const val EXTRA_DETAIL = "extra_detail"
         private const val EXTRA_PROGRESS_PCT = "extra_progress_pct"
         private const val EXTRA_ROLES = "extra_roles"
+        private const val EXTRA_SESSION_GEN = "extra_session_gen"
 
         @Volatile
         private var isForeground: Boolean = false
+
+        private val activeSessionGen = java.util.concurrent.atomic.AtomicLong(0L)
 
         @Volatile
         var onStopRequested: (() -> Unit)? = null
 
         fun startOrUpdate(context: Context, progress: ScanProgress) {
+            val gen = activeSessionGen.get()
             val intent = Intent(context, BookScanForegroundService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_STAGE, progress.stage)
                 putExtra(EXTRA_DETAIL, progress.detail)
                 putExtra(EXTRA_PROGRESS_PCT, (progress.progress.coerceIn(0f, 1f) * 100f).roundToInt())
                 putExtra(EXTRA_ROLES, progress.discoveredRoles)
+                putExtra(EXTRA_SESSION_GEN, gen)
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
@@ -175,6 +187,7 @@ class BookScanForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            activeSessionGen.incrementAndGet()
             val intent = Intent(context, BookScanForegroundService::class.java).apply {
                 action = ACTION_FINISH
             }

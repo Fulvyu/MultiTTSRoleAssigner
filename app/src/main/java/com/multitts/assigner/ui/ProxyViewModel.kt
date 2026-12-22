@@ -37,8 +37,11 @@ import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
 import com.multitts.assigner.proxy.compat.VoiceSwitchStatus
 import com.multitts.assigner.proxy.compat.toVoiceSpeaker
+import com.multitts.assigner.proxy.inference.GgufCompatPatcher
 import com.multitts.assigner.proxy.inference.GgufHeaderInspector
 import com.multitts.assigner.proxy.inference.GgufInspection
+import com.multitts.assigner.proxy.inference.LlmSelfTestResult
+import com.multitts.assigner.proxy.inference.ModelRuntimeStatus
 import com.multitts.assigner.proxy.rules.AudioEffectAssetEntry
 import com.multitts.assigner.proxy.rules.CustomReadingRule
 import com.multitts.assigner.proxy.rules.EditableReadingRule
@@ -91,6 +94,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
     val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
     val preloadStats: StateFlow<AudioPreloadStats> = app.chapterAudioPreloader.stats
+    val modelRuntimeStatus: StateFlow<ModelRuntimeStatus> = app.modelLifecycleManager.runtimeStatus
     val soundRuleStats: StateFlow<SoundAndRuleStats> = app.soundAndRuleRepository.stats
     val customReadingRules: StateFlow<List<CustomReadingRule>> = app.soundAndRuleRepository.customRules
     val readingRules: StateFlow<List<EditableReadingRule>> = app.soundAndRuleRepository.readingRules
@@ -151,6 +155,15 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     private val _ggufInfo = MutableStateFlow<GgufInspection?>(null)
     val ggufInfo: StateFlow<GgufInspection?> = _ggufInfo.asStateFlow()
 
+    private val _selfTestResult = MutableStateFlow<LlmSelfTestResult?>(null)
+    val selfTestResult: StateFlow<LlmSelfTestResult?> = _selfTestResult.asStateFlow()
+
+    private val _isRunningSelfTest = MutableStateFlow(false)
+    val isRunningSelfTest: StateFlow<Boolean> = _isRunningSelfTest.asStateFlow()
+
+    private val _ggufOperationProgress = MutableStateFlow<String?>(null)
+    val ggufOperationProgress: StateFlow<String?> = _ggufOperationProgress.asStateFlow()
+
     private val _sandboxResults = MutableStateFlow<List<SandboxComparisonRow>>(emptyList())
     val sandboxResults: StateFlow<List<SandboxComparisonRow>> = _sandboxResults.asStateFlow()
 
@@ -169,6 +182,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshRolesSnapshot()
         probeDownstream(silent = true)
+        inspectImportedGgufAsync()
         viewModelScope.launch {
             books.collect {
                 delay(150L)
@@ -181,18 +195,22 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            while (isActive) {
+            modelRuntimeStatus.collect {
                 _memoryStats.value = readMemorySnapshot()
-                val running = app.httpServer.isRunning
-                if (_serviceRunning.value != running) {
-                    _serviceRunning.value = running
-                    if (running && _serviceStartedAtMs.value == null) {
-                        _serviceStartedAtMs.value = System.currentTimeMillis()
-                    } else if (!running) {
-                        _serviceStartedAtMs.value = null
-                    }
-                }
-                delay(2000L)
+            }
+        }
+    }
+
+    /** 仅在界面处于前台（STARTED）时由 Compose 生命周期驱动刷新，切后台/熄屏绝对零唤醒 */
+    fun syncForegroundSnapshot() {
+        _memoryStats.value = readMemorySnapshot()
+        val running = app.httpServer.isRunning
+        if (_serviceRunning.value != running) {
+            _serviceRunning.value = running
+            if (running && _serviceStartedAtMs.value == null) {
+                _serviceStartedAtMs.value = System.currentTimeMillis()
+            } else if (!running) {
+                _serviceStartedAtMs.value = null
             }
         }
     }
@@ -208,9 +226,12 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         if (app.httpServer.isRunning) {
             SmartProxyForegroundService.stopProxyOnly(app)
             app.httpServer.stop()
+            app.chapterAudioPreloader.pausePrebuildingForIdle()
+            app.chapterPreloader.pauseForIdle()
+            app.downstreamClient.release()
             _serviceRunning.value = false
             _serviceStartedAtMs.value = null
-            postNotice("智能配音服务已暂停", showToast = true)
+            postNotice("智能配音服务已暂停（已停止后台预读并释放 MultiTTS 连接）", showToast = true)
         } else {
             SmartProxyForegroundService.start(app)
             _serviceRunning.value = true
@@ -222,31 +243,33 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setNotificationKeepAlive(enabled: Boolean) {
         app.proxySettingsStore.update { it.copy(notificationKeepAlive = enabled) }
-        if (enabled) {
+        if (app.httpServer.isRunning) {
             SmartProxyForegroundService.ensureKeepAlive(app)
-            postNotice("通知保活已开启，已常驻系统通知栏", showToast = true)
         } else {
-            if (!app.httpServer.isRunning) {
-                SmartProxyForegroundService.stop(app)
-            } else {
-                SmartProxyForegroundService.ensureKeepAlive(app)
-            }
-            postNotice("通知保活已关闭", showToast = true)
+            SmartProxyForegroundService.stop(app)
         }
+        postNotice(
+            if (enabled) "已开启听书期间通知保活（未开代理时自动休眠不耗电）" else "已关闭通知保活",
+            showToast = true
+        )
     }
 
     fun setPreventCpuSleep(enabled: Boolean) {
         app.proxySettingsStore.update { it.copy(preventCpuSleep = enabled) }
-        if (app.httpServer.isRunning || settings.value.notificationKeepAlive) {
+        if (app.httpServer.isRunning) {
             SmartProxyForegroundService.ensureKeepAlive(app)
         }
-        val msg = if (enabled) "已开启阻止休眠（持有 CPU 唤醒锁）" else "已关闭阻止休眠"
+        val msg = if (enabled) {
+            "已开启听书动态防休眠（仅播放期间生效，无请求 5 分钟自动释放）"
+        } else {
+            "已关闭防休眠唤醒锁"
+        }
         postNotice(msg, showToast = true)
     }
 
     fun syncKeepAliveOnStartup() {
-        val st = settings.value
-        if (st.notificationKeepAlive && !app.httpServer.isRunning) {
+        // v8.0.2 极致省电：代理未运行时绝不自动拉起前台保活服务
+        if (app.httpServer.isRunning) {
             SmartProxyForegroundService.ensureKeepAlive(app)
         }
     }
@@ -274,6 +297,10 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             val st = settings.value
             val res = app.downstreamClient.probeStatus(st)
             _probeResult.value = res
+            // 代理未开启时，静默探测完毕立即解绑临时 MultiTTS 连接，防止后台拖着 MultiTTS 常驻耗电
+            if (silent && !app.httpServer.isRunning) {
+                app.downstreamClient.release()
+            }
             if (res.forwarderOnline) {
                 val baseUrl = "http://${st.downstreamHost}:${st.downstreamPort}"
                 val synced = app.downstreamClient.fetchForwarderVoices(baseUrl)
@@ -397,9 +424,177 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun releaseLoadedModels() {
-        app.modelLifecycleManager.unloadAll()
-        refreshMemoryStats()
-        postNotice("已手动卸载端侧模型并释放原生内存", showToast = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            app.chapterPreloader.pauseForIdle()
+            val report = app.modelLifecycleManager.unloadAllWithReport("已手动卸载全部端侧模型")
+            if (!app.httpServer.isRunning) {
+                app.downstreamClient.release()
+            }
+            refreshMemoryStats()
+            val msg = if (report.hadLoadedModels) {
+                if (report.freedNativeMb > 0) {
+                    "已彻底卸载模型：Native 内存 ${report.beforeNativeMb}MB → ${report.afterNativeMb}MB（释放 ${report.freedNativeMb}MB）"
+                } else {
+                    "已彻底卸载全部模型句柄（当前 Native ${report.afterNativeMb}MB）"
+                }
+            } else {
+                "所有模型均已处于未加载状态（0MB 驻留）"
+            }
+            postNotice(msg, showToast = true)
+        }
+    }
+
+    fun setModelsPaused(paused: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.proxySettingsStore.update { it.copy(modelsPaused = paused) }
+            if (paused) {
+                app.chapterPreloader.pauseForIdle()
+                val report = app.modelLifecycleManager.pauseAllModels()
+                if (!app.httpServer.isRunning) {
+                    app.downstreamClient.release()
+                }
+                refreshMemoryStats()
+                val suffix = if (report.hadLoadedModels) {
+                    "（Native ${report.beforeNativeMb}MB → ${report.afterNativeMb}MB）"
+                } else {
+                    "（当前 0MB 驻留）"
+                }
+                postNotice("已暂停端侧模型并锁定，听书与后台不会自动重载$suffix", showToast = true)
+            } else {
+                app.modelLifecycleManager.resumeModels()
+                refreshMemoryStats()
+                postNotice("已恢复端侧模型，将在需要时按需自动加载", showToast = true)
+            }
+        }
+    }
+
+    fun toggleModelsPaused() {
+        setModelsPaused(!app.modelLifecycleManager.isModelPaused())
+    }
+
+    fun inspectImportedGgufAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val path = settings.value.ggufModelPath
+            if (path.isBlank()) {
+                _ggufInfo.value = null
+                return@launch
+            }
+            val file = File(path)
+            _ggufInfo.value = GgufHeaderInspector.inspect(file)
+            app.modelLifecycleManager.refreshRuntimeStatus()
+            refreshMemoryStats()
+        }
+    }
+
+    /** 彻底移除已导入的本地 .gguf 文件（先卸载内存，再删除私有目录文件并清空配置） */
+    fun removeImportedGgufModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.chapterPreloader.pauseForIdle()
+            app.modelLifecycleManager.unloadAllWithReport("移除已导入 GGUF 模型")
+            val oldPath = settings.value.ggufModelPath
+            val ggufDir = File(app.filesDir, "gguf")
+            var freedFileMb = 0L
+            if (oldPath.isNotBlank()) {
+                val target = File(oldPath)
+                runCatching {
+                    val canonicalDir = ggufDir.canonicalPath
+                    val canonicalTarget = target.canonicalPath
+                    if (canonicalTarget.startsWith(canonicalDir + File.separator) && target.exists()) {
+                        freedFileMb = target.length() / (1024L * 1024L)
+                        target.delete()
+                    }
+                    File(target.parentFile, "${target.name}.compat.tmp").delete()
+                    File(target.parentFile, "${target.name}.orig.bak").delete()
+                }
+            }
+            app.proxySettingsStore.update {
+                it.copy(
+                    ggufModelPath = "",
+                    ggufModelName = "",
+                    ggufModelSizeMb = 0L
+                )
+            }
+            _ggufInfo.value = null
+            _selfTestResult.value = null
+            app.modelLifecycleManager.refreshRuntimeStatus("已移除本地 GGUF 模型文件并清空内存")
+            refreshMemoryStats()
+            val sizeNote = if (freedFileMb > 0L) "（已释放 ${freedFileMb}MB 存储空间）" else ""
+            postNotice("已卸载并彻底移除本地 GGUF 模型文件$sizeNote", showToast = true)
+        }
+    }
+
+    /** 一键检测并实测本地 GGUF 模型（必要时先自动无损适配 Qwen3.5 融合张量，再真加载跑一条对白推理） */
+    fun runLlmDiagnosticSelfTest() {
+        if (_isRunningSelfTest.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRunningSelfTest.value = true
+            _selfTestResult.value = null
+            try {
+                if (app.modelLifecycleManager.isModelPaused()) {
+                    app.proxySettingsStore.update { it.copy(modelsPaused = false) }
+                    app.modelLifecycleManager.resumeModels()
+                }
+                val st = settings.value
+                val path = st.ggufModelPath
+                if (path.isNotBlank()) {
+                    val file = File(path)
+                    _ggufOperationProgress.value = "正在检视 GGUF 架构与张量布局..."
+                    val preInfo = GgufCompatPatcher.inspectDeep(file)
+                    _ggufInfo.value = preInfo
+                    if (!preInfo.isValid) {
+                        val fail = LlmSelfTestResult(ok = false, errorDetail = preInfo.advice)
+                        _selfTestResult.value = fail
+                        postNotice("模型检测未通过：${preInfo.advice}", showToast = true)
+                        return@launch
+                    }
+                    if (preInfo.needsCompatPatch) {
+                        // 先卸载可能存在的旧句柄再原地零损转换
+                        app.modelLifecycleManager.unloadAllWithReport("准备兼容适配 Qwen3.5 融合张量")
+                        val patchRes = GgufCompatPatcher.ensureEngineCompatible(file) { _, msg ->
+                            _ggufOperationProgress.value = msg
+                        }
+                        if (!patchRes.success) {
+                            val fail = LlmSelfTestResult(ok = false, errorDetail = patchRes.message)
+                            _selfTestResult.value = fail
+                            postNotice("兼容适配失败：${patchRes.message}", showToast = true)
+                            return@launch
+                        }
+                        _ggufInfo.value = GgufCompatPatcher.inspectDeep(file)
+                    }
+                }
+                _ggufOperationProgress.value = "正在加载模型并执行真实对白推理自检..."
+                val backend = app.modelLifecycleManager.acquireLocalLlmOrNull(
+                    settings = settings.value,
+                    allowCoResideWithOnnx = (settings.value.inferenceMode == InferenceMode.SMART_HYBRID),
+                    ignorePauseForDiagnostic = true
+                )
+                if (backend == null) {
+                    val fail = LlmSelfTestResult(ok = false, errorDetail = "未获取到端侧 LLM 实例")
+                    _selfTestResult.value = fail
+                    postNotice("模型实测失败：未获取到端侧 LLM 实例", showToast = true)
+                    return@launch
+                }
+                val res = backend.runSelfTest()
+                _selfTestResult.value = res
+                app.modelLifecycleManager.refreshRuntimeStatus(
+                    note = if (res.ok) {
+                        "模型实测正常：加载 ${res.loadMs}ms · 推理 ${res.inferMs}ms · 判定 ${res.parsedSpeaker}"
+                    } else {
+                        "模型实测失败：${res.errorDetail ?: "未知原因"}"
+                    }
+                )
+                refreshMemoryStats()
+                if (res.ok) {
+                    val patchTag = if (res.compatPatched) "（已完成 Qwen3.5 零损兼容适配）" else ""
+                    postNotice("模型实测通过$patchTag：加载 ${res.loadMs}ms，推理 ${res.inferMs}ms", showToast = true)
+                } else {
+                    postNotice("模型实测失败：${res.errorDetail ?: "请检查模型文件"}", showToast = true)
+                }
+            } finally {
+                _ggufOperationProgress.value = null
+                _isRunningSelfTest.value = false
+            }
+        }
     }
 
     private fun readMemorySnapshot(): MemoryStats {
@@ -799,36 +994,69 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 导入并检视外置 GGUF 小模型文件 */
+    /** 导入并深度检视外置 GGUF 小模型文件（检测到新版 Qwen3.5 融合张量时自动零损适配） */
     fun importGgufModel(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            val fileName = queryFileName(uri) ?: "local_llm.gguf"
-            val dir = File(app.filesDir, "gguf")
-            if (!dir.exists()) dir.mkdirs()
-            val target = File(dir, fileName)
-            val copyRes = runCatching {
-                app.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(target).use { out -> input.copyTo(out, bufferSize = 65536) }
-                } ?: error("无法读取 GGUF 文件")
-                GgufHeaderInspector.inspect(target)
-            }
-            copyRes.onSuccess { info ->
-                _ggufInfo.value = info
-                if (info.isValid) {
-                    app.proxySettingsStore.update {
-                        it.copy(
-                            ggufModelPath = target.absolutePath,
-                            ggufModelName = info.fileName,
-                            ggufModelSizeMb = info.fileSizeMb
-                        )
+            _ggufOperationProgress.value = "正在复制 GGUF 模型文件到私有目录..."
+            try {
+                app.modelLifecycleManager.unloadAllWithReport("切换导入新的 GGUF 模型")
+                _selfTestResult.value = null
+                val fileName = queryFileName(uri) ?: "local_llm.gguf"
+                val dir = File(app.filesDir, "gguf")
+                if (!dir.exists()) dir.mkdirs()
+                val target = File(dir, fileName)
+                val copyRes = runCatching {
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(target).use { out -> input.copyTo(out, bufferSize = 256 * 1024) }
+                    } ?: error("无法读取 GGUF 文件")
+                    _ggufOperationProgress.value = "正在校验 GGUF 架构与张量兼容性..."
+                    var info = GgufCompatPatcher.inspectDeep(target)
+                    var compatNote = ""
+                    if (info.isValid && info.needsCompatPatch) {
+                        val patchRes = GgufCompatPatcher.ensureEngineCompatible(target) { _, msg ->
+                            _ggufOperationProgress.value = msg
+                        }
+                        if (patchRes.success) {
+                            compatNote = patchRes.message
+                            info = GgufCompatPatcher.inspectDeep(target)
+                        } else {
+                            compatNote = "注意：${patchRes.message}"
+                        }
                     }
-                    postNotice("模型导入成功：${info.advice}", showToast = true)
-                } else {
-                    target.delete()
-                    postNotice("模型校验未通过：${info.advice}", showToast = true)
+                    info to compatNote
                 }
-            }.onFailure { err ->
-                postNotice("导入 GGUF 失败：${errMsg(err)}", showToast = true)
+                copyRes.onSuccess { (info, compatNote) ->
+                    _ggufInfo.value = info
+                    if (info.isValid) {
+                        app.proxySettingsStore.update {
+                            it.copy(
+                                ggufModelPath = target.absolutePath,
+                                ggufModelName = info.fileName,
+                                ggufModelSizeMb = info.fileSizeMb
+                            )
+                        }
+                        app.modelLifecycleManager.refreshRuntimeStatus(
+                            note = if (compatNote.isNotBlank()) "已导入 ${info.fileName} · $compatNote" else "已导入 ${info.fileName}（按需加载）"
+                        )
+                        val toastMsg = buildString {
+                            append("模型导入成功：")
+                            if (compatNote.isNotBlank()) {
+                                append(compatNote)
+                            } else {
+                                append(info.compatSummary.ifBlank { info.advice })
+                            }
+                        }
+                        postNotice(toastMsg, showToast = true)
+                    } else {
+                        target.delete()
+                        postNotice("模型校验未通过：${info.advice}", showToast = true)
+                    }
+                }.onFailure { err ->
+                    postNotice("导入 GGUF 失败：${errMsg(err)}", showToast = true)
+                }
+            } finally {
+                _ggufOperationProgress.value = null
+                refreshMemoryStats()
             }
         }
     }
