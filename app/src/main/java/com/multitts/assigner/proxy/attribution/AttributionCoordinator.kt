@@ -213,9 +213,13 @@ class AttributionCoordinator(
                 learningEngine?.lookupExactCorrection(safeBook, smRes.segment.text)
             } else null
 
-            // 0.5 检查离线全书剧本预标注缓存（哪怕在音频缓存跳过推理或实时听书时也能 0ms 秒命中）
+            // 0.5 检查离线全书剧本预标注缓存（传入所在段落激活 L1 段落+台词双指纹零串角 0ms 秒命中）
             val scriptHit = if (exactLearnedSpeaker == null && isDialogueOrThought) {
-                bookScriptStore?.lookup(safeBook, smRes.segment.text)
+                bookScriptStore?.lookup(
+                    bookTitle = safeBook,
+                    utteranceText = smRes.segment.text,
+                    paragraphText = cleanSpeechParagraph
+                )
             } else null
 
             // 判定是否属于需要神经语义归属的疑难句：无主语/低置信对白、心理独白、疑似路人插话

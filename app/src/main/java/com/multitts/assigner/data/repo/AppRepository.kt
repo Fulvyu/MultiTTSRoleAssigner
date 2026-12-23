@@ -46,6 +46,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
@@ -53,6 +54,19 @@ import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 
 class BookSourceUnavailableException(message: String) : IllegalStateException(message)
+
+data class ManualRoleDraft(
+    val name: String,
+    val aliases: List<String> = emptyList(),
+    val gender: Gender = Gender.UNKNOWN,
+    val ageGroup: AgeGroup = AgeGroup.YOUNG,
+    val dialogueCountHint: Int = 1
+)
+
+data class ScriptMissingRole(
+    val name: String,
+    val count: Int
+)
 
 /**
  * 应用业务仓库：协调文本扫描、音色库持久化、书籍项目管理、增量更新、AI 精修与 MultiTTS Zip 导出。
@@ -745,6 +759,430 @@ class AppRepository(
         db.roleDao().deleteById(sourceRoleId)
         refreshBookCounters(target.bookId)
         onBookRolesChanged?.invoke(target.bookId)
+    }
+
+    /**
+     * 手动向已识别的书籍角色表新增一个角色：
+     * - 若手选了音色，直接绑定并锁定；
+     * - 若选自动配音，仅对新角色做顺延不冲突分配，绝不打乱已有角色的音色与锁定状态。
+     */
+    suspend fun addManualRole(
+        bookId: Long,
+        name: String,
+        aliases: List<String> = emptyList(),
+        gender: Gender = Gender.UNKNOWN,
+        ageGroup: AgeGroup = AgeGroup.YOUNG,
+        selectedVoice: VoiceProfile? = null,
+        autoAssignVoice: Boolean = true
+    ): Result<RoleItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw IllegalArgumentException("未找到对应书籍工程")
+            val cleanName = name.trim()
+            require(cleanName.isNotEmpty()) { "角色名称不能为空" }
+            val cleanAliases = aliases.map { it.trim() }
+                .filter { it.isNotEmpty() && it != cleanName }
+                .distinct()
+
+            val existingRoles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+            val duplicate = existingRoles.firstOrNull { r ->
+                r.name.equals(cleanName, ignoreCase = true) ||
+                    r.aliases.any { it.equals(cleanName, ignoreCase = true) }
+            }
+            if (duplicate != null) {
+                val hint = if (duplicate.isHidden) "（位于「已屏蔽」标签页，可直接恢复显示）" else ""
+                throw IllegalStateException("角色「$cleanName」已存在于「${duplicate.name}」$hint")
+            }
+
+            // 用户显式手动新增该角色，若此前在全局黑名单中则自动移出
+            runCatching { db.blacklistDao().delete(cleanName) }
+
+            val baseCount = maxOf(book.minSpeakThreshold, 1)
+            val newRole = RoleItem(
+                bookId = bookId,
+                name = cleanName,
+                aliases = cleanAliases,
+                dialogueCount = baseCount,
+                totalCount = baseCount,
+                gender = gender,
+                ageGroup = ageGroup,
+                speakerId = selectedVoice?.id,
+                speakerName = selectedVoice?.speakerName,
+                isLocked = selectedVoice != null,
+                isHidden = false,
+                isDynamic = false
+            )
+
+            val savedRole = if (selectedVoice != null || !autoAssignVoice) {
+                val newId = db.roleDao().insertSingle(CharacterRoleEntity.fromDomain(bookId, newRole))
+                newRole.copy(id = newId)
+            } else {
+                // 临时锁定所有已有音色的旧角色，仅为新角色顺延分配最合适的不冲突音色
+                val protectedOld = existingRoles.map { old ->
+                    old.copy(isLocked = old.isLocked || !old.speakerId.isNullOrBlank())
+                }
+                val settings = settingsStore.settings.value
+                val assignRes = runAssignmentInternal(
+                    roles = protectedOld + newRole,
+                    options = buildOptionsForBook(book, settings)
+                )
+                val assignedNew = assignRes.roles.firstOrNull { it.name == cleanName } ?: newRole
+                val newId = db.roleDao().insertSingle(
+                    CharacterRoleEntity.fromDomain(bookId, assignedNew.copy(isLocked = false))
+                )
+                assignedNew.copy(id = newId, isLocked = false)
+            }
+
+            refreshBookCounters(bookId)
+            onBookRolesChanged?.invoke(bookId)
+            savedRole
+        }
+    }
+
+    /**
+     * 批量手动新增多个角色（供多行文本粘贴新增及外部预标注脚本表外角色一键补录复用）。
+     * 自动去重并按池顺延分配音色，绝不改动已有角色的配音与锁定状态。
+     */
+    suspend fun batchAddManualRoles(
+        bookId: Long,
+        drafts: List<ManualRoleDraft>,
+        autoAssignVoice: Boolean = true
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw IllegalArgumentException("未找到对应书籍工程")
+            val existingRoles = db.roleDao().getByBook(bookId).map { it.toDomain() }
+            val takenNames = HashSet<String>(existingRoles.size * 2)
+            existingRoles.forEach { r ->
+                takenNames.add(r.name.lowercase())
+                r.aliases.forEach { a -> takenNames.add(a.lowercase()) }
+            }
+
+            val baseCount = maxOf(book.minSpeakThreshold, 1)
+            val toCreate = ArrayList<RoleItem>()
+            for (draft in drafts) {
+                val cleanName = draft.name.trim()
+                if (cleanName.isEmpty() || cleanName.lowercase() in takenNames) continue
+                takenNames.add(cleanName.lowercase())
+                val cleanAliases = draft.aliases.map { it.trim() }
+                    .filter { it.isNotEmpty() && it != cleanName && it.lowercase() !in takenNames }
+                    .distinct()
+                cleanAliases.forEach { takenNames.add(it.lowercase()) }
+                runCatching { db.blacklistDao().delete(cleanName) }
+
+                val inferredGender = if (draft.gender != Gender.UNKNOWN) draft.gender else inferSimpleGenderFromName(cleanName)
+                val count = maxOf(baseCount, draft.dialogueCountHint)
+                toCreate.add(
+                    RoleItem(
+                        bookId = bookId,
+                        name = cleanName,
+                        aliases = cleanAliases,
+                        dialogueCount = count,
+                        totalCount = count,
+                        gender = inferredGender,
+                        ageGroup = draft.ageGroup,
+                        isLocked = false,
+                        isHidden = false,
+                        isDynamic = false
+                    )
+                )
+            }
+            if (toCreate.isEmpty()) return@runCatching 0
+
+            val readyToInsert = if (autoAssignVoice) {
+                val protectedOld = existingRoles.map { old ->
+                    old.copy(isLocked = old.isLocked || !old.speakerId.isNullOrBlank())
+                }
+                val settings = settingsStore.settings.value
+                val assignRes = runAssignmentInternal(
+                    roles = protectedOld + toCreate,
+                    options = buildOptionsForBook(book, settings)
+                )
+                val createdNames = toCreate.mapTo(HashSet()) { it.name }
+                assignRes.roles.filter { it.name in createdNames }
+            } else {
+                toCreate
+            }
+
+            db.roleDao().insertAll(readyToInsert.map { CharacterRoleEntity.fromDomain(bookId, it) })
+            refreshBookCounters(bookId)
+            onBookRolesChanged?.invoke(bookId)
+            readyToInsert.size
+        }
+    }
+
+    /**
+     * 编辑单条角色的标准名、别名列表、性别与年龄段。
+     */
+    suspend fun editRoleDetails(
+        roleId: Long,
+        newName: String,
+        newAliases: List<String>,
+        gender: Gender,
+        ageGroup: AgeGroup
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val entity = db.roleDao().getById(roleId)
+                ?: throw IllegalArgumentException("未找到该角色")
+            val cleanName = newName.trim()
+            require(cleanName.isNotEmpty()) { "角色标准名不能为空" }
+            val cleanAliases = newAliases.map { it.trim() }
+                .filter { it.isNotEmpty() && it != cleanName }
+                .distinct()
+
+            val siblings = db.roleDao().getByBook(entity.bookId).filter { it.id != roleId }
+            val conflict = siblings.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+            if (conflict != null) {
+                throw IllegalStateException("已存在同名角色「${conflict.name}」，如需合并请使用合并功能")
+            }
+
+            val profileChanged = entity.gender != gender.name || entity.ageGroup != ageGroup.name
+            val updated = entity.copy(
+                name = cleanName,
+                aliasesJson = json.encodeToString(cleanAliases),
+                gender = gender.name,
+                ageGroup = ageGroup.name
+            )
+            db.roleDao().update(updated)
+            if (profileChanged && !entity.isLocked && !entity.isHidden) {
+                reassignBook(entity.bookId)
+            } else {
+                refreshBookCounters(entity.bookId)
+                onBookRolesChanged?.invoke(entity.bookId)
+            }
+            Unit
+        }
+    }
+
+    /**
+     * 物理彻底删除单个角色，可选同时将该角色名加入全局非人名黑名单防追更复出。
+     */
+    suspend fun deleteRole(
+        roleId: Long,
+        addToBlacklist: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val entity = db.roleDao().getById(roleId)
+                ?: throw IllegalArgumentException("未找到该角色")
+            if (addToBlacklist && entity.name.isNotBlank()) {
+                db.blacklistDao().insert(BlacklistWordEntity(entity.name.trim()))
+            }
+            db.roleDao().deleteById(roleId)
+            refreshBookCounters(entity.bookId)
+            onBookRolesChanged?.invoke(entity.bookId)
+            entity.name
+        }
+    }
+
+    /**
+     * 批量彻底删除多个角色（可选同时拉黑）。
+     */
+    suspend fun batchDeleteRoles(
+        bookId: Long,
+        roleIds: Set<Long>,
+        addToBlacklist: Boolean = false
+    ): Int = withContext(Dispatchers.IO) {
+        if (roleIds.isEmpty()) return@withContext 0
+        val all = db.roleDao().getByBook(bookId)
+        val targets = all.filter { it.id in roleIds }
+        if (targets.isEmpty()) return@withContext 0
+        for (entity in targets) {
+            if (addToBlacklist && entity.name.isNotBlank()) {
+                db.blacklistDao().insert(BlacklistWordEntity(entity.name.trim()))
+            }
+            db.roleDao().deleteById(entity.id)
+        }
+        refreshBookCounters(bookId)
+        onBookRolesChanged?.invoke(bookId)
+        targets.size
+    }
+
+    /**
+     * 批量屏蔽或恢复显示多个角色。
+     */
+    suspend fun batchSetRolesHidden(
+        bookId: Long,
+        roleIds: Set<Long>,
+        hidden: Boolean
+    ): Int = withContext(Dispatchers.IO) {
+        if (roleIds.isEmpty()) return@withContext 0
+        val all = db.roleDao().getByBook(bookId)
+        val targets = all.filter { it.id in roleIds && it.isHidden != hidden }
+        if (targets.isEmpty()) return@withContext 0
+        for (entity in targets) {
+            db.roleDao().update(
+                entity.copy(
+                    isHidden = hidden,
+                    speakerId = if (hidden) null else entity.speakerId,
+                    speakerName = if (hidden) null else entity.speakerName
+                )
+            )
+        }
+        refreshBookCounters(bookId)
+        onBookRolesChanged?.invoke(bookId)
+        targets.size
+    }
+
+    /**
+     * 确保阅读书源在本地书库存在对应书籍工程：
+     * 当用户直接从阅读书架导出资源而尚未扫描角色时，静默建立关联档案，方便后续外部 AI 标完脚本一键导回并补录角色。
+     */
+    suspend fun ensureLegadoBookProject(
+        legadoBook: LegadoBookInfo,
+        exportedChaptersCount: Int = 0
+    ): BookProjectEntity = withContext(Dispatchers.IO) {
+        val existing = db.bookDao().getByLegadoUrl(legadoBook.bookUrl)
+            ?: com.multitts.assigner.proxy.ProxyBridgeSync.findMatchingBook(legadoBook.name, db.bookDao().getAll())
+        if (existing != null) {
+            if (existing.legadoBookUrl.isBlank()) {
+                val linked = existing.copy(
+                    legadoBookUrl = legadoBook.bookUrl,
+                    updatedAt = System.currentTimeMillis()
+                )
+                db.bookDao().update(linked)
+                return@withContext linked
+            }
+            return@withContext existing
+        }
+        val settings = settingsStore.settings.value
+        val now = System.currentTimeMillis()
+        val formatLabel = if (legadoBook.isLocal) "阅读本地" else "阅读网文"
+        val created = BookProjectEntity(
+            title = legadoBook.name.trim().ifEmpty { "未命名小说" },
+            fileName = "Legado·${legadoBook.name}",
+            format = formatLabel,
+            totalChars = 0L,
+            sortMetric = settings.defaultSortMetric.name,
+            minSpeakThreshold = settings.defaultMinSpeakThreshold,
+            exclusiveHeroCount = settings.defaultExclusiveHeroCount,
+            includeGenericRoles = settings.defaultIncludeGenericRoles,
+            roleCount = 0,
+            assignedCount = 0,
+            createdAt = now,
+            updatedAt = now,
+            legadoBookUrl = legadoBook.bookUrl,
+            legadoLastChapterIndex = legadoBook.durChapterIndex.coerceAtLeast(-1),
+            legadoScannedChapters = exportedChaptersCount
+        )
+        val id = db.bookDao().insert(created)
+        val saved = created.copy(id = id)
+        onBookRolesChanged?.invoke(id)
+        saved
+    }
+
+    /**
+     * 根据书名匹配已有书库工程，若不存在则自动新建一个工程（供书库页直接导入外部预标注剧本使用）。
+     */
+    suspend fun ensureBookProjectByTitle(
+        rawTitle: String,
+        sourceFormat: String = "外部剧本"
+    ): BookProjectEntity = withContext(Dispatchers.IO) {
+        val cleanTitle = com.multitts.assigner.proxy.attribution.BookScriptStore.normalizeBookKey(rawTitle)
+            .ifBlank { "未命名小说" }
+        val existing = com.multitts.assigner.proxy.ProxyBridgeSync.findMatchingBook(cleanTitle, db.bookDao().getAll())
+        if (existing != null) return@withContext existing
+        val settings = settingsStore.settings.value
+        val now = System.currentTimeMillis()
+        val created = BookProjectEntity(
+            title = cleanTitle,
+            fileName = "${cleanTitle}-script",
+            format = sourceFormat,
+            totalChars = 0L,
+            sortMetric = settings.defaultSortMetric.name,
+            minSpeakThreshold = settings.defaultMinSpeakThreshold,
+            exclusiveHeroCount = settings.defaultExclusiveHeroCount,
+            includeGenericRoles = settings.defaultIncludeGenericRoles,
+            roleCount = 0,
+            assignedCount = 0,
+            createdAt = now,
+            updatedAt = now
+        )
+        val id = db.bookDao().insert(created)
+        val saved = created.copy(id = id)
+        onBookRolesChanged?.invoke(id)
+        saved
+    }
+
+    /**
+     * 对比外部导入预标注剧本中的说话人列表，找出当前书籍角色表中尚未收录的表外角色。
+     */
+    suspend fun findMissingRolesFromScript(
+        bookId: Long,
+        speakerCounts: Map<String, Int>
+    ): List<ScriptMissingRole> = withContext(Dispatchers.IO) {
+        if (speakerCounts.isEmpty()) return@withContext emptyList()
+        val existing = db.roleDao().getByBook(bookId).map { it.toDomain() }
+        val knownNames = HashSet<String>(existing.size * 2)
+        existing.forEach { r ->
+            knownNames.add(r.name.trim().lowercase())
+            r.aliases.forEach { a -> knownNames.add(a.trim().lowercase()) }
+        }
+        speakerCounts.entries
+            .mapNotNull { (rawName, cnt) ->
+                val clean = rawName.trim()
+                if (clean.isEmpty() || clean.startsWith("__") || clean in GENERIC_AND_RESERVED_SPEAKERS) {
+                    null
+                } else if (clean.lowercase() in knownNames) {
+                    null
+                } else {
+                    ScriptMissingRole(name = clean, count = cnt)
+                }
+            }
+            .sortedByDescending { it.count }
+    }
+
+    /**
+     * 构建当前书籍（或根据阅读书源 URL 匹配的本地书库）用于导出 roles.yaml 的角色与通用路人桶。
+     */
+    suspend fun buildRolesForExport(
+        bookId: Long? = null,
+        legadoBookUrl: String? = null,
+        bookTitleHint: String? = null
+    ): Pair<List<RoleItem>, List<RoleItem>> = withContext(Dispatchers.IO) {
+        val book = when {
+            bookId != null -> db.bookDao().getById(bookId)
+            !legadoBookUrl.isNullOrBlank() -> db.bookDao().getByLegadoUrl(legadoBookUrl)
+            else -> null
+        } ?: bookTitleHint?.takeIf { it.isNotBlank() }?.let { hint ->
+            com.multitts.assigner.proxy.ProxyBridgeSync.findMatchingBook(hint, db.bookDao().getAll())
+        } ?: return@withContext (emptyList<RoleItem>() to emptyList())
+
+        val roles = db.roleDao().getByBook(book.id).map { it.toDomain() }
+        val genericRoles = if (book.includeGenericRoles) {
+            val settings = settingsStore.settings.value
+            val voiceEntities = db.voiceDao().getAll()
+            val profiles = onlineEngineConfigStore.applyOnlineFlags(voiceEntities.map { it.toProfile() })
+            val prefs = voiceEntities.associate { it.id to it.toPreference() }
+            val options = buildOptionsForBook(book, settings)
+            val assignedSorted = roles
+                .filter { !it.isHidden && !it.speakerId.isNullOrBlank() }
+                .sortedByDescending {
+                    if (options.sortMetric == SortMetric.DIALOGUE_COUNT) it.dialogueCount else it.totalCount
+                }
+            val heroIds = assignedSorted.take(options.exclusiveHeroCount).mapNotNull { it.speakerId }.toSet()
+            VoiceAssigner.buildGenericRoles(book.title, profiles, prefs, options, heroIds)
+        } else {
+            emptyList()
+        }
+        roles to genericRoles
+    }
+
+    private fun inferSimpleGenderFromName(name: String): Gender {
+        val femaleHints = listOf("姐", "妹", "姨", "娘", "婆", "奶", "姑", "嫂", "女", "姬", "妃", "后", "妈", "母")
+        val maleHints = listOf("哥", "弟", "叔", "伯", "爷", "爹", "父", "男", "公", "兄", "老总", "大叔")
+        return when {
+            femaleHints.any { name.endsWith(it) } -> Gender.FEMALE
+            maleHints.any { name.endsWith(it) } -> Gender.MALE
+            else -> Gender.UNKNOWN
+        }
+    }
+
+    companion object {
+        private val GENERIC_AND_RESERVED_SPEAKERS = setOf(
+            "旁白", "系统", "主角", "路人",
+            "青年男", "中年男", "老年男", "老爷爷", "少年", "男童",
+            "青年女", "中年女", "老年女", "老奶奶", "老太太", "女童"
+        )
     }
 
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {

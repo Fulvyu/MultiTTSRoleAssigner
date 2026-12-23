@@ -65,6 +65,7 @@ import androidx.core.content.FileProvider
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.ui.AdvancedSubScreen
+import com.multitts.assigner.ui.BookExportCompletedDialog
 import com.multitts.assigner.ui.BooksScreen
 import com.multitts.assigner.ui.DecisionCenterScreen
 import com.multitts.assigner.ui.LegadoBridgeScreen
@@ -76,6 +77,7 @@ import com.multitts.assigner.ui.ProxyViewModel
 import com.multitts.assigner.ui.RolesScreen
 import com.multitts.assigner.ui.SandboxScreen
 import com.multitts.assigner.ui.ScanProgressDialog
+import com.multitts.assigner.ui.ScriptMissingRolesDialog
 import com.multitts.assigner.ui.SettingsScreen
 import com.multitts.assigner.ui.SoundEffectsAndRulesScreen
 import com.multitts.assigner.ui.SoundEffectsLibraryScreen
@@ -142,6 +144,8 @@ class MainActivity : ComponentActivity() {
                 val unreadableLocalBookIds by viewModel.unreadableLocalBookIds.collectAsState()
                 val backupImportSummary by viewModel.backupImportSummary.collectAsState()
                 val currentBookScriptStats by viewModel.currentBookScriptStats.collectAsState()
+                val scriptMissingRolesPrompt by viewModel.scriptMissingRolesPrompt.collectAsState()
+                val completedBookExport by viewModel.completedBookExport.collectAsState()
                 val pendingNewVoiceCount = remember(voices) { voices.count { it.isPendingReview } }
 
                 val activeBookId = remember(books, proxySettings.activeBookId) {
@@ -157,8 +161,9 @@ class MainActivity : ComponentActivity() {
                 var pendingScanChoice by remember { mutableStateOf<Pair<Uri, Long?>?>(null) }
                 var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
                 var pendingBackupJson by remember { mutableStateOf<String?>(null) }
-                var pendingBookScriptJson by remember { mutableStateOf<String?>(null) }
+                var pendingBookScriptBytes by remember { mutableStateOf<ByteArray?>(null) }
                 var pendingBookScriptImportBookId by remember { mutableStateOf<Long?>(null) }
+                var pendingExportFileToSave by remember { mutableStateOf<java.io.File?>(null) }
 
                 LaunchedEffect(Unit) {
                     viewModel.refreshShizukuStatus()
@@ -276,19 +281,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 导出 / 导入单本书籍的离线预标注剧本 JSON
+                // 导出 / 导入单本书籍的离线预标注剧本（支持 v2 紧凑 JSON 与 .gz 压缩流）
                 val exportBookScriptLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.CreateDocument("application/json")
+                    contract = ActivityResultContracts.CreateDocument("*/*")
                 ) { uri ->
-                    val raw = pendingBookScriptJson
-                    pendingBookScriptJson = null
+                    val raw = pendingBookScriptBytes
+                    pendingBookScriptBytes = null
                     if (uri != null && raw != null) {
                         runCatching {
-                            contentResolver.openOutputStream(uri)?.use {
-                                it.write(raw.toByteArray(Charsets.UTF_8))
-                            }
+                            contentResolver.openOutputStream(uri)?.use { it.write(raw) }
                         }.onSuccess {
-                            snackbarHostState.tryShow(this, "已导出本书剧本 JSON")
+                            snackbarHostState.tryShow(this, "已导出本书预标注剧本")
                         }.onFailure { err ->
                             snackbarHostState.tryShow(this, "导出剧本失败：${err.message}")
                         }
@@ -302,6 +305,33 @@ class MainActivity : ComponentActivity() {
                     pendingBookScriptImportBookId = null
                     if (uri != null && bookId != null) {
                         viewModel.importBookScriptFromUri(bookId, uri, overwriteExisting = true)
+                    }
+                }
+
+                val importBookScriptFromShelfLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importBookScriptFromShelfUri(uri)
+                    }
+                }
+
+                // 另存为阅读/本地导出的 TXT / EPUB / 预标注素材包 (.zip)
+                val saveExportedResourceLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("*/*")
+                ) { uri ->
+                    val srcFile = pendingExportFileToSave
+                    pendingExportFileToSave = null
+                    if (uri != null && srcFile != null && srcFile.exists()) {
+                        runCatching {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                            }
+                        }.onSuccess {
+                            snackbarHostState.tryShow(this, "已保存到手机目录")
+                        }.onFailure { err ->
+                            snackbarHostState.tryShow(this, "保存失败：${err.message}")
+                        }
                     }
                 }
 
@@ -407,6 +437,24 @@ class MainActivity : ComponentActivity() {
                                 onMergeRoleInto = { src, tgt ->
                                     viewModel.mergeRoleInto(src, tgt)
                                 },
+                                onAddManualRole = { name, aliases, g, a, voice, autoAssign ->
+                                    viewModel.addManualRole(activeBook.id, name, aliases, g, a, voice, autoAssign)
+                                },
+                                onBatchAddManualRoles = { rawLines, autoAssign ->
+                                    viewModel.batchAddManualRoles(activeBook.id, rawLines, autoAssign)
+                                },
+                                onEditRoleDetails = { rid, newName, newAliases, g, a ->
+                                    viewModel.editRoleDetails(rid, newName, newAliases, g, a)
+                                },
+                                onDeleteRole = { rid, addBlacklist ->
+                                    viewModel.deleteRole(rid, addBlacklist)
+                                },
+                                onBatchDeleteRoles = { ids, addBlacklist ->
+                                    viewModel.batchDeleteRoles(activeBook.id, ids, addBlacklist)
+                                },
+                                onBatchSetRolesHidden = { ids, hidden ->
+                                    viewModel.batchSetRolesHidden(activeBook.id, ids, hidden)
+                                },
                                 isLocalSourceReadable = activeBook.id !in unreadableLocalBookIds,
                                 roleChapterPreview = roleChapterPreview,
                                 onViewRoleChapter = { role ->
@@ -419,18 +467,23 @@ class MainActivity : ComponentActivity() {
                                 onStartBookScriptPreannotate = { options ->
                                     viewModel.startBookScriptPreannotate(activeBook.id, options)
                                 },
-                                onExportBookScript = {
-                                    viewModel.prepareBookScriptExportJson(activeBook.id) { suggestedName, rawJson ->
-                                        pendingBookScriptJson = rawJson
+                                onExportBookScript = { useGzip ->
+                                    viewModel.prepareBookScriptExportJson(activeBook.id, useGzip = useGzip) { suggestedName, bytes, _ ->
+                                        pendingBookScriptBytes = bytes
                                         exportBookScriptLauncher.launch(suggestedName)
                                     }
                                 },
                                 onImportBookScript = {
                                     pendingBookScriptImportBookId = activeBook.id
-                                    importBookScriptLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    importBookScriptLauncher.launch(
+                                        arrayOf("application/json", "application/gzip", "application/x-gzip", "application/octet-stream", "text/plain", "*/*")
+                                    )
                                 },
                                 onClearBookScript = {
                                     viewModel.clearCurrentBookScript(activeBook.id)
+                                },
+                                onExportBookResource = { options ->
+                                    viewModel.exportFromLocalBook(activeBook.id, options)
                                 }
                             )
                         }
@@ -533,6 +586,11 @@ class MainActivity : ComponentActivity() {
                                                 arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
                                             )
                                         },
+                                        onImportScriptToShelf = {
+                                            importBookScriptFromShelfLauncher.launch(
+                                                arrayOf("application/json", "application/gzip", "application/x-gzip", "application/octet-stream", "text/plain", "*/*")
+                                            )
+                                        },
                                         onOpenBook = { id -> viewModel.selectBook(id) },
                                         onExportBookZip = { id -> launchExportZip(id) },
                                         onShareBookZip = { id -> launchShareZip(id) },
@@ -552,6 +610,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onStartLegadoExtract = { lBook, rMode, start1, end1, sMode, vScope ->
                                             viewModel.importFromLegado(lBook, rMode, start1, end1, sMode, vScope)
+                                        },
+                                        onExportLegadoBook = { lBook, options ->
+                                            viewModel.exportFromLegado(lBook, options)
                                         },
                                         backgroundScanProgress = if (scanMinimizedToBackground) scanProgress else null,
                                         onRestoreScanDialog = { viewModel.restoreScanDialog() },
@@ -731,6 +792,46 @@ class MainActivity : ComponentActivity() {
                         scanProgress = activeScanProgress,
                         onMinimizeToBackground = { viewModel.minimizeScanToBackground() },
                         onStopScan = { viewModel.stopBookScan() }
+                    )
+                }
+
+                // 导出 TXT / EPUB / 预标注素材包完成弹窗
+                completedBookExport?.let { exportResult ->
+                    BookExportCompletedDialog(
+                        result = exportResult,
+                        onSaveToDevice = {
+                            pendingExportFileToSave = exportResult.outputFile
+                            saveExportedResourceLauncher.launch(exportResult.suggestedFileName)
+                        },
+                        onShare = {
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(
+                                    this@MainActivity,
+                                    "$packageName.fileprovider",
+                                    exportResult.outputFile
+                                )
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = exportResult.mimeType
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(intent, "分享导出文件"))
+                            }.onFailure { err ->
+                                snackbarHostState.tryShow(this@MainActivity, "分享失败：${err.message}")
+                            }
+                        },
+                        onDismiss = { viewModel.dismissCompletedBookExport() }
+                    )
+                }
+
+                // 导入外部预标注脚本后，检测出表外新角色时弹出确认补录并自动配音窗口
+                scriptMissingRolesPrompt?.let { prompt ->
+                    ScriptMissingRolesDialog(
+                        prompt = prompt,
+                        onConfirmAdd = { selectedNames ->
+                            viewModel.confirmAddMissingScriptRoles(prompt.bookId, selectedNames)
+                        },
+                        onDismiss = { viewModel.dismissMissingScriptRolesPrompt() }
                     )
                 }
 

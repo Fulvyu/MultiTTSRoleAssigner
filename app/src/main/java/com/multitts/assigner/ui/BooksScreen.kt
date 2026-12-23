@@ -80,6 +80,7 @@ fun BooksScreen(
     activeBookId: Long? = null,
     onSetActiveBook: (Long) -> Unit = {},
     onImportBook: () -> Unit,
+    onImportScriptToShelf: () -> Unit = {},
     onOpenBook: (Long) -> Unit,
     onExportBookZip: (Long) -> Unit,
     onShareBookZip: (Long) -> Unit,
@@ -92,6 +93,7 @@ fun BooksScreen(
     onRefreshLegado: () -> Unit = {},
     onUpdateLegadoConnection: (LegadoConnectionMode, String, String) -> Unit = { _, _, _ -> },
     onStartLegadoExtract: (LegadoBookInfo, LegadoRangeMode, Int, Int, ScanMode, VoiceSourceScope) -> Unit = { _, _, _, _, _, _ -> },
+    onExportLegadoBook: (LegadoBookInfo, com.multitts.assigner.engine.BookExportOptions) -> Unit = { _, _ -> },
     // 后台扫描进行中横幅
     backgroundScanProgress: ScanProgress? = null,
     onRestoreScanDialog: () -> Unit = {},
@@ -205,6 +207,7 @@ fun BooksScreen(
                     onRefresh = onRefreshLegado,
                     onUpdateConnection = onUpdateLegadoConnection,
                     onStartExtract = onStartLegadoExtract,
+                    onExportBook = onExportLegadoBook,
                     onOpenLinkedProject = onOpenBook
                 )
             }
@@ -216,14 +219,37 @@ fun BooksScreen(
             contentPadding = PaddingValues(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. 顶部 Bento 状态主卡
+            // 1. 顶部 Bento 状态主卡 + 外部预标注剧本直导快捷入口
             item {
-                BentoStatusHeroCard(
-                    availableVoiceCount = availableVoiceCount,
-                    enabledEngineCount = enabledEngineCodes.size,
-                    totalEngineCount = engines.size.coerceAtLeast(1),
-                    onImportClick = onImportBook
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BentoStatusHeroCard(
+                        availableVoiceCount = availableVoiceCount,
+                        enabledEngineCount = enabledEngineCodes.size,
+                        totalEngineCount = engines.size.coerceAtLeast(1),
+                        onImportClick = onImportBook
+                    )
+                    OutlinedButton(
+                        onClick = onImportScriptToShelf,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "导入外部 AI 预标注剧本（自动建书并补录角色配音）",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                    }
+                }
             }
 
             // 2. 双栏统计指标卡片（书库数量 + 累计配角进度）

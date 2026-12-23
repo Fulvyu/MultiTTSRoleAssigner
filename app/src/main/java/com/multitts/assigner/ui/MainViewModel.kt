@@ -26,6 +26,10 @@ import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.data.repo.BookSourceUnavailableException
+import com.multitts.assigner.data.repo.ManualRoleDraft
+import com.multitts.assigner.data.repo.ScriptMissingRole
+import com.multitts.assigner.engine.BookExportOptions
+import com.multitts.assigner.engine.BookExportResult
 import com.multitts.assigner.engine.LlmRefiner
 import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.ScriptPreannotateOptions
@@ -120,6 +124,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentBookScriptStats = MutableStateFlow<BookScriptStats?>(null)
     val currentBookScriptStats: StateFlow<BookScriptStats?> = _currentBookScriptStats.asStateFlow()
 
+    data class ScriptMissingRolesPrompt(
+        val bookId: Long,
+        val bookTitle: String,
+        val missingRoles: List<ScriptMissingRole>
+    )
+
+    private val _scriptMissingRolesPrompt = MutableStateFlow<ScriptMissingRolesPrompt?>(null)
+    val scriptMissingRolesPrompt: StateFlow<ScriptMissingRolesPrompt?> = _scriptMissingRolesPrompt.asStateFlow()
+
+    private val _completedBookExport = MutableStateFlow<BookExportResult?>(null)
+    val completedBookExport: StateFlow<BookExportResult?> = _completedBookExport.asStateFlow()
+
     private var lastLegadoAuthority: String? = null
 
     init {
@@ -151,6 +167,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshCurrentBookScriptStats(title)
             }
         }
+        viewModelScope.launch {
+            taskCoordinator.exportReadyEvents.collect { result ->
+                _completedBookExport.value = result
+            }
+        }
+    }
+
+    fun dismissCompletedBookExport() {
+        _completedBookExport.value = null
+    }
+
+    fun dismissMissingScriptRolesPrompt() {
+        _scriptMissingRolesPrompt.value = null
     }
 
     fun dismissBackupImportSummary() {
@@ -296,7 +325,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun prepareBookScriptExportJson(bookId: Long, onReady: (suggestedName: String, rawJson: String) -> Unit) {
+    fun prepareBookScriptExportJson(
+        bookId: Long,
+        useGzip: Boolean = false,
+        onReady: (suggestedName: String, bytes: ByteArray, mimeType: String) -> Unit
+    ) {
         viewModelScope.launch {
             val targetBook = books.value.firstOrNull { it.id == bookId } ?: currentBook.value
             val title = targetBook?.title
@@ -304,16 +337,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _toastEvent.tryEmit("请先打开要导出的书籍")
                 return@launch
             }
-            val rawJson = withContext(Dispatchers.IO) {
+            val payload = withContext(Dispatchers.IO) {
                 val resolved = app.proxyBridgeSync.resolveBookGroup(title).ifBlank { title }
-                app.bookScriptStore.exportJson(resolved)
+                if (useGzip) {
+                    app.bookScriptStore.exportV2GzipBytes(resolved, preferFingerprintOnly = false)
+                } else {
+                    app.bookScriptStore.exportV2Json(resolved, preferFingerprintOnly = false)
+                        ?.toByteArray(StandardCharsets.UTF_8)
+                }
             }
-            if (rawJson.isNullOrBlank()) {
+            if (payload == null || payload.isEmpty()) {
                 _toastEvent.tryEmit("该书尚无已标注剧本条目")
                 return@launch
             }
             val safeFileTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
-            onReady("${safeFileTitle}-script.json", rawJson)
+            if (useGzip) {
+                onReady("${safeFileTitle}-script-v2.json.gz", payload, "application/gzip")
+            } else {
+                onReady("${safeFileTitle}-script-v2.json", payload, "application/json")
+            }
         }
     }
 
@@ -324,8 +366,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val rawRes = runCatching {
                 withContext(Dispatchers.IO) {
                     app.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.readBytes().toString(StandardCharsets.UTF_8)
-                    } ?: throw IllegalStateException("无法读取剧本 JSON 文件")
+                        stream.readBytes()
+                    } ?: throw IllegalStateException("无法读取剧本文件")
                 }
             }
             if (rawRes.isFailure) {
@@ -333,19 +375,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val importRes = runCatching {
-                app.bookScriptStore.importJson(
-                    rawJson = rawRes.getOrThrow(),
+                app.bookScriptStore.importBytesDetailed(
+                    rawBytes = rawRes.getOrThrow(),
                     targetBookTitleOverride = targetTitle,
                     overwriteExisting = overwriteExisting
                 )
             }
-            importRes.onSuccess { stats ->
+            importRes.onSuccess { report ->
                 app.chapterPreloader.clearCache()
                 app.chapterAudioPreloader.invalidateCache()
-                refreshCurrentBookScriptStats(targetBook?.title ?: stats.bookTitle)
-                _toastEvent.tryEmit("已导入剧本《${stats.bookTitle}》：共 ${stats.chapterCount} 章 ${stats.entryCount} 条台词归属")
+                refreshCurrentBookScriptStats(targetBook?.title ?: report.stats.bookTitle)
+                val verTag = "v${report.detectedSchemaVersion}"
+                _toastEvent.tryEmit(
+                    "已导入 $verTag 剧本《${report.stats.bookTitle}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条台词归属"
+                )
+                val missing = repo.findMissingRolesFromScript(bookId, report.speakerCounts)
+                if (missing.isNotEmpty()) {
+                    _scriptMissingRolesPrompt.value = ScriptMissingRolesPrompt(
+                        bookId = bookId,
+                        bookTitle = targetBook?.title ?: report.stats.bookTitle,
+                        missingRoles = missing
+                    )
+                }
             }.onFailure { err ->
-                _toastEvent.tryEmit("导入剧本失败：${err.message ?: "JSON 格式无效"}")
+                _toastEvent.tryEmit("导入剧本失败：${err.message ?: "格式无效"}")
+            }
+        }
+    }
+
+    fun importBookScriptFromShelfUri(uri: Uri) {
+        viewModelScope.launch {
+            val loaded = runCatching {
+                withContext(Dispatchers.IO) {
+                    val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("无法读取剧本文件")
+                    val rawText = if (com.multitts.assigner.proxy.attribution.BookScriptStore.isGzipBytes(bytes)) {
+                        com.multitts.assigner.proxy.attribution.BookScriptStore.gzipDecompress(bytes).toString(StandardCharsets.UTF_8)
+                    } else {
+                        bytes.toString(StandardCharsets.UTF_8)
+                    }
+                    val parsed = app.bookScriptStore.parseScriptJson(rawText)
+                    val displayName = app.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "预标注书籍"
+                    val fallbackTitle = displayName
+                        .removeSuffix(".gz")
+                        .removeSuffix(".json")
+                        .removeSuffix(".tsv")
+                        .removeSuffix(".txt")
+                        .removeSuffix("-script-v2")
+                        .removeSuffix("-script")
+                        .removeSuffix("_script")
+                        .removeSuffix("_剧本")
+                        .trim()
+                        .ifEmpty { "预标注书籍" }
+                    val finalTitle = parsed.bookTitle.ifBlank { fallbackTitle }
+                    Triple(bytes, finalTitle, parsed.schemaVersion)
+                }
+            }
+            if (loaded.isFailure) {
+                _toastEvent.tryEmit("解析剧本失败：${loaded.exceptionOrNull()?.message ?: "格式无效"}")
+                return@launch
+            }
+            val (bytes, title, _) = loaded.getOrThrow()
+            val book = runCatching {
+                repo.ensureBookProjectByTitle(title, sourceFormat = "外部剧本")
+            }.getOrNull()
+            if (book == null) {
+                _toastEvent.tryEmit("创建书籍工程失败")
+                return@launch
+            }
+            val importRes = runCatching {
+                app.bookScriptStore.importBytesDetailed(
+                    rawBytes = bytes,
+                    targetBookTitleOverride = app.proxyBridgeSync.resolveBookGroup(book.title).ifBlank { book.title },
+                    overwriteExisting = true
+                )
+            }
+            importRes.onSuccess { report ->
+                app.chapterPreloader.clearCache()
+                app.chapterAudioPreloader.invalidateCache()
+                _selectedBookId.value = book.id
+                refreshCurrentBookScriptStats(book.title)
+                _toastEvent.tryEmit(
+                    "已导入 v${report.detectedSchemaVersion} 剧本至《${book.title}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条"
+                )
+                val missing = repo.findMissingRolesFromScript(book.id, report.speakerCounts)
+                if (missing.isNotEmpty()) {
+                    _scriptMissingRolesPrompt.value = ScriptMissingRolesPrompt(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        missingRoles = missing
+                    )
+                }
+            }.onFailure { err ->
+                _toastEvent.tryEmit("导入剧本失败：${err.message ?: "格式无效"}")
+            }
+        }
+    }
+
+    fun confirmAddMissingScriptRoles(bookId: Long, selectedNames: Set<String>) {
+        val prompt = _scriptMissingRolesPrompt.value ?: return
+        _scriptMissingRolesPrompt.value = null
+        if (selectedNames.isEmpty()) return
+        val drafts = prompt.missingRoles
+            .filter { it.name in selectedNames }
+            .map { ManualRoleDraft(name = it.name, dialogueCountHint = it.count) }
+        if (drafts.isEmpty()) return
+        viewModelScope.launch {
+            repo.batchAddManualRoles(bookId, drafts, autoAssignVoice = true).onSuccess { added ->
+                _toastEvent.tryEmit("已将 $added 个表外角色补录入库并自动分配音色")
+            }.onFailure { err ->
+                _toastEvent.tryEmit("补录表外角色失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -489,6 +636,147 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.mergeRoleInto(sourceRoleId, targetRoleId)
             _toastEvent.tryEmit("已合并角色别名正则")
         }
+    }
+
+    fun addManualRole(
+        bookId: Long,
+        name: String,
+        aliases: List<String>,
+        gender: Gender,
+        ageGroup: AgeGroup,
+        selectedVoice: VoiceProfile?,
+        autoAssignVoice: Boolean
+    ) {
+        viewModelScope.launch {
+            repo.addManualRole(
+                bookId = bookId,
+                name = name,
+                aliases = aliases,
+                gender = gender,
+                ageGroup = ageGroup,
+                selectedVoice = selectedVoice,
+                autoAssignVoice = autoAssignVoice
+            ).onSuccess { created ->
+                val voiceNote = created.speakerName?.let { "（已配音：$it）" } ?: "（待分配音色）"
+                _toastEvent.tryEmit("已新增角色「${created.name}」$voiceNote")
+            }.onFailure { err ->
+                _toastEvent.tryEmit(err.message ?: "新增角色失败")
+            }
+        }
+    }
+
+    fun batchAddManualRoles(bookId: Long, rawLines: String, autoAssignVoice: Boolean = true) {
+        viewModelScope.launch {
+            val drafts = parseBatchRoleLines(rawLines)
+            if (drafts.isEmpty()) {
+                _toastEvent.tryEmit("未识别到有效角色名，请每行输入一个角色")
+                return@launch
+            }
+            repo.batchAddManualRoles(bookId, drafts, autoAssignVoice = autoAssignVoice).onSuccess { count ->
+                if (count > 0) {
+                    _toastEvent.tryEmit("已批量新增 $count 个角色并完成音色分配")
+                } else {
+                    _toastEvent.tryEmit("所填角色均已存在于当前角色表")
+                }
+            }.onFailure { err ->
+                _toastEvent.tryEmit("批量新增失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun editRoleDetails(
+        roleId: Long,
+        newName: String,
+        newAliases: List<String>,
+        gender: Gender,
+        ageGroup: AgeGroup
+    ) {
+        viewModelScope.launch {
+            val oldRole = currentRoles.value.firstOrNull { it.id == roleId }
+            val activeTitle = currentBook.value?.title
+            repo.editRoleDetails(roleId, newName, newAliases, gender, ageGroup).onSuccess {
+                val trimmedNew = newName.trim()
+                if (oldRole != null && oldRole.name != trimmedNew && !activeTitle.isNullOrBlank()) {
+                    val resolved = app.proxyBridgeSync.resolveBookGroup(activeTitle).ifBlank { activeTitle }
+                    app.bookScriptStore.renameSpeaker(resolved, oldRole.name, trimmedNew)
+                }
+                _toastEvent.tryEmit("已更新角色「$trimmedNew」")
+            }.onFailure { err ->
+                _toastEvent.tryEmit(err.message ?: "更新角色失败")
+            }
+        }
+    }
+
+    fun deleteRole(roleId: Long, addToBlacklist: Boolean) {
+        viewModelScope.launch {
+            repo.deleteRole(roleId, addToBlacklist).onSuccess { name ->
+                val note = if (addToBlacklist) "并加入非人名黑名单" else ""
+                _toastEvent.tryEmit("已彻底删除角色「$name」$note")
+            }.onFailure { err ->
+                _toastEvent.tryEmit(err.message ?: "删除角色失败")
+            }
+        }
+    }
+
+    fun batchDeleteRoles(bookId: Long, roleIds: Set<Long>, addToBlacklist: Boolean) {
+        viewModelScope.launch {
+            val count = repo.batchDeleteRoles(bookId, roleIds, addToBlacklist)
+            val note = if (addToBlacklist) "并加入非人名黑名单" else ""
+            _toastEvent.tryEmit("已批量删除 $count 个角色$note")
+        }
+    }
+
+    fun batchSetRolesHidden(bookId: Long, roleIds: Set<Long>, hidden: Boolean) {
+        viewModelScope.launch {
+            val count = repo.batchSetRolesHidden(bookId, roleIds, hidden)
+            val action = if (hidden) "屏蔽" else "恢复显示"
+            _toastEvent.tryEmit("已批量$action $count 个角色")
+        }
+    }
+
+    fun exportFromLegado(legadoBook: LegadoBookInfo, options: BookExportOptions) {
+        taskCoordinator.startExportFromLegado(
+            legadoBook = legadoBook,
+            resolvedAuthority = lastLegadoAuthority,
+            options = options
+        )
+    }
+
+    fun exportFromLocalBook(bookId: Long, options: BookExportOptions) {
+        val bookTitle = books.value.firstOrNull { it.id == bookId }?.title ?: "当前书籍"
+        taskCoordinator.startExportFromLocalBook(
+            bookId = bookId,
+            bookTitle = bookTitle,
+            options = options
+        )
+    }
+
+    private fun parseBatchRoleLines(raw: String): List<ManualRoleDraft> {
+        // 支持行格式：「角色名」或「角色名 别名1,别名2 [男/女] [少年/青年/中年/老年]」
+        return raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { line ->
+                val parts = line.split(Regex("[,，\\t/|]+")).map { it.trim() }.filter { it.isNotEmpty() }
+                if (parts.isEmpty()) return@mapNotNull null
+                val name = parts[0]
+                var gender = Gender.UNKNOWN
+                var age = AgeGroup.YOUNG
+                val aliases = mutableListOf<String>()
+                for (token in parts.drop(1)) {
+                    when (token) {
+                        "男", "男性", "M", "m" -> gender = Gender.MALE
+                        "女", "女性", "F", "f" -> gender = Gender.FEMALE
+                        "童", "儿童", "小孩" -> age = AgeGroup.CHILD
+                        "青", "青年", "少年" -> age = AgeGroup.YOUNG
+                        "中", "中年", "成熟" -> age = AgeGroup.MATURE
+                        "老", "老年" -> age = AgeGroup.ELDER
+                        else -> aliases.add(token)
+                    }
+                }
+                ManualRoleDraft(name = name, aliases = aliases, gender = gender, ageGroup = age)
+            }
+            .toList()
     }
 
     fun updateBookSourceUri(bookId: Long, uri: Uri) {

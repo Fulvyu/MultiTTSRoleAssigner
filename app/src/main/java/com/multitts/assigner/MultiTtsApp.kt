@@ -109,6 +109,8 @@ class MultiTtsApp : Application() {
         com.multitts.assigner.proxy.attribution.BookScriptStore(applicationContext)
     }
 
+    val commonBigrams: Set<String> by lazy { loadCommonBigrams() }
+
     val bookScriptPreannotator: com.multitts.assigner.engine.BookScriptPreannotator by lazy {
         com.multitts.assigner.engine.BookScriptPreannotator(
             context = applicationContext,
@@ -117,7 +119,7 @@ class MultiTtsApp : Application() {
             roleRegistry = roleRegistry,
             stateMachineModelData = nerModelData,
             bookScriptStore = bookScriptStore,
-            commonBigrams = loadCommonBigrams(),
+            commonBigrams = commonBigrams,
             learningEngine = correctionLearningEngine,
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         )
@@ -129,7 +131,7 @@ class MultiTtsApp : Application() {
 
     val stateMachine: DialogueStateMachine by lazy {
         DialogueStateMachine(nerModelData, roleRegistry).apply {
-            commonBigrams = loadCommonBigrams()
+            commonBigrams = this@MultiTtsApp.commonBigrams
             learningEngine = correctionLearningEngine
         }
     }

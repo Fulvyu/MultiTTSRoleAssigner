@@ -540,7 +540,11 @@ class BookScriptPreannotator(
                 speaker = finalSpeaker,
                 segmentType = if (seg.isThought) "THOUGHT" else "DIALOGUE",
                 confidence = confidence,
-                source = sourceTag
+                source = sourceTag,
+                paragraphHash = paragraphs.getOrNull(seg.paragraphIdx)?.let {
+                    BookScriptStore.paragraphFingerprint(it)
+                }.orEmpty(),
+                utteranceHash = BookScriptStore.utteranceFingerprint(seg.utterance)
             )
         }
         return ChapterAnnotateOutcome(

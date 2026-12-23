@@ -36,6 +36,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Autorenew
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -45,6 +48,7 @@ import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Update
@@ -166,15 +170,35 @@ fun RolesScreen(
     onToggleRoleLock: (Long) -> Unit,
     onToggleRoleHidden: (Long) -> Unit,
     onMergeRoleInto: (sourceId: Long, targetId: Long) -> Unit,
+    onAddManualRole: (
+        name: String,
+        aliases: List<String>,
+        gender: Gender,
+        ageGroup: AgeGroup,
+        selectedVoice: VoiceProfile?,
+        autoAssignVoice: Boolean
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onBatchAddManualRoles: (rawLines: String, autoAssignVoice: Boolean) -> Unit = { _, _ -> },
+    onEditRoleDetails: (
+        roleId: Long,
+        newName: String,
+        newAliases: List<String>,
+        gender: Gender,
+        ageGroup: AgeGroup
+    ) -> Unit = { _, _, _, _, _ -> },
+    onDeleteRole: (roleId: Long, addToBlacklist: Boolean) -> Unit = { _, _ -> },
+    onBatchDeleteRoles: (roleIds: Set<Long>, addToBlacklist: Boolean) -> Unit = { _, _ -> },
+    onBatchSetRolesHidden: (roleIds: Set<Long>, hidden: Boolean) -> Unit = { _, _ -> },
     isLocalSourceReadable: Boolean = true,
     roleChapterPreview: MainViewModel.RoleChapterPreviewState? = null,
     onViewRoleChapter: (RoleItem) -> Unit = {},
     onDismissRoleChapterPreview: () -> Unit = {},
     bookScriptStats: com.multitts.assigner.proxy.attribution.BookScriptStats? = null,
     onStartBookScriptPreannotate: (com.multitts.assigner.engine.ScriptPreannotateOptions) -> Unit = {},
-    onExportBookScript: () -> Unit = {},
+    onExportBookScript: (useGzip: Boolean) -> Unit = {},
     onImportBookScript: () -> Unit = {},
-    onClearBookScript: () -> Unit = {}
+    onClearBookScript: () -> Unit = {},
+    onExportBookResource: (com.multitts.assigner.engine.BookExportOptions) -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     var filterTab by remember { mutableStateOf(RoleFilterTab.ALL) }
@@ -183,6 +207,12 @@ fun RolesScreen(
     var editingProfileRole by remember { mutableStateOf<RoleItem?>(null) }
     var pickingVoiceRole by remember { mutableStateOf<RoleItem?>(null) }
     var mergingSourceRole by remember { mutableStateOf<RoleItem?>(null) }
+    var deletingRole by remember { mutableStateOf<RoleItem?>(null) }
+    var showAddRoleDialog by remember { mutableStateOf(false) }
+    var batchSelectionMode by remember { mutableStateOf(false) }
+    var selectedRoleIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var showBookExportDialog by remember { mutableStateOf(false) }
     var showNoKeyHint by remember { mutableStateOf(false) }
     var showSmallModelVerifyDialog by remember { mutableStateOf(false) }
     var showScriptPreannotateDialog by remember { mutableStateOf(false) }
@@ -313,6 +343,23 @@ fun RolesScreen(
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     ActionPill(
+                        icon = Icons.Default.PersonAdd,
+                        label = "新增角色",
+                        onClick = { showAddRoleDialog = true }
+                    )
+                }
+                item {
+                    ActionPill(
+                        icon = if (batchSelectionMode) Icons.Default.Close else Icons.Default.Checklist,
+                        label = if (batchSelectionMode) "退出批量" else "批量删减",
+                        onClick = {
+                            batchSelectionMode = !batchSelectionMode
+                            if (!batchSelectionMode) selectedRoleIds = emptySet()
+                        }
+                    )
+                }
+                item {
+                    ActionPill(
                         icon = Icons.Default.Headphones,
                         label = if (isActiveListening) "当前听书中" else "设为当前听书",
                         onClick = onSetActiveBook
@@ -344,6 +391,13 @@ fun RolesScreen(
                         icon = Icons.Default.Description,
                         label = if (countTag > 0) "预标注剧本($countTag)" else "预标注剧本",
                         onClick = { showScriptPreannotateDialog = true }
+                    )
+                }
+                item {
+                    ActionPill(
+                        icon = Icons.Default.Download,
+                        label = "导出定位包",
+                        onClick = { showBookExportDialog = true }
                     )
                 }
             }
@@ -628,6 +682,72 @@ fun RolesScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            if (batchSelectionMode) {
+                val visibleIds = remember(filteredRoles) { filteredRoles.map { it.id }.toSet() }
+                val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedRoleIds }
+                BentoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 16.dp,
+                    borderColor = palette.accent,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "已选 ${selectedRoleIds.size} 个角色",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.accent
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    selectedRoleIds = if (allVisibleSelected) {
+                                        selectedRoleIds - visibleIds
+                                    } else {
+                                        selectedRoleIds + visibleIds
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(if (allVisibleSelected) "取消全选" else "全选当前", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                enabled = selectedRoleIds.isNotEmpty(),
+                                onClick = {
+                                    val targetHidden = filterTab != RoleFilterTab.HIDDEN
+                                    onBatchSetRolesHidden(selectedRoleIds, targetHidden)
+                                    selectedRoleIds = emptySet()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (filterTab == RoleFilterTab.HIDDEN) "批量恢复" else "批量屏蔽",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textPrimary
+                                )
+                            }
+                            TextButton(
+                                enabled = selectedRoleIds.isNotEmpty(),
+                                onClick = { showBatchDeleteConfirm = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "彻底删除",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.danger,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
@@ -637,6 +757,7 @@ fun RolesScreen(
                     val voiceEntity = role.speakerId?.let { voiceById[it] }
                     val dynTier = role.speakerId?.let { dynamicTierMap[it] }
                     val isReused = role.speakerId != null && (speakerUsageCounts[role.speakerId] ?: 0) > 1
+                    val isSelected = role.id in selectedRoleIds
                     BentoRoleCard(
                         rank = idx + 1,
                         role = role,
@@ -644,10 +765,16 @@ fun RolesScreen(
                         dynamicTier = dynTier,
                         bookTotalChars = book.totalChars,
                         isIntervalReused = isReused,
+                        batchSelectionMode = batchSelectionMode,
+                        isSelected = isSelected,
+                        onToggleSelect = {
+                            selectedRoleIds = if (isSelected) selectedRoleIds - role.id else selectedRoleIds + role.id
+                        },
                         onEditProfile = { editingProfileRole = role },
                         onPickVoice = { pickingVoiceRole = role },
                         onToggleLock = { onToggleRoleLock(role.id) },
                         onToggleHidden = { onToggleRoleHidden(role.id) },
+                        onDelete = { deletingRole = role },
                         onMerge = { mergingSourceRole = role },
                         onViewChapter = { onViewRoleChapter(role) }
                     )
@@ -684,17 +811,37 @@ fun RolesScreen(
         )
     }
 
-    // 修改性别与年龄段弹窗
+    // 编辑角色完整信息（标准名、别名、性别与年龄段）弹窗
     editingProfileRole?.let { target ->
+        var draftName by remember(target.id) { mutableStateOf(target.name) }
+        var draftAliasesText by remember(target.id) { mutableStateOf(target.aliases.joinToString("、")) }
         var g by remember(target.id) { mutableStateOf(target.gender) }
         var a by remember(target.id) { mutableStateOf(target.ageGroup) }
         AlertDialog(
             onDismissRequest = { editingProfileRole = null },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
-            title = { Text("调整「${target.name}」性别与年龄", fontWeight = FontWeight.Bold) },
+            title = { Text("编辑角色「${target.name}」", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        label = { Text("角色标准名") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = draftAliasesText,
+                        onValueChange = { draftAliasesText = it },
+                        label = { Text("别名/称呼（逗号、顿号或空格分隔，可选）") },
+                        singleLine = false,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Text("性别", style = MaterialTheme.typography.labelLarge)
                     BentoSegmentedBar(
                         items = Gender.entries,
@@ -712,13 +859,328 @@ fun RolesScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    onUpdateRoleGenderAndAge(target.id, g, a)
-                    editingProfileRole = null
-                }) { Text("确定并更新音色", color = palette.accent, fontWeight = FontWeight.Bold) }
+                TextButton(
+                    enabled = draftName.trim().isNotEmpty(),
+                    onClick = {
+                        val aliases = draftAliasesText
+                            .split(Regex("[,，、\\s/|]+"))
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() && it != draftName.trim() }
+                            .distinct()
+                        val nameOrAliasChanged = draftName.trim() != target.name || aliases != target.aliases
+                        if (nameOrAliasChanged) {
+                            onEditRoleDetails(target.id, draftName.trim(), aliases, g, a)
+                        } else {
+                            onUpdateRoleGenderAndAge(target.id, g, a)
+                        }
+                        editingProfileRole = null
+                    }
+                ) { Text("保存修改", color = palette.accent, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { editingProfileRole = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 手动新增角色（支持单条新增与多行批量粘贴新增）
+    if (showAddRoleDialog) {
+        var addTab by remember { mutableIntStateOf(0) } // 0=单条新增, 1=批量粘贴
+        var draftName by remember { mutableStateOf("") }
+        var draftAliases by remember { mutableStateOf("") }
+        var draftGender by remember { mutableStateOf(Gender.UNKNOWN) }
+        var draftAge by remember { mutableStateOf(AgeGroup.YOUNG) }
+        var autoAssignVoice by remember { mutableStateOf(true) }
+        var manualVoice by remember { mutableStateOf<VoiceProfile?>(null) }
+        var showManualVoicePicker by remember { mutableStateOf(false) }
+        var batchLines by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showAddRoleDialog = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("手动新增角色", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    BentoSegmentedBar(
+                        items = listOf(0, 1),
+                        selected = addTab,
+                        labelProvider = { if (it == 0) "单条新增" else "批量粘贴" },
+                        onSelect = { addTab = it }
+                    )
+
+                    if (addTab == 0) {
+                        OutlinedTextField(
+                            value = draftName,
+                            onValueChange = { draftName = it },
+                            label = { Text("角色标准名（必填）") },
+                            placeholder = { Text("如：王小明、羊皮纸、网友1") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftAliases,
+                            onValueChange = { draftAliases = it },
+                            label = { Text("别名/称呼（逗号或顿号分隔，可选）") },
+                            placeholder = { Text("如：王教授、小明") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("性别", style = MaterialTheme.typography.labelLarge)
+                        BentoSegmentedBar(
+                            items = Gender.entries,
+                            selected = draftGender,
+                            labelProvider = { it.label },
+                            onSelect = { draftGender = it }
+                        )
+                        Text("年龄段", style = MaterialTheme.typography.labelLarge)
+                        BentoSegmentedBar(
+                            items = AgeGroup.entries,
+                            selected = draftAge,
+                            labelProvider = { it.label },
+                            onSelect = { draftAge = it }
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { autoAssignVoice = !autoAssignVoice },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = autoAssignVoice && manualVoice == null,
+                                onCheckedChange = {
+                                    autoAssignVoice = it
+                                    if (it) manualVoice = null
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text("保存后按池自动分配不冲突音色", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                        }
+                        BentoNestedTile(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 12.dp,
+                            onClick = { showManualVoicePicker = true }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = manualVoice?.let { "指定音色：${it.speakerName}" } ?: "或点此手动指定专属音色（可选）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (manualVoice != null) palette.accent else palette.textSecondary,
+                                    fontWeight = if (manualVoice != null) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (manualVoice != null) {
+                                    Text(
+                                        text = "清除",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.danger,
+                                        modifier = Modifier
+                                            .clickable { manualVoice = null }
+                                            .padding(start = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "每行一个角色，支持附带别名、性别与年龄（用逗号或斜杠隔开）：\n示例：\n杨间,杨队,男,青年\n江艳,江姨,女\n羊皮纸",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+                        OutlinedTextField(
+                            value = batchLines,
+                            onValueChange = { batchLines = it },
+                            label = { Text("粘贴角色清单") },
+                            minLines = 5,
+                            maxLines = 8,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { autoAssignVoice = !autoAssignVoice },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = autoAssignVoice,
+                                onCheckedChange = { autoAssignVoice = it },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text("批量新增后自动按池分配不冲突音色", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = if (addTab == 0) draftName.trim().isNotEmpty() else batchLines.isNotBlank(),
+                    onClick = {
+                        if (addTab == 0) {
+                            val aliases = draftAliases
+                                .split(Regex("[,，、\\s/|]+"))
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() && it != draftName.trim() }
+                                .distinct()
+                            onAddManualRole(
+                                draftName.trim(),
+                                aliases,
+                                draftGender,
+                                draftAge,
+                                manualVoice,
+                                autoAssignVoice
+                            )
+                        } else {
+                            onBatchAddManualRoles(batchLines, autoAssignVoice)
+                        }
+                        showAddRoleDialog = false
+                    }
+                ) {
+                    Text(
+                        text = if (addTab == 0) "添加角色" else "批量添加",
+                        color = palette.accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddRoleDialog = false }) { Text("取消") }
+            }
+        )
+
+        if (showManualVoicePicker) {
+            VoicePickerDialog(
+                role = RoleItem(
+                    name = draftName.ifBlank { "新角色" },
+                    gender = draftGender,
+                    ageGroup = draftAge
+                ),
+                voices = voices,
+                dynamicTierMap = dynamicTierMap,
+                onDismiss = { showManualVoicePicker = false },
+                onSelect = { vp ->
+                    manualVoice = vp
+                    autoAssignVoice = false
+                    showManualVoicePicker = false
+                }
+            )
+        }
+    }
+
+    // 单条彻底删除确认弹窗（可选顺便加入全局非人名黑名单）
+    deletingRole?.let { target ->
+        var addToBlacklist by remember(target.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { deletingRole = null },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("彻底删除角色「${target.name}」", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "删除后将从当前书籍角色表中永久移除该条目（如需暂时隐藏可使用小眼睛屏蔽）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { addToBlacklist = !addToBlacklist },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = addToBlacklist,
+                            onCheckedChange = { addToBlacklist = it },
+                            colors = CheckboxDefaults.colors(checkedColor = palette.danger)
+                        )
+                        Text(
+                            text = "同时加入全局非人名黑名单（防止后续追更/重扫再次识别出此词）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteRole(target.id, addToBlacklist)
+                    deletingRole = null
+                }) { Text("彻底删除", color = palette.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRole = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 批量彻底删除确认弹窗
+    if (showBatchDeleteConfirm) {
+        var batchBlacklist by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("批量彻底删除 (${selectedRoleIds.size} 个角色)", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "确定要从当前书籍角色表中永久删除已选中的 ${selectedRoleIds.size} 个角色吗？此操作不可撤销。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { batchBlacklist = !batchBlacklist },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = batchBlacklist,
+                            onCheckedChange = { batchBlacklist = it },
+                            colors = CheckboxDefaults.colors(checkedColor = palette.danger)
+                        )
+                        Text(
+                            text = "同时全部加入全局非人名黑名单（防追更复出）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onBatchDeleteRoles(selectedRoleIds, batchBlacklist)
+                    selectedRoleIds = emptySet()
+                    batchSelectionMode = false
+                    showBatchDeleteConfirm = false
+                }) { Text("彻底删除", color = palette.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showBookExportDialog) {
+        BookExportOptionsDialog(
+            bookTitle = book.title,
+            isLegadoSource = book.legadoBookUrl.isNotBlank(),
+            totalChapters = maxOf(book.legadoScannedChapters, book.legadoLastChapterIndex + 1, 1),
+            durChapterIndex = book.legadoLastChapterIndex.coerceAtLeast(0),
+            onDismiss = { showBookExportDialog = false },
+            onConfirm = { options ->
+                showBookExportDialog = false
+                onExportBookResource(options)
             }
         )
     }
@@ -1208,33 +1670,62 @@ fun RolesScreen(
                         )
                     }
 
+                    OutlinedButton(
+                        onClick = {
+                            showScriptPreannotateDialog = false
+                            showBookExportDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            "导出外部 AI 疑难对话定位包 / 正文 (.zip/.txt/.epub)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(
                             onClick = { onImportBookScript() },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.1f),
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                         ) {
-                            Text("导入 JSON", style = MaterialTheme.typography.labelMedium)
+                            Text("导入 v1/v2/.gz", style = MaterialTheme.typography.labelSmall)
                         }
                         OutlinedButton(
                             enabled = (bookScriptStats?.entryCount ?: 0) > 0,
-                            onClick = { onExportBookScript() },
+                            onClick = { onExportBookScript(true) },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                         ) {
-                            Text("导出 JSON", style = MaterialTheme.typography.labelMedium)
+                            Text("导出 v2.gz", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            enabled = (bookScriptStats?.entryCount ?: 0) > 0,
+                            onClick = { onExportBookScript(false) },
+                            modifier = Modifier.weight(0.95f),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                        ) {
+                            Text("导出 JSON", style = MaterialTheme.typography.labelSmall)
                         }
                         TextButton(
                             enabled = (bookScriptStats?.entryCount ?: 0) > 0,
                             onClick = { onClearBookScript() },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
                         ) {
-                            Text("清空", style = MaterialTheme.typography.labelMedium)
+                            Text("清空", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -1343,10 +1834,14 @@ private fun BentoRoleCard(
     dynamicTier: VoiceTier?,
     bookTotalChars: Long,
     isIntervalReused: Boolean,
+    batchSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
     onEditProfile: () -> Unit,
     onPickVoice: () -> Unit,
     onToggleLock: () -> Unit,
     onToggleHidden: () -> Unit,
+    onDelete: () -> Unit = {},
     onMerge: () -> Unit,
     onViewChapter: () -> Unit = {}
 ) {
@@ -1358,12 +1853,23 @@ private fun BentoRoleCard(
     BentoCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        borderColor = if (batchSelectionMode && isSelected) palette.accent else null,
+        onClick = if (batchSelectionMode) onToggleSelect else null,
         contentPadding = PaddingValues(13.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (batchSelectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onToggleSelect() },
+                    colors = CheckboxDefaults.colors(checkedColor = palette.accent),
+                    modifier = Modifier.size(28.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
             StatusTagChip(
                 text = "#$rank",
                 containerColor = palette.accentSoft,
@@ -1515,28 +2021,44 @@ private fun BentoRoleCard(
             }
 
             Row {
-                IconButton(onClick = onToggleLock, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onEditProfile, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "编辑名称、别名与性别年龄",
+                        modifier = Modifier.size(17.dp),
+                        tint = palette.textSecondary
+                    )
+                }
+                IconButton(onClick = onToggleLock, modifier = Modifier.size(32.dp)) {
                     Icon(
                         imageVector = if (role.isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
                         contentDescription = "锁定音色",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = if (role.isLocked) palette.accent else palette.textSecondary
                     )
                 }
-                IconButton(onClick = onMerge, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onMerge, modifier = Modifier.size(32.dp)) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.CallMerge,
                         contentDescription = "合并为他人别名",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = palette.textSecondary
                     )
                 }
-                IconButton(onClick = onToggleHidden, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleHidden, modifier = Modifier.size(32.dp)) {
                     Icon(
                         imageVector = if (role.isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
                         contentDescription = if (role.isHidden) "恢复显示" else "屏蔽此条目",
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = palette.textSecondary
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "彻底删除此角色",
+                        modifier = Modifier.size(17.dp),
+                        tint = palette.danger
                     )
                 }
             }

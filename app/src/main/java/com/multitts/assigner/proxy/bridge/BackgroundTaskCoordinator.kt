@@ -7,6 +7,9 @@ import com.multitts.assigner.data.model.LegadoRangeMode
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.VoiceSourceScope
+import com.multitts.assigner.engine.BookExportOptions
+import com.multitts.assigner.engine.BookExportResult
+import com.multitts.assigner.engine.BookResourceExporter
 import com.multitts.assigner.engine.LegadoConfig
 import com.multitts.assigner.engine.ScriptPreannotateOptions
 import com.multitts.assigner.engine.SmallModelVerifyOptions
@@ -49,6 +52,9 @@ class BackgroundTaskCoordinator(
     private val _scriptStatsRefreshEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val scriptStatsRefreshEvents: SharedFlow<String> = _scriptStatsRefreshEvents.asSharedFlow()
 
+    private val _exportReadyEvents = MutableSharedFlow<BookExportResult>(extraBufferCapacity = 4)
+    val exportReadyEvents: SharedFlow<BookExportResult> = _exportReadyEvents.asSharedFlow()
+
     private val cancelFlag = AtomicBoolean(false)
     private val isTaskRunning = AtomicBoolean(false)
 
@@ -69,6 +75,7 @@ class BackgroundTaskCoordinator(
         val msg = when {
             stage.contains("预标注") -> "正在停止预标注并保留已完成章节..."
             stage.contains("复核") -> "正在停止章节复核并保留已处理结果..."
+            stage.contains("抓取") || stage.contains("导出") || stage.contains("筛查") -> "正在停止导出并打包已抓取章节..."
             else -> "正在停止扫描并保留已识别角色..."
         }
         _toastEvents.tryEmit(msg)
@@ -272,6 +279,126 @@ class BackgroundTaskCoordinator(
                 _toastEvents.tryEmit(msg)
             }.onFailure { err ->
                 _toastEvents.tryEmit("阅读联动提取失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun startExportFromLegado(
+        legadoBook: LegadoBookInfo,
+        resolvedAuthority: String?,
+        options: BookExportOptions
+    ) {
+        if (!tryAcquireTaskSlot()) return
+        activeJob = taskScope.launch {
+            val initProgress = ScanProgress("准备导出阅读资源", 0.02f, "正在连接阅读获取《${legadoBook.name}》...", canStopEarly = true)
+            beginForegroundSession(legadoBook.name, initProgress)
+
+            val cfgSnapshot = app.settingsStore.settings.value
+            val legadoCfg = LegadoConfig(
+                mode = cfgSnapshot.legadoMode,
+                customPackage = cfgSnapshot.legadoCustomPackage,
+                httpBaseUrl = cfgSnapshot.legadoHttpBaseUrl
+            )
+            val linkedBook = runCatching { app.database.bookDao().getByLegadoUrl(legadoBook.bookUrl) }.getOrNull()
+            val (rolesForYaml, genericForYaml) = runCatching {
+                app.repository.buildRolesForExport(
+                    bookId = linkedBook?.id,
+                    legadoBookUrl = legadoBook.bookUrl,
+                    bookTitleHint = legadoBook.name
+                )
+            }.getOrDefault(emptyList<com.multitts.assigner.data.model.RoleItem>() to emptyList())
+
+            val result = try {
+                BookResourceExporter.exportFromLegado(
+                    context = app,
+                    legadoBook = legadoBook,
+                    legadoConfig = legadoCfg,
+                    resolvedAuthority = resolvedAuthority,
+                    options = options,
+                    stateMachineModelData = app.nerModelData,
+                    roleRegistry = app.roleRegistry,
+                    rolesForYaml = rolesForYaml,
+                    genericRolesForYaml = genericForYaml,
+                    proxySettings = app.proxySettingsStore.currentSettings(),
+                    commonBigrams = app.commonBigrams,
+                    learningEngine = app.correctionLearningEngine,
+                    lastScannedIndex = linkedBook?.legadoLastChapterIndex ?: -1,
+                    isCancelled = { cancelFlag.get() }
+                ) { progress ->
+                    _scanProgress.value = progress
+                    updateNotificationThrottled(legadoBook.name, progress)
+                }
+            } finally {
+                endForegroundSession()
+            }
+
+            result.onSuccess { exportRes ->
+                runCatching {
+                    app.repository.ensureLegadoBookProject(
+                        legadoBook = legadoBook,
+                        exportedChaptersCount = exportRes.exportedChapters
+                    )
+                }
+                _exportReadyEvents.tryEmit(exportRes)
+            }.onFailure { err ->
+                _toastEvents.tryEmit("导出阅读资源失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun startExportFromLocalBook(
+        bookId: Long,
+        bookTitle: String,
+        options: BookExportOptions
+    ) {
+        if (!tryAcquireTaskSlot()) return
+        activeJob = taskScope.launch {
+            val initProgress = ScanProgress("准备导出预标注资源", 0.02f, "正在读取《$bookTitle》...", canStopEarly = true)
+            beginForegroundSession(bookTitle, initProgress)
+
+            val bookEntity = runCatching { app.database.bookDao().getById(bookId) }.getOrNull()
+            if (bookEntity == null) {
+                endForegroundSession()
+                _toastEvents.tryEmit("未找到指定书籍工程")
+                return@launch
+            }
+
+            val cfgSnapshot = app.settingsStore.settings.value
+            val legadoCfg = LegadoConfig(
+                mode = cfgSnapshot.legadoMode,
+                customPackage = cfgSnapshot.legadoCustomPackage,
+                httpBaseUrl = cfgSnapshot.legadoHttpBaseUrl
+            )
+            val (rolesForYaml, genericForYaml) = runCatching {
+                app.repository.buildRolesForExport(bookId = bookId)
+            }.getOrDefault(emptyList<com.multitts.assigner.data.model.RoleItem>() to emptyList())
+
+            val result = try {
+                BookResourceExporter.exportFromLocalBook(
+                    context = app,
+                    book = bookEntity,
+                    legadoConfig = legadoCfg,
+                    options = options,
+                    stateMachineModelData = app.nerModelData,
+                    roleRegistry = app.roleRegistry,
+                    rolesForYaml = rolesForYaml,
+                    genericRolesForYaml = genericForYaml,
+                    proxySettings = app.proxySettingsStore.currentSettings(),
+                    commonBigrams = app.commonBigrams,
+                    learningEngine = app.correctionLearningEngine,
+                    isCancelled = { cancelFlag.get() }
+                ) { progress ->
+                    _scanProgress.value = progress
+                    updateNotificationThrottled(bookTitle, progress)
+                }
+            } finally {
+                endForegroundSession()
+            }
+
+            result.onSuccess { exportRes ->
+                _exportReadyEvents.tryEmit(exportRes)
+            }.onFailure { err ->
+                _toastEvents.tryEmit("导出素材包失败：${err.message ?: "未知错误"}")
             }
         }
     }

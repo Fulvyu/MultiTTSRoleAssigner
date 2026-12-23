@@ -1,6 +1,6 @@
 # MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.3`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.4`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
@@ -36,6 +36,11 @@
 7. **后台运行稳定性优化（v8.0.3）**
    - 修复端侧本地模型在后台持续执行任务期间意外停止运行的问题，优化长任务生命周期管理与异常恢复表现，提升后台推理稳定性。
 
+8. **角色表手动管理、Schema v2 紧凑预标注与疑难对话定位包（v8.0.4）**
+   - **角色表完整增删改**：支持单条/多行批量手动新增角色（自动不冲突配音或指定音色）、编辑标准名/别名/性别年龄、彻底删除（可选加入非人名黑名单）及批量多选删除/屏蔽；
+   - **Schema v2 超紧凑预标注脚本**：支持说话人字典、段落+台词双指纹三级防串角查表（短句绝不串角）、原生 GZIP（`.json.gz`）压缩、极简行式 TSV 直导与旧版 v1 兼容；导入时自动检测表外新角色并支持一键补录配音；
+   - **疑难对话定位素材包**：基于 App 内置切句器与状态机高速初筛（严格稳妥 / 极速强疑难 / 全量三档），支持精简上下文块与全文原位标记双模式、按章分片导出、内置提示词与 `pack_v2_script.py` 校验打包脚本。
+
 ---
 
 ## 本地开发与构建
@@ -57,4 +62,4 @@ python tools/download_bert_ner.py
 .\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.3.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。
+输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.4.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。

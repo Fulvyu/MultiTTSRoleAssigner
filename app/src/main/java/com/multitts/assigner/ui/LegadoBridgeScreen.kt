@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WarningAmber
@@ -66,6 +67,7 @@ import com.multitts.assigner.data.model.LegadoRangeMode
 import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.repo.AppSettings
+import com.multitts.assigner.engine.BookExportOptions
 import com.multitts.assigner.engine.LegadoClient
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoNestedTile
@@ -94,11 +96,13 @@ fun LegadoBridgeScreen(
         scanMode: ScanMode,
         voiceSourceScope: VoiceSourceScope
     ) -> Unit,
+    onExportBook: (book: LegadoBookInfo, options: BookExportOptions) -> Unit = { _, _ -> },
     onOpenLinkedProject: (Long) -> Unit
 ) {
     val palette = LocalBentoPalette.current
     var searchQuery by remember { mutableStateOf("") }
     var pendingExtractBook by remember { mutableStateOf<LegadoBookInfo?>(null) }
+    var pendingExportBook by remember { mutableStateOf<LegadoBookInfo?>(null) }
     var showConnectionDialog by remember { mutableStateOf(false) }
 
     val projectByLegadoUrl = remember(localProjects) {
@@ -314,6 +318,7 @@ fun LegadoBridgeScreen(
                             isActiveListening = (linked != null && linked.id == activeBookId),
                             onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
                             onExtractClick = { pendingExtractBook = currentReadingBook },
+                            onExportClick = { pendingExportBook = currentReadingBook },
                             onOpenLinked = { projId -> onOpenLinkedProject(projId) }
                         )
                     }
@@ -344,6 +349,7 @@ fun LegadoBridgeScreen(
                             isActiveListening = (linked != null && linked.id == activeBookId),
                             onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
                             onExtractClick = { pendingExtractBook = item },
+                            onExportClick = { pendingExportBook = item },
                             onOpenLinked = { projId -> onOpenLinkedProject(projId) }
                         )
                     }
@@ -361,6 +367,20 @@ fun LegadoBridgeScreen(
             onConfirm = { rangeMode, customStart, customEnd, scanMode, sourceScope ->
                 pendingExtractBook = null
                 onStartExtract(targetBook, rangeMode, customStart, customEnd, scanMode, sourceScope)
+            }
+        )
+    }
+
+    pendingExportBook?.let { targetBook ->
+        BookExportOptionsDialog(
+            bookTitle = targetBook.name,
+            isLegadoSource = true,
+            totalChapters = targetBook.totalChapterNum,
+            durChapterIndex = targetBook.durChapterIndex,
+            onDismiss = { pendingExportBook = null },
+            onConfirm = { options ->
+                pendingExportBook = null
+                onExportBook(targetBook, options)
             }
         )
     }
@@ -494,6 +514,7 @@ private fun CurrentReadingHeroCard(
     isActiveListening: Boolean,
     onSetActiveBook: () -> Unit,
     onExtractClick: () -> Unit,
+    onExportClick: () -> Unit,
     onOpenLinked: (Long) -> Unit
 ) {
     val palette = LocalBentoPalette.current
@@ -684,6 +705,21 @@ private fun CurrentReadingHeroCard(
                         )
                     }
                 }
+
+                OutlinedButton(
+                    onClick = onExportClick,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "导出 TXT / EPUB 或疑难预标注素材包",
+                        color = palette.accent,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
     }
@@ -696,6 +732,7 @@ private fun LegadoShelfBookCard(
     isActiveListening: Boolean,
     onSetActiveBook: () -> Unit,
     onExtractClick: () -> Unit,
+    onExportClick: () -> Unit,
     onOpenLinked: (Long) -> Unit
 ) {
     val palette = LocalBentoPalette.current
@@ -792,6 +829,21 @@ private fun LegadoShelfBookCard(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onExportClick),
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.nestedTile
+                ) {
+                    Text(
+                        text = "导出资源",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.accent,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
                 Surface(
                     modifier = Modifier
