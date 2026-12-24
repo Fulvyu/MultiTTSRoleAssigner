@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,11 +28,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Checklist
@@ -51,11 +50,11 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Update
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -90,16 +89,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.SpanStyle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
@@ -118,6 +113,7 @@ import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSearchField
 import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.StatusTagChip
+import com.multitts.assigner.ui.components.UnifiedVoicePickerDialog
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import com.multitts.assigner.ui.theme.tierContainerColor
 import com.multitts.assigner.ui.theme.tierTextColor
@@ -143,6 +139,9 @@ fun RolesScreen(
     recycleSafeGapChars: Int,
     tierCutoffs: TierCutoffs,
     enabledEngines: Set<String>,
+    hasEngineFilter: Boolean = false,
+    onlineVoiceIds: Set<String> = emptySet(),
+    auditioningVoiceId: String? = null,
     excludeAllNarrators: Boolean,
     voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL,
     isActiveListening: Boolean = false,
@@ -151,6 +150,9 @@ fun RolesScreen(
     onExportZip: () -> Unit,
     onShareZip: () -> Unit,
     onReassign: () -> Unit,
+    onReassignRole: (Long) -> Unit = {},
+    onAuditionVoice: (VoiceProfile) -> Unit = {},
+    onStopAudition: () -> Unit = {},
     onUpdateVoiceSourceScope: (VoiceSourceScope) -> Unit = {},
     onRunSmallModelVerify: (com.multitts.assigner.engine.SmallModelVerifyOptions) -> Unit = {},
     onRelinkBookSource: () -> Unit = {},
@@ -190,9 +192,7 @@ fun RolesScreen(
     onBatchDeleteRoles: (roleIds: Set<Long>, addToBlacklist: Boolean) -> Unit = { _, _ -> },
     onBatchSetRolesHidden: (roleIds: Set<Long>, hidden: Boolean) -> Unit = { _, _ -> },
     isLocalSourceReadable: Boolean = true,
-    roleChapterPreview: MainViewModel.RoleChapterPreviewState? = null,
     onViewRoleChapter: (RoleItem) -> Unit = {},
-    onDismissRoleChapterPreview: () -> Unit = {},
     bookScriptStats: com.multitts.assigner.proxy.attribution.BookScriptStats? = null,
     onStartBookScriptPreannotate: (com.multitts.assigner.engine.ScriptPreannotateOptions) -> Unit = {},
     onExportBookScript: (useGzip: Boolean) -> Unit = {},
@@ -222,6 +222,9 @@ fun RolesScreen(
     }
 
     val voiceById = remember(voices) { voices.associateBy { it.id } }
+    val enabledEnginesFilter = remember(enabledEngines, hasEngineFilter) {
+        if (hasEngineFilter) enabledEngines else null
+    }
     val dynamicTierMap = remember(voices, enabledEngines, excludeAllNarrators, tierCutoffs) {
         VoiceTierResolver.resolveEntityTiers(
             voices = voices,
@@ -755,6 +758,10 @@ fun RolesScreen(
             ) {
                 itemsIndexed(filteredRoles, key = { _, r -> r.id }) { idx, role ->
                     val voiceEntity = role.speakerId?.let { voiceById[it] }
+                    val voiceProfileForAudition = voiceEntity?.let {
+                        it.toProfile().copy(isOnline = it.id in onlineVoiceIds)
+                    }
+                    val isAuditioningThis = voiceEntity != null && auditioningVoiceId == voiceEntity.id
                     val dynTier = role.speakerId?.let { dynamicTierMap[it] }
                     val isReused = role.speakerId != null && (speakerUsageCounts[role.speakerId] ?: 0) > 1
                     val isSelected = role.id in selectedRoleIds
@@ -767,11 +774,18 @@ fun RolesScreen(
                         isIntervalReused = isReused,
                         batchSelectionMode = batchSelectionMode,
                         isSelected = isSelected,
+                        isAuditioningThis = isAuditioningThis,
                         onToggleSelect = {
                             selectedRoleIds = if (isSelected) selectedRoleIds - role.id else selectedRoleIds + role.id
                         },
                         onEditProfile = { editingProfileRole = role },
                         onPickVoice = { pickingVoiceRole = role },
+                        onAuditionVoice = voiceProfileForAudition?.let { vp ->
+                            {
+                                if (isAuditioningThis) onStopAudition() else onAuditionVoice(vp)
+                            }
+                        },
+                        onReassignRole = { onReassignRole(role.id) },
                         onToggleLock = { onToggleRoleLock(role.id) },
                         onToggleHidden = { onToggleRoleHidden(role.id) },
                         onDelete = { deletingRole = role },
@@ -1059,14 +1073,19 @@ fun RolesScreen(
         )
 
         if (showManualVoicePicker) {
-            VoicePickerDialog(
-                role = RoleItem(
-                    name = draftName.ifBlank { "新角色" },
-                    gender = draftGender,
-                    ageGroup = draftAge
-                ),
+            UnifiedVoicePickerDialog(
+                title = "为「${draftName.ifBlank { "新角色" }}」选音色",
                 voices = voices,
-                dynamicTierMap = dynamicTierMap,
+                enabledEngines = enabledEnginesFilter,
+                onlineVoiceIds = onlineVoiceIds,
+                preferredGender = draftGender,
+                preferredAgeGroup = draftAge,
+                selectedVoiceId = manualVoice?.id,
+                speakerUsageCounts = speakerUsageCounts,
+                auditioningVoiceId = auditioningVoiceId,
+                onAuditionVoice = onAuditionVoice,
+                onStopAudition = onStopAudition,
+                onReassignRole = null,
                 onDismiss = { showManualVoicePicker = false },
                 onSelect = { vp ->
                     manualVoice = vp
@@ -1185,15 +1204,28 @@ fun RolesScreen(
         )
     }
 
-    // 更换音色弹窗
+    // 更换音色弹窗（复刻音色库设计：8 大池 + S/A/B/C/D 筛选与排序 + 试听 + 单角色重分）
     pickingVoiceRole?.let { target ->
-        VoicePickerDialog(
-            role = target,
+        val latestTarget = roles.firstOrNull { it.id == target.id } ?: target
+        UnifiedVoicePickerDialog(
+            title = "为「${latestTarget.name}」选音色",
             voices = voices,
-            dynamicTierMap = dynamicTierMap,
+            enabledEngines = enabledEnginesFilter,
+            onlineVoiceIds = onlineVoiceIds,
+            preferredGender = latestTarget.gender,
+            preferredAgeGroup = latestTarget.ageGroup,
+            selectedVoiceId = latestTarget.speakerId,
+            speakerUsageCounts = speakerUsageCounts,
+            auditioningVoiceId = auditioningVoiceId,
+            onAuditionVoice = onAuditionVoice,
+            onStopAudition = onStopAudition,
+            onReassignRole = {
+                onReassignRole(latestTarget.id)
+                pickingVoiceRole = null
+            },
             onDismiss = { pickingVoiceRole = null },
             onSelect = { vp ->
-                onUpdateRoleVoice(target.id, vp)
+                onUpdateRoleVoice(latestTarget.id, vp)
                 pickingVoiceRole = null
             }
         )
@@ -1769,15 +1801,6 @@ fun RolesScreen(
             }
         )
     }
-
-    roleChapterPreview?.let { preview ->
-        RoleChapterPreviewDialog(
-            preview = preview,
-            isLegadoBook = book.legadoBookUrl.isNotBlank(),
-            onRelinkBookSource = onRelinkBookSource,
-            onDismiss = onDismissRoleChapterPreview
-        )
-    }
 }
 
 @Composable
@@ -1836,9 +1859,12 @@ private fun BentoRoleCard(
     isIntervalReused: Boolean,
     batchSelectionMode: Boolean = false,
     isSelected: Boolean = false,
+    isAuditioningThis: Boolean = false,
     onToggleSelect: () -> Unit = {},
     onEditProfile: () -> Unit,
     onPickVoice: () -> Unit,
+    onAuditionVoice: (() -> Unit)? = null,
+    onReassignRole: () -> Unit = {},
     onToggleLock: () -> Unit,
     onToggleHidden: () -> Unit,
     onDelete: () -> Unit = {},
@@ -1846,7 +1872,6 @@ private fun BentoRoleCard(
     onViewChapter: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
-    var expandedContext by remember { mutableStateOf(false) }
     val tier = dynamicTier ?: voiceEntity?.let { runCatching { VoiceTier.valueOf(it.tier) }.getOrNull() }
     val hasValidSpan = role.firstPos >= 0L && role.lastPos >= role.firstPos && bookTotalChars > 0L
 
@@ -1987,375 +2012,104 @@ private fun BentoRoleCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = if (expandedContext) "收起语境" else "查看语境 (${role.sampleContexts.size})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { expandedContext = !expandedContext }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
-                )
-                Text(
-                    text = "查看原文章节",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.accentSoft)
-                        .clickable(onClick = onViewChapter)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-
-            Row {
-                IconButton(onClick = onEditProfile, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = "编辑名称、别名与性别年龄",
-                        modifier = Modifier.size(17.dp),
-                        tint = palette.textSecondary
-                    )
-                }
-                IconButton(onClick = onToggleLock, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = if (role.isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                        contentDescription = "锁定音色",
-                        modifier = Modifier.size(17.dp),
-                        tint = if (role.isLocked) palette.accent else palette.textSecondary
-                    )
-                }
-                IconButton(onClick = onMerge, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.CallMerge,
-                        contentDescription = "合并为他人别名",
-                        modifier = Modifier.size(17.dp),
-                        tint = palette.textSecondary
-                    )
-                }
-                IconButton(onClick = onToggleHidden, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = if (role.isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                        contentDescription = if (role.isHidden) "恢复显示" else "屏蔽此条目",
-                        modifier = Modifier.size(17.dp),
-                        tint = palette.textSecondary
-                    )
-                }
-                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = "彻底删除此角色",
-                        modifier = Modifier.size(17.dp),
-                        tint = palette.danger
-                    )
-                }
-            }
-        }
-
-        if (expandedContext && role.sampleContexts.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            BentoNestedTile(
-                modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 12.dp
-            ) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    role.sampleContexts.forEach { ctx ->
-                        Text("· $ctx", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun VoicePickerDialog(
-    role: RoleItem,
-    voices: List<VoiceProfileEntity>,
-    dynamicTierMap: Map<String, VoiceTier>,
-    onDismiss: () -> Unit,
-    onSelect: (VoiceProfile) -> Unit
-) {
-    val palette = LocalBentoPalette.current
-    var query by remember { mutableStateOf("") }
-    val preferredPool = VoicePool.from(role.gender, role.ageGroup)
-    val candidates = remember(voices, query, preferredPool) {
-        voices.filter { !it.isBlacklisted }
-            .filter {
-                query.isBlank() ||
-                    it.speakerName.contains(query, ignoreCase = true) ||
-                    it.desc.contains(query, ignoreCase = true)
-            }
-            .sortedWith(
-                compareByDescending<VoiceProfileEntity> { preferredPool != null && it.pool == preferredPool.name }
-                    .thenByDescending { it.isPinned }
-                    .thenBy { if (it.customOrder >= 0) 0 else 1 }
-                    .thenBy { if (it.customOrder >= 0) it.customOrder else Int.MAX_VALUE }
-                    .thenByDescending { it.naturalnessScore }
-            )
-            .take(80)
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.card,
-        shape = RoundedCornerShape(22.dp),
-        title = { Text("为「${role.name}」选音色", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(modifier = Modifier.height(380.dp)) {
-                BentoSearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = "搜索音色名..."
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(candidates, key = { it.id }) { entity ->
-                        val vp = entity.toProfile()
-                        BentoNestedTile(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { onSelect(vp) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val tier = dynamicTierMap[vp.id] ?: vp.tier
-                                Surface(
-                                    color = tierContainerColor(tier, palette.isDark),
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = tier.badge,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                        color = tierTextColor(tier, palette.isDark),
-                                        fontWeight = FontWeight.Bold,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            vp.speakerName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        if (entity.isMissingInMultiTts) {
-                                            Text(
-                                                "[未导入Multitts]",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = palette.textSecondary.copy(alpha = 0.72f),
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        "${vp.pool.label} · ${vp.sampleRate / 1000}k · ${vp.desc}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        }
-    )
-}
-
-@Composable
-private fun RoleChapterPreviewDialog(
-    preview: MainViewModel.RoleChapterPreviewState,
-    isLegadoBook: Boolean,
-    onRelinkBookSource: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val palette = LocalBentoPalette.current
-    var viewTab by remember(preview.roleName, preview.chapter?.chapterTitle) { mutableIntStateOf(0) }
-    val terms = remember(preview.roleName, preview.aliases) {
-        (listOf(preview.roleName) + preview.aliases)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .sortedByDescending { it.length }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.card,
-        shape = RoundedCornerShape(22.dp),
-        title = {
-            Column {
-                Text(
-                    text = preview.chapter?.chapterTitle?.ifBlank { "原文章节正文" } ?: "定位「${preview.roleName}」原文章节",
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = "高亮角色：${preview.roleName}" + if (preview.aliases.isNotEmpty()) " (${preview.aliases.joinToString(" / ")})" else "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.accent
-                )
-            }
-        },
-        text = {
-            Column(
+            Text(
+                text = "查看原文章节",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.accent,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 160.dp, max = 420.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.accentSoft)
+                    .clickable(onClick = onViewChapter)
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                when {
-                    preview.isLoading -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(180.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(color = palette.accent)
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text("正在定位章节并读取正文...", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
-                            }
-                        }
-                    }
-
-                    preview.errorMessage != null -> {
-                        Text(
-                            text = preview.errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.danger
-                        )
-                        if (preview.isSourceUnavailable && !isLegadoBook) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Button(
-                                onClick = onRelinkBookSource,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Text("补选原书 TXT / EPUB 文件")
-                            }
-                        }
-                    }
-
-                    preview.chapter != null -> {
-                        BentoSegmentedBar(
-                            items = listOf(0, 1),
-                            selected = viewTab,
-                            labelProvider = { idx -> if (idx == 0) "聚焦剧情片段" else "整章完整正文" },
-                            onSelect = { viewTab = it }
-                        )
-                        val rawBody = if (viewTab == 0) {
-                            preview.chapter.focusedWindow.ifBlank { preview.chapter.fullText }
-                        } else {
-                            preview.chapter.fullText
-                        }
-                        val highlighted = remember(rawBody, terms, palette) {
-                            buildHighlightedChapterText(
-                                text = rawBody,
-                                terms = terms,
-                                highlightBg = palette.accentSoft,
-                                highlightFg = palette.accent
-                            )
-                        }
-                        BentoNestedTile(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false),
-                            cornerRadius = 14.dp
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = highlighted,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 320.dp)
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(12.dp),
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 21.sp,
-                                    color = palette.textPrimary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = palette.accent, fontWeight = FontWeight.Bold)
+                RoleCardActionIcon(
+                    icon = if (isAuditioningThis) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = if (isAuditioningThis) "停止试听" else "试听当前音色",
+                    tint = when {
+                        onAuditionVoice == null -> palette.textMuted.copy(alpha = 0.35f)
+                        isAuditioningThis -> palette.danger
+                        else -> palette.accent
+                    },
+                    enabled = onAuditionVoice != null,
+                    onClick = { onAuditionVoice?.invoke() }
+                )
+                RoleCardActionIcon(
+                    icon = Icons.Default.Refresh,
+                    contentDescription = "单独重分此角色音色",
+                    tint = palette.accent,
+                    onClick = onReassignRole
+                )
+                RoleCardActionIcon(
+                    icon = Icons.Default.Edit,
+                    contentDescription = "编辑名称、别名与性别年龄",
+                    tint = palette.textSecondary,
+                    onClick = onEditProfile
+                )
+                RoleCardActionIcon(
+                    icon = if (role.isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                    contentDescription = "锁定音色",
+                    tint = if (role.isLocked) palette.accent else palette.textSecondary,
+                    onClick = onToggleLock
+                )
+                RoleCardActionIcon(
+                    icon = Icons.AutoMirrored.Filled.CallMerge,
+                    contentDescription = "合并为他人别名",
+                    tint = palette.textSecondary,
+                    onClick = onMerge
+                )
+                RoleCardActionIcon(
+                    icon = if (role.isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    contentDescription = if (role.isHidden) "恢复显示" else "屏蔽此条目",
+                    tint = palette.textSecondary,
+                    onClick = onToggleHidden
+                )
+                RoleCardActionIcon(
+                    icon = Icons.Default.DeleteOutline,
+                    contentDescription = "彻底删除此角色",
+                    tint = palette.danger,
+                    onClick = onDelete
+                )
             }
         }
-    )
+    }
 }
 
-private fun buildHighlightedChapterText(
-    text: String,
-    terms: List<String>,
-    highlightBg: Color,
-    highlightFg: Color
-) = buildAnnotatedString {
-    if (text.isEmpty() || terms.isEmpty()) {
-        append(text)
-        return@buildAnnotatedString
-    }
-    var pos = 0
-    while (pos < text.length) {
-        var bestIdx = -1
-        var bestLen = 0
-        for (term in terms) {
-            val found = text.indexOf(term, startIndex = pos)
-            if (found >= 0 && (bestIdx < 0 || found < bestIdx || (found == bestIdx && term.length > bestLen))) {
-                bestIdx = found
-                bestLen = term.length
-            }
-        }
-        if (bestIdx < 0 || bestLen <= 0) {
-            append(text.substring(pos))
-            break
-        }
-        if (bestIdx > pos) {
-            append(text.substring(pos, bestIdx))
-        }
-        withStyle(
-            SpanStyle(
-                background = highlightBg,
-                color = highlightFg,
-                fontWeight = FontWeight.Bold
-            )
-        ) {
-            append(text.substring(bestIdx, bestIdx + bestLen))
-        }
-        pos = bestIdx + bestLen
+@Composable
+private fun RoleCardActionIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .let { if (enabled) it.clickable(onClick = onClick) else it },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(17.dp),
+            tint = tint
+        )
     }
 }
 

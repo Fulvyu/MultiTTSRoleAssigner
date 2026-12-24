@@ -30,14 +30,18 @@ import com.multitts.assigner.data.repo.ManualRoleDraft
 import com.multitts.assigner.data.repo.ScriptMissingRole
 import com.multitts.assigner.engine.BookExportOptions
 import com.multitts.assigner.engine.BookExportResult
+import com.multitts.assigner.engine.ChapterOccurrenceDetail
 import com.multitts.assigner.engine.LlmRefiner
 import com.multitts.assigner.engine.LocatedChapter
+import com.multitts.assigner.engine.RoleChapterHit
 import com.multitts.assigner.engine.ScriptPreannotateOptions
 import com.multitts.assigner.proxy.attribution.BookScriptStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -102,18 +106,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSyncingMultiTtsDir = MutableStateFlow(false)
     val isSyncingMultiTtsDir: StateFlow<Boolean> = _isSyncingMultiTtsDir.asStateFlow()
 
-    data class RoleChapterPreviewState(
+    data class RoleChapterListState(
         val bookId: Long,
+        val roleId: Long,
         val roleName: String,
         val aliases: List<String> = emptyList(),
+        val isLegadoBook: Boolean = false,
         val isLoading: Boolean = false,
-        val chapter: LocatedChapter? = null,
+        val isScanning: Boolean = false,
+        val scannedChapters: Int = 0,
+        val totalChapters: Int = 0,
+        val statusHint: String = "",
+        val isIncompleteCache: Boolean = false,
+        val hits: List<RoleChapterHit> = emptyList(),
         val errorMessage: String? = null,
-        val isSourceUnavailable: Boolean = false
+        val isSourceUnavailable: Boolean = false,
+        val activeChapterIndex: Int? = null,
+        val activeChapterLoading: Boolean = false,
+        val activeChapterDetail: ChapterOccurrenceDetail? = null,
+        val activeChapterError: String? = null
     )
 
-    private val _roleChapterPreview = MutableStateFlow<RoleChapterPreviewState?>(null)
-    val roleChapterPreview: StateFlow<RoleChapterPreviewState?> = _roleChapterPreview.asStateFlow()
+    private val _roleChapterList = MutableStateFlow<RoleChapterListState?>(null)
+    val roleChapterList: StateFlow<RoleChapterListState?> = _roleChapterList.asStateFlow()
+
+    private var roleChapterScanJob: Job? = null
+    private var roleChapterScanStopFlag = AtomicBoolean(false)
+    private var activeChapterDetailJob: Job? = null
 
     private val _unreadableLocalBookIds = MutableStateFlow<Set<Long>>(emptySet())
     val unreadableLocalBookIds: StateFlow<Set<Long>> = _unreadableLocalBookIds.asStateFlow()
@@ -263,44 +282,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openRoleChapterPreview(bookId: Long, role: RoleItem) {
-        _roleChapterPreview.value = RoleChapterPreviewState(
+    fun openRoleChapterOccurrences(bookId: Long, role: RoleItem, fetchMissingFromLegado: Boolean = true) {
+        roleChapterScanStopFlag.set(true)
+        roleChapterScanJob?.cancel()
+        activeChapterDetailJob?.cancel()
+
+        val stopFlag = AtomicBoolean(false)
+        roleChapterScanStopFlag = stopFlag
+        val isLegado = books.value.firstOrNull { it.id == bookId }?.legadoBookUrl?.isNotBlank() == true
+
+        _roleChapterList.value = RoleChapterListState(
             bookId = bookId,
+            roleId = role.id,
             roleName = role.name,
             aliases = role.aliases,
-            isLoading = true
+            isLegadoBook = isLegado,
+            isLoading = true,
+            isScanning = true,
+            statusHint = "正在检索全文出场章节..."
         )
-        viewModelScope.launch {
-            val res = repo.loadRoleChapterPreview(
+
+        roleChapterScanJob = viewModelScope.launch {
+            val res = repo.scanRoleAllChapterHits(
                 bookId = bookId,
                 roleName = role.name,
-                firstPos = role.firstPos,
-                lastPos = role.lastPos,
-                aliases = role.aliases
+                aliases = role.aliases,
+                fetchMissingFromLegado = fetchMissingFromLegado,
+                isCancelled = { stopFlag.get() },
+                onUpdate = { update ->
+                    val cur = _roleChapterList.value
+                    if (cur != null && cur.bookId == bookId && cur.roleName == role.name) {
+                        _roleChapterList.value = cur.copy(
+                            isLoading = false,
+                            isScanning = update.isScanning,
+                            scannedChapters = update.scannedChapters,
+                            totalChapters = update.totalChapters,
+                            statusHint = update.statusHint,
+                            isIncompleteCache = update.isIncompleteCache,
+                            hits = update.hits,
+                            errorMessage = null,
+                            isSourceUnavailable = false
+                        )
+                    }
+                }
             )
-            res.onSuccess { chapter ->
-                _roleChapterPreview.value = RoleChapterPreviewState(
-                    bookId = bookId,
-                    roleName = role.name,
-                    aliases = role.aliases,
-                    isLoading = false,
-                    chapter = chapter
+            res.onFailure { err ->
+                val cur = _roleChapterList.value
+                if (cur != null && cur.bookId == bookId && cur.roleName == role.name) {
+                    _roleChapterList.value = cur.copy(
+                        isLoading = false,
+                        isScanning = false,
+                        errorMessage = err.message ?: "检索原文章节失败",
+                        isSourceUnavailable = err is BookSourceUnavailableException
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopRoleChapterScan() {
+        roleChapterScanStopFlag.set(true)
+    }
+
+    fun resumeRoleChapterScan() {
+        val cur = _roleChapterList.value ?: return
+        val matchedRole = currentRoles.value.firstOrNull { it.id == cur.roleId || it.name == cur.roleName }
+            ?: RoleItem(id = cur.roleId, bookId = cur.bookId, name = cur.roleName, aliases = cur.aliases)
+        openRoleChapterOccurrences(cur.bookId, matchedRole, fetchMissingFromLegado = true)
+    }
+
+    fun openSingleChapterDetail(hit: RoleChapterHit) {
+        val cur = _roleChapterList.value ?: return
+        activeChapterDetailJob?.cancel()
+        _roleChapterList.value = cur.copy(
+            activeChapterIndex = hit.chapterIndex,
+            activeChapterLoading = true,
+            activeChapterDetail = null,
+            activeChapterError = null
+        )
+        activeChapterDetailJob = viewModelScope.launch {
+            val res = repo.loadRoleSingleChapterOccurrences(
+                bookId = cur.bookId,
+                chapterIndex = hit.chapterIndex,
+                chapterNumber = hit.chapterNumber,
+                chapterTitle = hit.chapterTitle,
+                roleName = cur.roleName,
+                aliases = cur.aliases
+            )
+            val latest = _roleChapterList.value
+            if (latest == null || latest.activeChapterIndex != hit.chapterIndex) return@launch
+            res.onSuccess { detail ->
+                _roleChapterList.value = latest.copy(
+                    activeChapterLoading = false,
+                    activeChapterDetail = detail,
+                    activeChapterError = null
                 )
             }.onFailure { err ->
-                _roleChapterPreview.value = RoleChapterPreviewState(
-                    bookId = bookId,
-                    roleName = role.name,
-                    aliases = role.aliases,
-                    isLoading = false,
-                    errorMessage = err.message ?: "加载原文章节失败",
-                    isSourceUnavailable = err is BookSourceUnavailableException
+                _roleChapterList.value = latest.copy(
+                    activeChapterLoading = false,
+                    activeChapterError = err.message ?: "加载单章正文失败"
                 )
             }
         }
     }
 
-    fun dismissRoleChapterPreview() {
-        _roleChapterPreview.value = null
+    fun dismissSingleChapterDetail() {
+        activeChapterDetailJob?.cancel()
+        val cur = _roleChapterList.value ?: return
+        _roleChapterList.value = cur.copy(
+            activeChapterIndex = null,
+            activeChapterLoading = false,
+            activeChapterDetail = null,
+            activeChapterError = null
+        )
+    }
+
+    fun dismissRoleChapterOccurrences() {
+        roleChapterScanStopFlag.set(true)
+        activeChapterDetailJob?.cancel()
+        _roleChapterList.value = null
     }
 
     fun refreshCurrentBookScriptStats(bookTitle: String? = currentBook.value?.title) {
@@ -510,6 +610,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectBook(bookId: Long?) {
+        if (bookId == null || bookId != _roleChapterList.value?.bookId) {
+            dismissRoleChapterOccurrences()
+        }
         _selectedBookId.value = bookId
     }
 
@@ -568,6 +671,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             repo.reassignBook(bookId, voiceSourceScope)
             _toastEvent.tryEmit("已按最新策略顺延重分音色")
+        }
+    }
+
+    fun reassignSingleRole(roleId: Long, voiceSourceScope: VoiceSourceScope? = null) {
+        viewModelScope.launch {
+            repo.reassignSingleRole(roleId, voiceSourceScope)
+                .onSuccess { outcome ->
+                    val v = outcome.voice
+                    if (v != null && outcome.changed) {
+                        _toastEvent.tryEmit("已为「${outcome.roleName}」重分音色：${v.shortName}（${v.tier.badge}）")
+                    } else if (v != null) {
+                        _toastEvent.tryEmit("「${outcome.roleName}」当前池无其他可替换音色，保持：${v.shortName}")
+                    }
+                }
+                .onFailure { err ->
+                    _toastEvent.tryEmit(err.message ?: "单角色重分音色失败")
+                }
         }
     }
 
@@ -783,12 +903,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.updateBookSourceUri(bookId, uri.toString())
             refreshUnreadableLocalBooks(books.value.map { if (it.id == bookId) it.copy(sourceUri = uri.toString()) else it })
-            val curPreview = _roleChapterPreview.value
-            if (curPreview != null && curPreview.bookId == bookId) {
-                val matchedRole = currentRoles.value.firstOrNull { it.name == curPreview.roleName }
-                if (matchedRole != null) {
-                    openRoleChapterPreview(bookId, matchedRole)
-                }
+            val curList = _roleChapterList.value
+            if (curList != null && curList.bookId == bookId) {
+                val matchedRole = currentRoles.value.firstOrNull { it.id == curList.roleId || it.name == curList.roleName }
+                    ?: RoleItem(id = curList.roleId, bookId = bookId, name = curList.roleName, aliases = curList.aliases)
+                openRoleChapterOccurrences(bookId, matchedRole, fetchMissingFromLegado = true)
             }
             _toastEvent.tryEmit("已关联原书文件，现在可查看原文章节并供预读/复核读取")
         }

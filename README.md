@@ -1,6 +1,6 @@
 # MultiTTS 听书助手（MultiTTS Role Assigner & SmartProxy）
 
-面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.4`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
+面向中文长篇有声小说与 **MultiTTS**、**Legado（阅读 MD3 / 原版）** 的一体化原生 Android 听书配音工具（当前版本 `v8.0.6`），基于 **Kotlin + Jetpack Compose + Room + ONNX Runtime** 构建。现已合并 **MultiTTS 配角助手** 与 **MultiTTS 智能代理（疑难对话裁判）**，统一支持晴朗 Bento 浅色与夜间深色模式。
 
 ---
 
@@ -41,6 +41,11 @@
    - **Schema v2 超紧凑预标注脚本**：支持说话人字典、段落+台词双指纹三级防串角查表（短句绝不串角）、原生 GZIP（`.json.gz`）压缩、极简行式 TSV 直导与旧版 v1 兼容；导入时自动检测表外新角色并支持一键补录配音；
    - **疑难对话定位素材包**：基于 App 内置切句器与状态机高速初筛（严格稳妥 / 极速强疑难 / 全量三档），支持精简上下文块与全文原位标记双模式、按章分片导出、内置提示词与 `pack_v2_script.py` 校验打包脚本。
 
+9. **统一选音色弹窗、单角色重分与全文出场章节检索（v8.0.6）**
+   - **全应用统一选音色弹窗与单角色重分**：角色库与裁判中心快速纠偏统一采用全新 `UnifiedVoicePickerDialog`，支持搜索、8 大性别/年龄段音色池与 `S/A/B/C/D` 梯队筛选、解除 80 条上限、单条真声试听及已用人数提示；新增单角色独立随机重分（不影响同书其他角色、保留锁定状态并尽量避开当前音色）；
+   - **角色全文出场章节与单章逐处上下文**：新增二级页展示指定角色（含别名）在全书所有出场章节与精确不重叠出现次数，点击章节可查看逐处命中段落及前后各 2 段上下文或整章高亮正文；Legado 阅读书支持持久化章节缓存、流式补扫与断点续传；
+   - **阅读联动界面排版优化**：优化阅读书架卡片与当前阅读卡片按钮排布与单行防折行显示。
+
 ---
 
 ## 本地开发与构建
@@ -62,4 +67,13 @@ python tools/download_bert_ner.py
 .\build-apk.ps1 -Online            # 允许 Gradle 联网同步依赖
 ```
 
-输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.4.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。
+输出 Release APK 位于 `release\MultiTTS听书助手-v8.0.6.apk`（使用本地兼容性密钥签名，可直接覆盖升级旧版）。
+
+---
+
+## 创作者（Creators）
+
+本项目由以下创作者共同协作打造：
+
+- **[@Fulvyu](https://github.com/Fulvyu)**（Fulvy）— 项目发起、产品设计、需求规划与测试验证
+- **Gemini**（Google Gemini）— 核心架构设计、代码实现、算法优化与联合开发

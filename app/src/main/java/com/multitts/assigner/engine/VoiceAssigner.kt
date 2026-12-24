@@ -50,6 +50,12 @@ object VoiceAssigner {
         val reusedCount: Int
     )
 
+    data class SingleRoleReassignResult(
+        val role: RoleItem,
+        val assignedVoice: VoiceProfile?,
+        val changed: Boolean
+    )
+
     private val voicePriorityComparator = compareBy<RankedVoice> { it.profile.tier.ordinal }
         .thenByDescending { it.pref.isPinned }
         .thenByDescending { it.effectiveScore }
@@ -253,6 +259,165 @@ object VoiceAssigner {
             heroExclusiveVoiceIds = heroExclusiveIds,
             assignedCount = assignedCount,
             reusedCount = reusedCount
+        )
+    }
+
+    /**
+     * 仅对单个目标角色重新分配音色：
+     *   - 严格保持同书其他角色音色与出场占用不变；
+     *   - 保留目标角色原有的锁定状态（isLocked），即使发言次数低于阈值也允许手动单角色重分；
+     *   - 遵循同性别/年龄池、S→A→B→C→D 梯队优先随机、主角独占与区间安全回收规则；
+     *   - 当 avoidCurrentVoice=true 时尽量避开该角色当前已配音色，仅在无其他候选时回退原音色。
+     */
+    fun reassignSingleRole(
+        targetRole: RoleItem,
+        allRoles: List<RoleItem>,
+        voices: List<VoiceProfile>,
+        preferences: Map<String, VoicePreference>,
+        options: AssignOptions,
+        avoidCurrentVoice: Boolean = true
+    ): SingleRoleReassignResult {
+        val availableVoices = filterAndRankVoices(voices, preferences, options)
+        if (availableVoices.isEmpty()) {
+            return SingleRoleReassignResult(role = targetRole, assignedVoice = null, changed = false)
+        }
+
+        val voiceByPool: Map<VoicePool, List<RankedVoice>> = availableVoices
+            .groupBy { it.profile.pool }
+            .mapValues { (_, poolList) ->
+                VoiceTier.entries.flatMap { tier ->
+                    val tierVoices = poolList.filter { it.profile.tier == tier }
+                    val pinned = tierVoices.filter { it.pref.isPinned }.shuffled()
+                    val normal = tierVoices.filterNot { it.pref.isPinned }.shuffled()
+                    pinned + normal
+                }
+            }
+        val dynamicTiers: Map<String, VoiceTier> =
+            VoiceTierResolver.resolveRankedPoolTiers(voiceByPool, options.tierCutoffs)
+        val poolRankInfo = HashMap<String, Pair<Int, Int>>(availableVoices.size)
+        for ((_, list) in voiceByPool) {
+            val size = list.size
+            list.forEachIndexed { idx, rv ->
+                poolRankInfo[rv.profile.id] = idx to size
+            }
+        }
+
+        fun metricValue(r: RoleItem): Int = when (options.sortMetric) {
+            SortMetric.DIALOGUE_COUNT -> r.dialogueCount
+            SortMetric.TOTAL_COUNT -> r.totalCount
+        }
+
+        val targetKey = roleKey(targetRole)
+        val activeRolesSorted = allRoles
+            .filter { !it.isHidden }
+            .sortedWith(
+                compareByDescending<RoleItem> { metricValue(it) }
+                    .thenByDescending { it.totalCount }
+                    .thenBy { it.name }
+            )
+
+        val targetRankIdx = activeRolesSorted.indexOfFirst { roleKey(it) == targetKey }
+            .takeIf { it >= 0 } ?: activeRolesSorted.size
+        val isHero = targetRankIdx < options.exclusiveHeroCount
+
+        val usedVoiceIds = HashSet<String>()
+        val reuseCounts = HashMap<String, Int>()
+        val heroExclusiveIds = HashSet<String>()
+        val occupiedIntervals = HashMap<String, MutableList<LongRange>>()
+        val fullBookSentinel = 0L..(Long.MAX_VALUE / 4L)
+
+        activeRolesSorted.forEachIndexed { rankIdx, role ->
+            if (roleKey(role) == targetKey) return@forEachIndexed
+            val sid = role.speakerId?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            usedVoiceIds.add(sid)
+            reuseCounts[sid] = (reuseCounts[sid] ?: 0) + 1
+            val interval = if (role.firstPos >= 0L && role.lastPos >= role.firstPos) {
+                role.firstPos..role.lastPos
+            } else {
+                fullBookSentinel
+            }
+            occupiedIntervals.getOrPut(sid) { ArrayList(4) }.add(interval)
+            if (rankIdx < options.exclusiveHeroCount) {
+                heroExclusiveIds.add(sid)
+            }
+        }
+
+        val rawGap = options.recycleSafeGapChars.toLong().coerceAtLeast(1_000L)
+        val effectiveSafeGap: Long = if (options.bookTotalChars in 1L until (rawGap * 2L)) {
+            minOf(rawGap, (options.bookTotalChars * 0.35).toLong().coerceAtLeast(10_000L))
+        } else {
+            rawGap
+        }
+
+        val poolOrder = resolvePoolOrder(targetRole, targetRankIdx)
+        val hasValidSpan = targetRole.firstPos >= 0L && targetRole.lastPos >= targetRole.firstPos
+
+        fun pickCandidate(excludedVoiceId: String?): RankedVoice? {
+            val filteredAll = if (excludedVoiceId == null) {
+                availableVoices
+            } else {
+                availableVoices.filter { it.profile.id != excludedVoiceId }
+            }
+            if (filteredAll.isEmpty()) return null
+            val filteredByPool = if (excludedVoiceId == null) {
+                voiceByPool
+            } else {
+                voiceByPool.mapValues { (_, list) -> list.filter { it.profile.id != excludedVoiceId } }
+            }
+
+            var chosen: RankedVoice? = null
+            if (!isHero && options.enableIntervalRecycle && hasValidSpan) {
+                chosen = pickWithIntervalRecycle(
+                    roleStart = targetRole.firstPos,
+                    roleEnd = targetRole.lastPos,
+                    safeGap = effectiveSafeGap,
+                    poolOrder = poolOrder,
+                    voiceByPool = filteredByPool,
+                    heroExclusiveIds = heroExclusiveIds,
+                    reuseCounts = reuseCounts,
+                    occupiedIntervals = occupiedIntervals,
+                    dynamicTiers = dynamicTiers,
+                    poolRankInfo = poolRankInfo
+                )
+            }
+            if (chosen == null) {
+                for (pool in poolOrder) {
+                    val list = filteredByPool[pool].orEmpty()
+                    chosen = list.firstOrNull { it.profile.id !in usedVoiceIds }
+                    if (chosen != null) break
+                }
+            }
+            if (chosen == null) {
+                chosen = pickLeastReusedVoice(
+                    poolOrder = poolOrder,
+                    voiceByPool = filteredByPool,
+                    allVoices = filteredAll,
+                    heroExclusiveIds = heroExclusiveIds,
+                    reuseCounts = reuseCounts
+                )
+            }
+            return chosen
+        }
+
+        val currentSpeakerId = targetRole.speakerId?.takeIf { it.isNotBlank() }
+        val picked = if (avoidCurrentVoice && currentSpeakerId != null) {
+            pickCandidate(currentSpeakerId) ?: pickCandidate(null)
+        } else {
+            pickCandidate(null)
+        }
+
+        if (picked == null) {
+            return SingleRoleReassignResult(role = targetRole, assignedVoice = null, changed = false)
+        }
+
+        val updatedRole = targetRole.copy(
+            speakerId = picked.profile.id,
+            speakerName = picked.profile.speakerName
+        )
+        return SingleRoleReassignResult(
+            role = updatedRole,
+            assignedVoice = picked.profile,
+            changed = picked.profile.id != currentSpeakerId
         )
     }
 

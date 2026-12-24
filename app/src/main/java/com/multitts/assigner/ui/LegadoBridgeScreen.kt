@@ -665,51 +665,72 @@ private fun CurrentReadingHeroCard(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (linkedProject != null) {
+                if (linkedProject != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(
                             onClick = { onOpenLinked(linkedProject.id) },
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, palette.border),
-                            modifier = Modifier.weight(0.9f)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("查看角色", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "查看角色",
+                                color = palette.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = onSetActiveBook,
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, if (isActiveListening) palette.statusGreen else palette.border),
-                            modifier = Modifier.weight(0.9f)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Text(
                                 text = if (isActiveListening) "听书中" else "设为听书",
                                 color = if (isActiveListening) palette.statusGreen else palette.accent,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    Button(
-                        onClick = onExtractClick,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accent,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier.weight(1.2f)
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (linkedProject != null) "追更 / 提取角色" else "提取并自动配音",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                }
+
+                Button(
+                    onClick = onExtractClick,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (linkedProject != null) "追更 / 提取角色" else "提取并自动配音",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 OutlinedButton(
                     onClick = onExportClick,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
@@ -717,7 +738,10 @@ private fun CurrentReadingHeroCard(
                     Text(
                         text = "导出 TXT / EPUB 或疑难预标注素材包",
                         color = palette.accent,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -808,10 +832,12 @@ private fun LegadoShelfBookCard(
                     ) {
                         Text(
                             text = if (isActiveListening) "听书中" else "设为听书",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                             style = MaterialTheme.typography.labelMedium,
                             color = if (isActiveListening) palette.statusGreen else palette.accent,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     Surface(
@@ -823,10 +849,12 @@ private fun LegadoShelfBookCard(
                     ) {
                         Text(
                             text = "角色",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.textPrimary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -839,10 +867,12 @@ private fun LegadoShelfBookCard(
                 ) {
                     Text(
                         text = "导出资源",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.accent,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
                 Surface(
@@ -854,10 +884,12 @@ private fun LegadoShelfBookCard(
                 ) {
                     Text(
                         text = if (linkedProject != null) "追更" else "提取配音",
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.accent,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

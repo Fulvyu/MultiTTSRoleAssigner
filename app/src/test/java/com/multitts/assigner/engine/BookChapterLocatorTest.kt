@@ -111,4 +111,101 @@ class BookChapterLocatorTest {
         assertEquals(Gender.MALE, verdictFix.gender)
         assertEquals(AgeGroup.YOUNG, verdictFix.ageGroup)
     }
+
+    @Test
+    fun scansAllChaptersWithExactCountsAndSingleChapterSnippetsWithContext() {
+        val tmp = File.createTempFile("chap_full_scan_test_", ".txt")
+        try {
+            val lines = listOf(
+                "第一章 论坛里的故事",
+                "开场铺垫第一段。",
+                "开场铺垫第二段。",
+                "杨间躺在被窝里翻着手机，杨队长的威名日后响彻大昌市。",
+                "“别吵了。”杨队皱眉说道。",
+                "后续收尾第一段。",
+                "后续收尾第二段。",
+                "第二章 无人提及",
+                "这一章全是风景与路人的日常描写。",
+                "第三章 再次登场",
+                "夜雾弥漫在校园操场。",
+                "杨间脚步微顿，冷冷看着面前的杨间幻影。"
+            )
+            tmp.writeText(lines.joinToString("\n"), StandardCharsets.UTF_8)
+
+            val index = BookChapterLocator.indexParagraphFile(tmp)
+            assertEquals(3, index.chapters.size)
+
+            // 同时检索主名与别名（杨队长/杨队有前缀重叠，应按最长不重叠精确计数）
+            val hits = index.scanAllRoleChapterHits("杨间", aliases = listOf("杨队", "杨队长"))
+            assertEquals(2, hits.size)
+
+            val ch1 = hits[0]
+            assertEquals(0, ch1.chapterIndex)
+            assertEquals(1, ch1.chapterNumber)
+            assertEquals("第一章 论坛里的故事", ch1.chapterTitle)
+            // 第一章正文命中：杨间(1) + 杨队长(1) + 杨队(1) = 3 次
+            assertEquals(3, ch1.occurrenceCount)
+            assertTrue("优先抽取含引号对话段作为摘录", ch1.previewExcerpt.contains("“别吵了。”杨队"))
+
+            val ch3 = hits[1]
+            assertEquals(2, ch3.chapterIndex)
+            assertEquals(3, ch3.chapterNumber)
+            assertEquals("第三章 再次登场", ch3.chapterTitle)
+            assertEquals(2, ch3.occurrenceCount)
+
+            // 验证单章按命中自然段逐条拆分及前后各 2 段上下文
+            val detail1 = index.readChapterOccurrences(0, "杨间", aliases = listOf("杨队", "杨队长"))
+            assertNotNull(detail1)
+            assertEquals(3, detail1!!.totalOccurrences)
+            assertEquals(2, detail1.snippets.size)
+            assertEquals(1, detail1.snippets[0].ordinal)
+            assertEquals(2, detail1.snippets[0].matchCountInParagraph)
+            assertEquals(listOf("开场铺垫第一段。", "开场铺垫第二段。"), detail1.snippets[0].contextBefore)
+            assertEquals(listOf("“别吵了。”杨队皱眉说道。", "后续收尾第一段。"), detail1.snippets[0].contextAfter)
+
+            assertEquals(2, detail1.snippets[1].ordinal)
+            assertEquals(1, detail1.snippets[1].matchCountInParagraph)
+            assertEquals(listOf("后续收尾第一段。", "后续收尾第二段。"), detail1.snippets[1].contextAfter)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun chapterCacheStoreMergesIncrementsAndScansAccurately() {
+        val tmp = File.createTempFile("chap_cache_test_", ".chcache")
+        try {
+            tmp.delete()
+            BookChapterCacheStore.mergeAndSaveChapters(
+                tmp,
+                mapOf(
+                    0 to CachedChapterContent(0, "第一章 初遇", listOf("旁白起句。", "“你好。”江艳笑道。")),
+                    2 to CachedChapterContent(2, "第三章 归来", listOf("江姨拎着袋子走进门，江艳也跟在后面。"))
+                )
+            )
+            // 增量追加第二章，验证不覆盖已有章且保持章号升序
+            BookChapterCacheStore.mergeAndSaveChapters(
+                tmp,
+                mapOf(
+                    1 to CachedChapterContent(1, "第二章 空白", listOf("这一章没有出现目标人物。"))
+                )
+            )
+
+            assertEquals(setOf(0, 1, 2), BookChapterCacheStore.readCachedIndices(tmp))
+
+            val hits = BookChapterCacheStore.scanRoleChapterHits(tmp, "江艳", aliases = listOf("江姨"))
+            assertEquals(2, hits.size)
+            assertEquals(1, hits[0].chapterNumber)
+            assertEquals(1, hits[0].occurrenceCount)
+            assertEquals(3, hits[1].chapterNumber)
+            assertEquals(2, hits[1].occurrenceCount)
+
+            val ch3 = BookChapterCacheStore.readSingleChapter(tmp, 2)
+            assertNotNull(ch3)
+            assertEquals("第三章 归来", ch3!!.title)
+            assertEquals(1, ch3.paragraphs.size)
+        } finally {
+            tmp.delete()
+        }
+    }
 }

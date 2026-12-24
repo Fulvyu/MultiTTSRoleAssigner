@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,28 +20,28 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,15 +59,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.engine.VoiceTierResolver
 import com.multitts.assigner.proxy.compat.AttributionLogItem
 import com.multitts.assigner.proxy.compat.RoleEntry
 import com.multitts.assigner.proxy.compat.VoiceSpeaker
+import com.multitts.assigner.proxy.compat.toVoiceSpeaker
 import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoIconSegmentedBar
 import com.multitts.assigner.ui.components.BentoMiniTag
 import com.multitts.assigner.ui.components.BentoSubPageScaffold
+import com.multitts.assigner.ui.components.UnifiedVoicePickerDialog
 import com.multitts.assigner.ui.theme.LocalBentoPalette
+import com.multitts.assigner.ui.theme.tierContainerColor
+import com.multitts.assigner.ui.theme.tierTextColor
 
 /**
  * 二级页：疑难判定中心
@@ -85,6 +93,14 @@ fun DecisionCenterScreen(
     val logs by viewModel.liveLogs.collectAsState()
     val roles by viewModel.roles.collectAsState()
     val voices by viewModel.voices.collectAsState()
+    val voiceEntities by viewModel.voiceEntities.collectAsState()
+    val enabledEnginesFilter by viewModel.enabledEnginesFilter.collectAsState()
+    val onlineVoiceIds by viewModel.onlineVoiceIds.collectAsState()
+    val auditioningVoiceId by viewModel.auditioningVoiceId.collectAsState()
+    val voiceEntityById = remember(voiceEntities) { voiceEntities.associateBy { it.id } }
+    val voiceEntityByCode = remember(voiceEntities) {
+        voiceEntities.filter { it.speakerCode.isNotBlank() }.associateBy { it.speakerCode }
+    }
 
     var selectedTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
     var onlyDifficult by remember { mutableStateOf(true) }
@@ -259,6 +275,9 @@ fun DecisionCenterScreen(
                     ) {
                         items(roles, key = { "${it.group}:${it.name}" }) { role ->
                             val matchedVoice = voices.firstOrNull { it.effectiveVoiceKey() == role.speakerId || it.id == role.speakerId }
+                            val matchedEntity = voiceEntityById[role.speakerId] ?: voiceEntityByCode[role.speakerId]
+                            val matchedTier = matchedEntity?.let { VoiceTierResolver.resolveEntityTier(it) } ?: matchedVoice?.tier
+                            val isAuditioningThis = matchedVoice != null && auditioningVoiceId == matchedVoice.id
                             BentoCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = { editingRole = role },
@@ -278,29 +297,79 @@ fun DecisionCenterScreen(
                                                 else -> "未定"
                                             }
                                             BentoMiniTag(gText, palette.nestedTile, palette.textSecondary)
+                                            BentoMiniTag(
+                                                role.ageGroup.toAssignerAgeGroup().label,
+                                                palette.nestedTile,
+                                                palette.textSecondary
+                                            )
                                             if (role.isDynamic) {
                                                 BentoMiniTag("动态发现", palette.accentSoft, palette.accent)
                                             }
                                         }
-                                        Text(
-                                            text = "${role.group} · 音色：${role.speakerName.ifBlank { role.speakerId }}",
-                                            fontSize = 12.sp,
-                                            color = palette.textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (matchedTier != null) {
+                                                Surface(
+                                                    color = tierContainerColor(matchedTier, palette.isDark),
+                                                    shape = RoundedCornerShape(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = matchedTier.badge,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                        color = tierTextColor(matchedTier, palette.isDark),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = "${role.group} · 音色：${role.speakerName.ifBlank { role.speakerId }}",
+                                                fontSize = 12.sp,
+                                                color = palette.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                    if (matchedVoice != null) {
-                                        IconButton(
-                                            onClick = { viewModel.auditionSingleVoice(matchedVoice) },
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (matchedVoice != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .let {
+                                                        if (isAuditioningThis) it.background(palette.danger.copy(alpha = 0.14f)) else it
+                                                    }
+                                                    .clickable {
+                                                        if (isAuditioningThis) viewModel.stopAudition()
+                                                        else viewModel.auditionSingleVoice(matchedVoice)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isAuditioningThis) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                                    contentDescription = if (isAuditioningThis) "停止试听" else "试听",
+                                                    tint = if (isAuditioningThis) palette.danger else palette.accent,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                        }
+                                        Box(
                                             modifier = Modifier
-                                                .size(34.dp)
+                                                .size(32.dp)
                                                 .clip(CircleShape)
-                                                .background(palette.accentSoft)
+                                                .clickable { viewModel.reassignSingleRole(role) },
+                                            contentAlignment = Alignment.Center
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.VolumeUp,
-                                                contentDescription = "试听",
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "单独重分此角色音色",
                                                 tint = palette.accent,
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -315,17 +384,23 @@ fun DecisionCenterScreen(
         }
     }
 
-    val auditioningVoiceId by viewModel.auditioningVoiceId.collectAsState()
-
     val logTarget = editingLog
     if (logTarget != null) {
         val nearbySpeakers = remember(logTarget.id, roles) {
             viewModel.getNearbySpeakersForLog(logTarget, 5000)
         }
+        val logGroupUsage = remember(roles, logTarget.bookName) {
+            roles.filter { it.group == logTarget.bookName && it.speakerId.isNotBlank() }
+                .groupingBy { it.speakerId }
+                .eachCount()
+        }
         QuickCorrectLogDialog(
             item = logTarget,
             nearbySpeakers = nearbySpeakers,
-            allVoices = voices,
+            allVoiceEntities = voiceEntities,
+            enabledEngines = enabledEnginesFilter,
+            onlineVoiceIds = onlineVoiceIds,
+            speakerUsageCounts = logGroupUsage,
             auditioningVoiceId = auditioningVoiceId,
             onAuditionVoice = { viewModel.auditionSingleVoice(it) },
             onStopAudition = { viewModel.stopAudition() },
@@ -343,16 +418,31 @@ fun DecisionCenterScreen(
 
     val roleTarget = editingRole
     if (roleTarget != null) {
-        SearchableVoicePickerDialog(
-            title = "更换「${roleTarget.name}」的发音人",
-            voices = voices,
-            selectedVoiceId = roleTarget.speakerId,
+        val latestRole = roles.firstOrNull { it.group == roleTarget.group && it.name == roleTarget.name } ?: roleTarget
+        val groupUsageCounts = remember(roles, latestRole.group) {
+            roles.filter { it.group == latestRole.group && it.speakerId.isNotBlank() }
+                .groupingBy { it.speakerId }
+                .eachCount()
+        }
+        UnifiedVoicePickerDialog(
+            title = "更换「${latestRole.name}」的发音人",
+            voices = voiceEntities,
+            enabledEngines = enabledEnginesFilter,
+            onlineVoiceIds = onlineVoiceIds,
+            preferredGender = latestRole.gender,
+            preferredAgeGroup = latestRole.ageGroup.toAssignerAgeGroup(),
+            selectedVoiceId = latestRole.speakerId.ifBlank { null },
+            speakerUsageCounts = groupUsageCounts,
             auditioningVoiceId = auditioningVoiceId,
-            onAuditionVoice = { viewModel.auditionSingleVoice(it) },
+            onAuditionVoice = { vp -> viewModel.auditionSingleVoice(vp) },
             onStopAudition = { viewModel.stopAudition() },
+            onReassignRole = {
+                viewModel.reassignSingleRole(latestRole)
+                editingRole = null
+            },
             onDismiss = { editingRole = null },
-            onSelect = { voice ->
-                viewModel.updateRoleVoice(roleTarget, voice)
+            onSelect = { vp ->
+                viewModel.updateRoleVoice(latestRole, vp.toVoiceSpeaker())
                 editingRole = null
             }
         )
@@ -364,9 +454,12 @@ fun DecisionCenterScreen(
 private fun QuickCorrectLogDialog(
     item: AttributionLogItem,
     nearbySpeakers: List<String>,
-    allVoices: List<VoiceSpeaker>,
+    allVoiceEntities: List<VoiceProfileEntity>,
+    enabledEngines: Set<String>?,
+    onlineVoiceIds: Set<String>,
+    speakerUsageCounts: Map<String, Int>,
     auditioningVoiceId: String?,
-    onAuditionVoice: (VoiceSpeaker) -> Unit,
+    onAuditionVoice: (VoiceProfile) -> Unit,
     onStopAudition: () -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (String, VoiceSpeaker?) -> Unit,
@@ -430,7 +523,7 @@ private fun QuickCorrectLogDialog(
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "指定音色（可在全部 ${allVoices.size} 个音色中搜索）：",
+                        "指定音色（按 S/A/B/C/D 梯队与音色池筛选）：",
                         fontSize = 11.sp,
                         color = palette.textSecondary
                     )
@@ -509,163 +602,23 @@ private fun QuickCorrectLogDialog(
     )
 
     if (showVoiceSearchPicker) {
-        SearchableVoicePickerDialog(
-            title = "在全部音色中搜索并指定",
-            voices = allVoices,
+        UnifiedVoicePickerDialog(
+            title = "在可用音色中搜索并指定",
+            voices = allVoiceEntities,
+            enabledEngines = enabledEngines,
+            onlineVoiceIds = onlineVoiceIds,
+            preferredGender = Gender.UNKNOWN,
             selectedVoiceId = selectedVoice?.id,
+            speakerUsageCounts = speakerUsageCounts,
             auditioningVoiceId = auditioningVoiceId,
             onAuditionVoice = onAuditionVoice,
             onStopAudition = onStopAudition,
+            onReassignRole = null,
             onDismiss = { showVoiceSearchPicker = false },
-            onSelect = { v ->
-                selectedVoice = v
+            onSelect = { vp ->
+                selectedVoice = vp.toVoiceSpeaker()
                 showVoiceSearchPicker = false
             }
         )
     }
-}
-
-@Composable
-private fun SearchableVoicePickerDialog(
-    title: String,
-    voices: List<VoiceSpeaker>,
-    selectedVoiceId: String?,
-    auditioningVoiceId: String?,
-    onAuditionVoice: (VoiceSpeaker) -> Unit,
-    onStopAudition: () -> Unit,
-    onDismiss: () -> Unit,
-    onSelect: (VoiceSpeaker) -> Unit
-) {
-    val palette = LocalBentoPalette.current
-    var query by remember { mutableStateOf("") }
-    var genderFilter by remember { mutableIntStateOf(0) } // 0=全部 1=男声 2=女声
-
-    val filtered = remember(voices, query, genderFilter) {
-        val q = query.trim().lowercase()
-        voices.filter { v ->
-            val genderOk = when (genderFilter) {
-                1 -> v.gender == Gender.MALE
-                2 -> v.gender == Gender.FEMALE
-                else -> true
-            }
-            if (!genderOk) return@filter false
-            if (q.isEmpty()) true
-            else v.displayName.lowercase().contains(q) ||
-                v.speakerName.lowercase().contains(q) ||
-                v.engineName.lowercase().contains(q) ||
-                v.speakerCode.lowercase().contains(q) ||
-                v.pool.label.lowercase().contains(q) ||
-                v.id.lowercase().contains(q)
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.card,
-        shape = RoundedCornerShape(22.dp),
-        title = { Text(title, fontWeight = FontWeight.Bold, color = palette.textPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("搜索音色名、引擎、分组或编码...", fontSize = 13.sp) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "清空", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val labels = listOf("全部 (${voices.size})", "男声", "女声")
-                    items(labels.size) { idx ->
-                        FilterChip(
-                            selected = genderFilter == idx,
-                            onClick = { genderFilter = idx },
-                            label = { Text(labels[idx], fontSize = 12.sp) }
-                        )
-                    }
-                }
-                Text(
-                    text = "匹配 ${filtered.size} / ${voices.size} 个音色",
-                    fontSize = 11.sp,
-                    color = palette.textSecondary
-                )
-                if (filtered.isEmpty()) {
-                    Text(
-                        text = "未找到匹配的音色，请尝试其他关键词。",
-                        fontSize = 13.sp,
-                        color = palette.textSecondary,
-                        modifier = Modifier.padding(vertical = 18.dp)
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(300.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(filtered, key = { it.id }) { v ->
-                            val isSelected = selectedVoiceId != null &&
-                                (v.id == selectedVoiceId || v.effectiveVoiceKey() == selectedVoiceId)
-                            val isAuditioning = auditioningVoiceId == v.id
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isSelected) palette.accentSoft else palette.nestedTile)
-                                    .clickable { onSelect(v) }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = v.displayName,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isSelected) palette.accent else palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${v.engineName} · ${v.pool.label} · ${if (v.gender == Gender.FEMALE) "女" else "男"}",
-                                        fontSize = 11.sp,
-                                        color = palette.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                IconButton(
-                                    onClick = {
-                                        if (isAuditioning) onStopAudition() else onAuditionVoice(v)
-                                    },
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isAuditioning) palette.danger.copy(alpha = 0.14f) else palette.accentSoft)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isAuditioning) Icons.Default.Stop else Icons.Default.VolumeUp,
-                                        contentDescription = if (isAuditioning) "停止试听" else "试听",
-                                        tint = if (isAuditioning) palette.danger else palette.accent,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        }
-    )
 }

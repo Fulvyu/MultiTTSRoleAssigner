@@ -1,5 +1,6 @@
 package com.multitts.assigner.engine
 
+import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
 import com.multitts.assigner.data.model.AssignOptions
 import com.multitts.assigner.data.model.Gender
@@ -10,9 +11,11 @@ import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoicePreference
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.ui.components.VoicePickerHelper
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -354,5 +357,201 @@ class VoiceAssignerTest {
         ids.add(insertIdx, "v_19")
         val finalIdx = ids.indexOf("v_19")
         assertEquals(VoiceTier.B, VoiceTierResolver.resolveTierForIndex(finalIdx, ids.size, cutoffs))
+    }
+
+    @Test
+    fun singleRoleReassignAvoidsCurrentVoiceAndPreservesOthersAndLockState() {
+        val voices = listOf(
+            VoiceProfile(
+                id = "m_s1", engineCode = "bytedance", engineName = "字节", speakerCode = "s1",
+                displayName = "男S1", speakerName = "字节•男S1",
+                gender = Gender.MALE, pool = VoicePool.YOUNG_MALE, tier = VoiceTier.S, naturalnessScore = 96.0
+            ),
+            VoiceProfile(
+                id = "m_s2", engineCode = "bytedance", engineName = "字节", speakerCode = "s2",
+                displayName = "男S2", speakerName = "字节•男S2",
+                gender = Gender.MALE, pool = VoicePool.YOUNG_MALE, tier = VoiceTier.S, naturalnessScore = 95.0
+            ),
+            VoiceProfile(
+                id = "m_a1", engineCode = "bytedance", engineName = "字节", speakerCode = "a1",
+                displayName = "男A1", speakerName = "字节•男A1",
+                gender = Gender.MALE, pool = VoicePool.YOUNG_MALE, tier = VoiceTier.A, naturalnessScore = 88.0
+            )
+        )
+        val hero = RoleItem(
+            id = 1L, name = "男主", dialogueCount = 300, totalCount = 500,
+            gender = Gender.MALE, ageGroup = AgeGroup.YOUNG,
+            speakerId = "m_s1", speakerName = "字节•男S1", isLocked = true
+        )
+        val buddy = RoleItem(
+            id = 2L, name = "男二", dialogueCount = 180, totalCount = 260,
+            gender = Gender.MALE, ageGroup = AgeGroup.YOUNG,
+            speakerId = "m_s2", speakerName = "字节•男S2", isLocked = false
+        )
+
+        // 1. 已锁定角色允许单独重分，避开原音色 m_s1 与他人已占用的 m_s2，落入 m_a1 且保持 isLocked=true
+        val resHero = VoiceAssigner.reassignSingleRole(
+            targetRole = hero,
+            allRoles = listOf(hero, buddy),
+            voices = voices,
+            preferences = emptyMap(),
+            options = AssignOptions(exclusiveHeroCount = 2)
+        )
+        assertTrue(resHero.changed)
+        assertEquals("m_a1", resHero.role.speakerId)
+        assertTrue("已锁定角色单独重分后应保持锁定状态", resHero.role.isLocked)
+
+        // 2. 未锁定角色单独重分后保持未锁定状态，且避开原音色 m_s2 和男主占用 m_s1
+        val resBuddy = VoiceAssigner.reassignSingleRole(
+            targetRole = buddy,
+            allRoles = listOf(hero, buddy),
+            voices = voices,
+            preferences = emptyMap(),
+            options = AssignOptions(exclusiveHeroCount = 2)
+        )
+        assertTrue(resBuddy.changed)
+        assertEquals("m_a1", resBuddy.role.speakerId)
+        assertFalse("未锁定角色单独重分后应保持未锁定状态", resBuddy.role.isLocked)
+    }
+
+    @Test
+    fun singleRoleReassignWorksBelowThresholdAndFallsBackWhenOnlyOneVoiceExists() {
+        val singleVoice = listOf(
+            VoiceProfile(
+                id = "only_m", engineCode = "bytedance", engineName = "字节", speakerCode = "only",
+                displayName = "唯一男声", speakerName = "字节•唯一男声",
+                gender = Gender.MALE, pool = VoicePool.YOUNG_MALE, tier = VoiceTier.A, naturalnessScore = 85.0
+            )
+        )
+        val lowFreqRole = RoleItem(
+            id = 10L, name = "低频路人", dialogueCount = 1, totalCount = 1,
+            gender = Gender.MALE, ageGroup = AgeGroup.YOUNG,
+            speakerId = null, speakerName = null, isLocked = false
+        )
+        val assigned = VoiceAssigner.reassignSingleRole(
+            targetRole = lowFreqRole,
+            allRoles = listOf(lowFreqRole),
+            voices = singleVoice,
+            preferences = emptyMap(),
+            options = AssignOptions(minSpeakThreshold = 5)
+        )
+        assertTrue(assigned.changed)
+        assertEquals("only_m", assigned.role.speakerId)
+
+        // 池中仅剩当前音色时优雅保持原音色
+        val fallback = VoiceAssigner.reassignSingleRole(
+            targetRole = assigned.role,
+            allRoles = listOf(assigned.role),
+            voices = singleVoice,
+            preferences = emptyMap(),
+            options = AssignOptions(minSpeakThreshold = 5)
+        )
+        assertFalse(fallback.changed)
+        assertEquals("only_m", fallback.role.speakerId)
+    }
+
+    @Test
+    fun voicePickerFiltersUnavailableAndSortsStrictlyByTierWithoutTruncation() {
+        fun entity(
+            id: String,
+            name: String,
+            pool: VoicePool,
+            tier: VoiceTier,
+            engine: String = "bytedance",
+            pinned: Boolean = false,
+            blacklisted: Boolean = false,
+            pending: Boolean = false,
+            missing: Boolean = false
+        ) = VoiceProfileEntity(
+            id = id,
+            engineCode = engine,
+            engineName = engine,
+            speakerCode = id,
+            displayName = name,
+            speakerName = "$engine•$name",
+            desc = "",
+            sampleRate = 24000,
+            gender = pool.gender.name,
+            pool = pool.name,
+            isNarrator = false,
+            isDuplicateLowQuality = false,
+            tier = tier.name,
+            naturalnessScore = 70.0,
+            isCustomImported = false,
+            isEnabled = true,
+            isPinned = pinned,
+            isBlacklisted = blacklisted,
+            isNarratorExcluded = false,
+            customBoost = 0.0,
+            customOrder = -1,
+            isPendingReview = pending,
+            discoveredAtMs = 0L,
+            isMissingInMultiTts = missing
+        )
+
+        val voices = mutableListOf(
+            entity("d_match", "匹配D", VoicePool.YOUNG_FEMALE, VoiceTier.D),
+            entity("s_other_gender", "男S", VoicePool.YOUNG_MALE, VoiceTier.S),
+            entity("s_same_gender_other_age", "少女S", VoicePool.GIRL_FEMALE, VoiceTier.S),
+            entity("s_match_normal", "青女S", VoicePool.YOUNG_FEMALE, VoiceTier.S),
+            entity("s_match_pinned", "置顶青女S", VoicePool.YOUNG_FEMALE, VoiceTier.S, pinned = true),
+            entity("a_match", "青女A", VoicePool.YOUNG_FEMALE, VoiceTier.A),
+            entity("b_match", "青女B", VoicePool.YOUNG_FEMALE, VoiceTier.B),
+            entity("c_match", "青女C", VoicePool.YOUNG_FEMALE, VoiceTier.C),
+            // 不可用音色（均应被过滤）
+            entity("x_blacklisted", "黑名单S", VoicePool.YOUNG_FEMALE, VoiceTier.S, blacklisted = true),
+            entity("x_pending", "待审S", VoicePool.YOUNG_FEMALE, VoiceTier.S, pending = true),
+            entity("x_missing", "未导入S", VoicePool.YOUNG_FEMALE, VoiceTier.S, missing = true),
+            entity("x_disabled_engine", "关引擎S", VoicePool.YOUNG_FEMALE, VoiceTier.S, engine = "disabled_eng")
+        )
+        // 追加 90 个 C 级音色，验证取消 80 条上限
+        repeat(90) { idx ->
+            voices.add(entity("extra_c_$idx", "扩展$idx", VoicePool.YOUNG_MALE, VoiceTier.C))
+        }
+
+        val sortedAll = VoicePickerHelper.filterAndSort(
+            voices = voices,
+            enabledEngines = setOf("bytedance"),
+            preferredPool = VoicePool.YOUNG_FEMALE,
+            preferredGender = Gender.FEMALE
+        )
+
+        // 不可用音色全部过滤，且超过 80 条不截断（8 + 90 = 98）
+        assertEquals(98, sortedAll.size)
+        assertTrue(sortedAll.none { it.id.startsWith("x_") })
+
+        // 前 4 个全为 S 级：匹配池置顶 → 匹配池普通 → 同性别其他年龄 → 异性
+        assertEquals(
+            listOf("s_match_pinned", "s_match_normal", "s_same_gender_other_age", "s_other_gender"),
+            sortedAll.take(4).map { it.id }
+        )
+        // 严格单调按 S → A → B → C → D 排序
+        val tierOrdinals = sortedAll.map { VoiceTierResolver.resolveEntityTier(it).ordinal }
+        assertEquals(tierOrdinals.sorted(), tierOrdinals)
+        assertEquals("a_match", sortedAll[4].id)
+        assertEquals("b_match", sortedAll[5].id)
+        assertEquals("d_match", sortedAll.last().id)
+
+        // 验证按池（性别+年龄段）与梯队联合筛选
+        val youngFemaleOnly = VoicePickerHelper.filterAndSort(
+            voices = voices,
+            enabledEngines = setOf("bytedance"),
+            selectedPool = VoicePool.YOUNG_FEMALE,
+            preferredPool = VoicePool.YOUNG_FEMALE,
+            preferredGender = Gender.FEMALE
+        )
+        assertEquals(
+            listOf("s_match_pinned", "s_match_normal", "a_match", "b_match", "c_match", "d_match"),
+            youngFemaleOnly.map { it.id }
+        )
+        val youngFemaleS = VoicePickerHelper.filterAndSort(
+            voices = voices,
+            enabledEngines = setOf("bytedance"),
+            selectedPool = VoicePool.YOUNG_FEMALE,
+            selectedTier = VoiceTier.S,
+            preferredPool = VoicePool.YOUNG_FEMALE,
+            preferredGender = Gender.FEMALE
+        )
+        assertEquals(listOf("s_match_pinned", "s_match_normal"), youngFemaleS.map { it.id })
     }
 }

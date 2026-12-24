@@ -12,7 +12,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multitts.assigner.MultiTtsApp
 import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.AssignOptions
+import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
 import com.multitts.assigner.proxy.attribution.DialogueStateMachine
 import com.multitts.assigner.proxy.attribution.RoleRegistry
@@ -117,6 +121,26 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     ) { entities, _ ->
         app.onlineEngineConfigStore.applyOnlineFlags(entities.map { it.toProfile() }).map { it.toVoiceSpeaker() }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, app.roleRegistry.getAllVoices())
+
+    val voiceEntities: StateFlow<List<VoiceProfileEntity>> = app.repository.observeVoices()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val enabledEnginesFilter: StateFlow<Set<String>?> = app.repository.observeEngines()
+        .map { list ->
+            if (list.isEmpty()) null
+            else list.filter { it.isEnabled }.map { it.engineCode }.toSet()
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val onlineVoiceIds: StateFlow<Set<String>> = kotlinx.coroutines.flow.combine(
+        app.repository.observeVoices(),
+        app.onlineEngineConfigStore.state
+    ) { entities, _ ->
+        app.onlineEngineConfigStore.applyOnlineFlags(entities.map { it.toProfile() })
+            .filter { it.isOnline }
+            .map { it.id }
+            .toSet()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
     val blacklistWords: StateFlow<List<String>> = app.repository.observeBlacklist()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -939,6 +963,110 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             app.roleRegistry.lockRoleVoice(role.group, role.name, voice)
             refreshRolesSnapshot()
             postNotice("已为「${role.name}」锁定音色：${voice.displayName}", showToast = true)
+        }
+    }
+
+    /** 在代理角色表中对单个角色重新随机分配音色（不改动其他角色，保留原锁定状态，尽量避开当前音色） */
+    fun reassignSingleRole(role: RoleEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val appSettings = app.settingsStore.settings.value
+            val dbRoleId = app.repository.findRoleIdInBookGroup(role.group, role.name)
+            if (dbRoleId != null) {
+                app.repository.reassignSingleRole(dbRoleId, appSettings.defaultVoiceSourceScope)
+                    .onSuccess { outcome ->
+                        val v = outcome.voice
+                        // 立即同步对应书到 RoleRegistry 后刷新页面快照
+                        val entity = app.database.roleDao().getById(dbRoleId)
+                        if (entity != null) {
+                            app.proxyBridgeSync.syncBookToRegistry(entity.bookId)
+                        }
+                        refreshRolesSnapshot()
+                        if (v != null && outcome.changed) {
+                            postNotice("已为「${outcome.roleName}」重分音色：${v.shortName}（${v.tier.badge}）", showToast = true)
+                        } else if (v != null) {
+                            postNotice("「${outcome.roleName}」当前池无其他可替换音色，保持：${v.shortName}", showToast = true)
+                        }
+                    }
+                    .onFailure { err ->
+                        postNotice(err.message ?: "单角色重分音色失败", showToast = true)
+                    }
+                return@launch
+            }
+
+            // 内存角色（如通用路人桶或未落库组）按同规则在 RoleRegistry 中单角色重分
+            val allEntities = app.database.voiceDao().getAll()
+            val profiles = app.onlineEngineConfigStore.applyOnlineFlags(allEntities.map { it.toProfile() })
+            val prefs = allEntities.associate { it.id to it.toPreference() }
+            val enabledEngines = app.database.voiceDao().getEngines()
+                .filter { it.isEnabled }
+                .map { it.engineCode }
+                .toSet()
+            val groupRoles = app.roleRegistry.getRolesForBook(role.group)
+            val domainRoles = groupRoles.map { entry ->
+                RoleItem(
+                    name = entry.name,
+                    aliases = entry.aliases,
+                    dialogueCount = entry.dialogueCount,
+                    totalCount = entry.mentionCount.coerceAtLeast(entry.dialogueCount),
+                    gender = entry.gender,
+                    ageGroup = entry.ageGroup.toAssignerAgeGroup(),
+                    speakerId = entry.speakerId.ifBlank { null },
+                    speakerName = entry.speakerName.ifBlank { null },
+                    isLocked = entry.isLocked,
+                    isHidden = !entry.activate,
+                    isDynamic = entry.isDynamic
+                )
+            }
+            val targetDomain = domainRoles.firstOrNull { it.name == role.name } ?: RoleItem(
+                name = role.name,
+                aliases = role.aliases,
+                dialogueCount = role.dialogueCount,
+                totalCount = role.mentionCount.coerceAtLeast(role.dialogueCount),
+                gender = role.gender,
+                ageGroup = role.ageGroup.toAssignerAgeGroup(),
+                speakerId = role.speakerId.ifBlank { null },
+                speakerName = role.speakerName.ifBlank { null },
+                isLocked = role.isLocked,
+                isHidden = !role.activate,
+                isDynamic = role.isDynamic
+            )
+            val options = AssignOptions(
+                sortMetric = appSettings.defaultSortMetric,
+                minSpeakThreshold = appSettings.defaultMinSpeakThreshold,
+                exclusiveHeroCount = appSettings.defaultExclusiveHeroCount,
+                includeGenericRoles = appSettings.defaultIncludeGenericRoles,
+                excludeAllNarrators = appSettings.excludeAllNarrators,
+                enabledEngines = enabledEngines,
+                enableIntervalRecycle = appSettings.enableIntervalRecycle,
+                recycleSafeGapChars = appSettings.recycleSafeGapChars,
+                tierCutoffs = appSettings.tierCutoffs,
+                voiceSourceScope = appSettings.defaultVoiceSourceScope
+            )
+            val res = VoiceAssigner.reassignSingleRole(
+                targetRole = targetDomain,
+                allRoles = domainRoles,
+                voices = profiles,
+                preferences = prefs,
+                options = options,
+                avoidCurrentVoice = true
+            )
+            val assigned = res.assignedVoice
+            if (assigned == null) {
+                postNotice("当前筛选条件下暂无可用音色，请检查音色库与引擎开关", showToast = true)
+                return@launch
+            }
+            app.roleRegistry.updateRoleVoicePreservingLock(
+                bookGroup = role.group,
+                roleName = role.name,
+                voice = assigned.toVoiceSpeaker(),
+                persistToDb = true
+            )
+            refreshRolesSnapshot()
+            if (res.changed) {
+                postNotice("已为「${role.name}」重分音色：${assigned.shortName}（${assigned.tier.badge}）", showToast = true)
+            } else {
+                postNotice("「${role.name}」当前池无其他可替换音色，保持：${assigned.shortName}", showToast = true)
+            }
         }
     }
 

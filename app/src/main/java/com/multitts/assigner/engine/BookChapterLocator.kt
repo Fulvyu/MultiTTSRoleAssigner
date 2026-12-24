@@ -47,6 +47,42 @@ data class LocatedChapter(
     val focusedWindow: String
 )
 
+/** 角色在单章的出现汇总（轻量条目，不含整章全文，供全文出场章节列表使用） */
+data class RoleChapterHit(
+    val chapterIndex: Int,
+    val chapterNumber: Int,
+    val chapterTitle: String,
+    val occurrenceCount: Int,
+    val previewExcerpt: String
+)
+
+/** 单章内一处命中自然段及前后上下文（点击卡片可展开前后各 2 段） */
+data class ChapterOccurrenceSnippet(
+    val ordinal: Int,
+    val paragraphIndex: Int,
+    val matchCountInParagraph: Int,
+    val paragraphText: String,
+    val contextBefore: List<String>,
+    val contextAfter: List<String>
+)
+
+/** 单章逐处出现详情（点击章节卡片进入单章弹窗时按需加载） */
+data class ChapterOccurrenceDetail(
+    val chapterIndex: Int,
+    val chapterNumber: Int,
+    val chapterTitle: String,
+    val totalOccurrences: Int,
+    val snippets: List<ChapterOccurrenceSnippet>,
+    val fullText: String
+)
+
+/** 持久化章节缓存中的单章内容 */
+data class CachedChapterContent(
+    val chapterIndex: Int,
+    val title: String,
+    val paragraphs: List<String>
+)
+
 /** 章节在段落文件中的起止位置索引 */
 data class ChapterSpan(
     val title: String,
@@ -70,6 +106,160 @@ object BookChapterLocator {
     )
 
     private val QUOTE_CHARS = setOf('“', '”', '「', '」', '『', '』', '"')
+
+    /**
+     * 规范化角色主名与别名检索词列表（去重、按长度降序，确保最长优先匹配与高亮计数一致）。
+     */
+    fun normalizeSearchTerms(roleName: String, aliases: List<String> = emptyList()): List<String> {
+        return (listOf(roleName) + aliases)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sortedByDescending { it.length }
+    }
+
+    /**
+     * 在一段文本中按“最左最长不重叠”规则精确统计角色名与别名的出现次数（与 UI 高亮逻辑完全一致）。
+     */
+    fun countNonOverlappingOccurrences(text: String, sortedTerms: List<String>): Int {
+        if (text.isEmpty() || sortedTerms.isEmpty()) return 0
+        var count = 0
+        var pos = 0
+        while (pos < text.length) {
+            var bestIdx = -1
+            var bestLen = 0
+            for (term in sortedTerms) {
+                val found = text.indexOf(term, startIndex = pos)
+                if (found >= 0 && (bestIdx < 0 || found < bestIdx || (found == bestIdx && term.length > bestLen))) {
+                    bestIdx = found
+                    bestLen = term.length
+                }
+            }
+            if (bestIdx < 0 || bestLen <= 0) break
+            count++
+            pos = bestIdx + bestLen
+        }
+        return count
+    }
+
+    /**
+     * 格式化章节展示标题：若原标题为空则回退为「第N章」。
+     */
+    fun cleanChapterTitle(rawTitle: String, chapterNumber: Int): String {
+        val t = rawTitle.trim()
+        return t.ifBlank { "第${chapterNumber}章" }
+    }
+
+    /**
+     * 从单章段落列表构建轻量 RoleChapterHit（若本章未出现该角色或别名，返回 null）。
+     */
+    fun buildChapterHitFromParagraphs(
+        chapterIndex: Int,
+        chapterNumber: Int,
+        chapterTitle: String,
+        paragraphs: List<String>,
+        sortedTerms: List<String>,
+        maxExcerptChars: Int = 220
+    ): RoleChapterHit? {
+        if (sortedTerms.isEmpty() || paragraphs.isEmpty()) return null
+        val normalizedTitle = cleanChapterTitle(chapterTitle, chapterNumber)
+        var total = 0
+        var firstHitPara: String? = null
+        var firstDialogueHitPara: String? = null
+
+        for (raw in paragraphs) {
+            val p = raw.trim()
+            if (p.isEmpty()) continue
+            val cnt = countNonOverlappingOccurrences(p, sortedTerms)
+            if (cnt > 0) {
+                total += cnt
+                if (firstHitPara == null) {
+                    firstHitPara = p
+                }
+                if (firstDialogueHitPara == null && p.any { it in QUOTE_CHARS }) {
+                    firstDialogueHitPara = p
+                }
+            }
+        }
+        if (total <= 0) return null
+        val chosen = (firstDialogueHitPara ?: firstHitPara).orEmpty()
+        val excerpt = if (chosen.length > maxExcerptChars) {
+            chosen.take(maxExcerptChars).trimEnd() + "…"
+        } else {
+            chosen
+        }
+        return RoleChapterHit(
+            chapterIndex = chapterIndex,
+            chapterNumber = chapterNumber,
+            chapterTitle = normalizedTitle,
+            occurrenceCount = total,
+            previewExcerpt = excerpt
+        )
+    }
+
+    /**
+     * 将单章正文按命中自然段逐条拆分，并附带前后各 contextRadius 段上下文，供单章出现弹窗独立展示。
+     */
+    fun extractChapterOccurrences(
+        chapterIndex: Int,
+        chapterNumber: Int,
+        chapterTitle: String,
+        paragraphs: List<String>,
+        roleName: String,
+        aliases: List<String> = emptyList(),
+        contextRadius: Int = 2,
+        maxFullChars: Int = 60_000
+    ): ChapterOccurrenceDetail {
+        val sortedTerms = normalizeSearchTerms(roleName, aliases)
+        val cleanTitle = cleanChapterTitle(chapterTitle, chapterNumber)
+        val cleanedParagraphs = paragraphs.map { it.trim() }.filter { it.isNotEmpty() }
+
+        val snippets = ArrayList<ChapterOccurrenceSnippet>()
+        var totalOccurrences = 0
+        val fullBuilder = StringBuilder()
+
+        cleanedParagraphs.forEachIndexed { idx, para ->
+            if (fullBuilder.length + para.length + 1 <= maxFullChars || fullBuilder.isEmpty()) {
+                if (fullBuilder.isNotEmpty()) fullBuilder.append('\n')
+                fullBuilder.append(para)
+            }
+            val cnt = countNonOverlappingOccurrences(para, sortedTerms)
+            if (cnt > 0) {
+                totalOccurrences += cnt
+                val beforeStart = (idx - contextRadius).coerceAtLeast(0)
+                val afterEnd = (idx + 1 + contextRadius).coerceAtMost(cleanedParagraphs.size)
+                val before = if (beforeStart < idx) {
+                    cleanedParagraphs.subList(beforeStart, idx).toList()
+                } else {
+                    emptyList()
+                }
+                val after = if (idx + 1 < afterEnd) {
+                    cleanedParagraphs.subList(idx + 1, afterEnd).toList()
+                } else {
+                    emptyList()
+                }
+                snippets.add(
+                    ChapterOccurrenceSnippet(
+                        ordinal = snippets.size + 1,
+                        paragraphIndex = idx,
+                        matchCountInParagraph = cnt,
+                        paragraphText = para,
+                        contextBefore = before,
+                        contextAfter = after
+                    )
+                )
+            }
+        }
+
+        return ChapterOccurrenceDetail(
+            chapterIndex = chapterIndex,
+            chapterNumber = chapterNumber,
+            chapterTitle = cleanTitle,
+            totalOccurrences = totalOccurrences,
+            snippets = snippets,
+            fullText = fullBuilder.toString()
+        )
+    }
 
     fun isChapterHeading(line: String): Boolean {
         val trimmed = line.trim()
@@ -387,5 +577,316 @@ class ParagraphFileChapterIndex(
             }
         }
         return result
+    }
+
+    /**
+     * 单趟流式扫描整本段落文件，返回该角色（含别名）在全文出现过的所有章节摘要（不含整章正文，低内存）。
+     */
+    fun scanAllRoleChapterHits(
+        roleName: String,
+        aliases: List<String> = emptyList(),
+        maxExcerptChars: Int = 220
+    ): List<RoleChapterHit> {
+        if (!paragraphFile.exists() || chapters.isEmpty()) return emptyList()
+        val sortedTerms = BookChapterLocator.normalizeSearchTerms(roleName, aliases)
+        if (sortedTerms.isEmpty()) return emptyList()
+
+        val hits = ArrayList<RoleChapterHit>()
+        var currentChapterIdx = 0
+        var chapterTotal = 0
+        var firstHit: String? = null
+        var firstDialogueHit: String? = null
+
+        fun flushChapter(chIdx: Int) {
+            if (chapterTotal > 0 && chIdx in chapters.indices) {
+                val span = chapters[chIdx]
+                val chosen = (firstDialogueHit ?: firstHit).orEmpty()
+                val excerpt = if (chosen.length > maxExcerptChars) {
+                    chosen.take(maxExcerptChars).trimEnd() + "…"
+                } else {
+                    chosen
+                }
+                hits.add(
+                    RoleChapterHit(
+                        chapterIndex = chIdx,
+                        chapterNumber = chIdx + 1,
+                        chapterTitle = BookChapterLocator.cleanChapterTitle(span.title, chIdx + 1),
+                        occurrenceCount = chapterTotal,
+                        previewExcerpt = excerpt
+                    )
+                )
+            }
+            chapterTotal = 0
+            firstHit = null
+            firstDialogueHit = null
+        }
+
+        paragraphFile.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+            var lineIdx = 0
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                while (currentChapterIdx < chapters.lastIndex && lineIdx >= chapters[currentChapterIdx].endLineExclusive) {
+                    flushChapter(currentChapterIdx)
+                    currentChapterIdx++
+                }
+                val span = chapters[currentChapterIdx]
+                val trimmed = rawLine.trim()
+                // 跳过章节标题本身所在的首行，避免仅把标题算作正文出现（若整章仅标题出现仍跳过或正文另算）
+                val isHeadingLine = (lineIdx == span.startLine && BookChapterLocator.isChapterHeading(trimmed))
+                if (trimmed.isNotEmpty() && !isHeadingLine) {
+                    val cnt = BookChapterLocator.countNonOverlappingOccurrences(trimmed, sortedTerms)
+                    if (cnt > 0) {
+                        chapterTotal += cnt
+                        if (firstHit == null) firstHit = trimmed
+                        if (firstDialogueHit == null && trimmed.any { it in setOf('“', '”', '「', '」', '『', '』', '"') }) {
+                            firstDialogueHit = trimmed
+                        }
+                    }
+                }
+                lineIdx++
+            }
+        }
+        flushChapter(currentChapterIdx)
+        return hits
+    }
+
+    /**
+     * 按章节索引读取单个章节正文，并按命中自然段拆分逐处片段及前后各 2 段上下文。
+     */
+    fun readChapterOccurrences(
+        chapterIndex: Int,
+        roleName: String,
+        aliases: List<String> = emptyList(),
+        contextRadius: Int = 2,
+        maxFullChars: Int = 60_000
+    ): ChapterOccurrenceDetail? {
+        if (!paragraphFile.exists() || chapterIndex !in chapters.indices) return null
+        val span = chapters[chapterIndex]
+        val rawParas = readParagraphRange(span.startLine, span.endLineExclusive, maxFullChars)
+        // 去掉与章节标题行重复的首行，让正文和逐处卡片更干净
+        val bodyParas = if (rawParas.isNotEmpty() && BookChapterLocator.isChapterHeading(rawParas.first())) {
+            rawParas.drop(1)
+        } else {
+            rawParas
+        }
+        return BookChapterLocator.extractChapterOccurrences(
+            chapterIndex = chapterIndex,
+            chapterNumber = chapterIndex + 1,
+            chapterTitle = span.title,
+            paragraphs = bodyParas,
+            roleName = roleName,
+            aliases = aliases,
+            contextRadius = contextRadius,
+            maxFullChars = maxFullChars
+        )
+    }
+}
+
+/**
+ * 持久化结构化章节缓存读写器（供 Legado 阅读联动书保存精准的 0-based chapterIndex、章节名与段落正文）：
+ * 格式：每章以 `\u001ECHAPTER\t<chapterIndex>\t<title>` 标记行起始，其后每行一个正文段落。
+ * 支持增量追更合并、断点续扫、单趟低内存全书检索与按章按需读取。
+ */
+object BookChapterCacheStore {
+    private const val HEADER_PREFIX = "\u001ECHAPTER\t"
+
+    private fun sanitizeLine(raw: String): String {
+        return raw.replace('\u001E', ' ')
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .trim()
+    }
+
+    /**
+     * 读取缓存中已存在的章节集合（按 chapterIndex 升序）。
+     */
+    fun readAllChapters(cacheFile: File): LinkedHashMap<Int, CachedChapterContent> {
+        val result = LinkedHashMap<Int, CachedChapterContent>()
+        if (!cacheFile.exists() || cacheFile.length() <= 0L) return result
+        var curIndex = -1
+        var curTitle = ""
+        var curParas = ArrayList<String>()
+
+        fun flush() {
+            if (curIndex >= 0 && curParas.isNotEmpty()) {
+                result[curIndex] = CachedChapterContent(curIndex, curTitle, curParas)
+            }
+        }
+
+        cacheFile.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.startsWith(HEADER_PREFIX)) {
+                    flush()
+                    val payload = line.removePrefix(HEADER_PREFIX)
+                    val tabPos = payload.indexOf('\t')
+                    curIndex = if (tabPos >= 0) payload.substring(0, tabPos).toIntOrNull() ?: -1 else -1
+                    curTitle = if (tabPos >= 0) payload.substring(tabPos + 1) else ""
+                    curParas = ArrayList()
+                } else if (curIndex >= 0 && line.isNotEmpty()) {
+                    curParas.add(line)
+                }
+            }
+        }
+        flush()
+        return result
+    }
+
+    /**
+     * 仅扫描章节头行，返回已缓存的 chapterIndex 集合（极低内存开销）。
+     */
+    fun readCachedIndices(cacheFile: File): Set<Int> {
+        if (!cacheFile.exists() || cacheFile.length() <= 0L) return emptySet()
+        val set = HashSet<Int>()
+        cacheFile.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.startsWith(HEADER_PREFIX)) {
+                    val payload = line.removePrefix(HEADER_PREFIX)
+                    val tabPos = payload.indexOf('\t')
+                    val idx = if (tabPos >= 0) payload.substring(0, tabPos).toIntOrNull() else null
+                    if (idx != null && idx >= 0) set.add(idx)
+                }
+            }
+        }
+        return set
+    }
+
+    /**
+     * 合并并原子写入章节缓存（保留已有章节，新拉取章节覆盖同 chapterIndex，最终按章号升序落盘）。
+     */
+    fun mergeAndSaveChapters(cacheFile: File, incoming: Map<Int, CachedChapterContent>) {
+        if (incoming.isEmpty()) return
+        cacheFile.parentFile?.mkdirs()
+        val merged = readAllChapters(cacheFile)
+        for ((idx, content) in incoming) {
+            if (idx >= 0 && content.paragraphs.isNotEmpty()) {
+                merged[idx] = content
+            }
+        }
+        if (merged.isEmpty()) return
+
+        val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+        tmpFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+            val sortedKeys = merged.keys.sorted()
+            for (idx in sortedKeys) {
+                val ch = merged[idx] ?: continue
+                val safeTitle = sanitizeLine(ch.title).replace('\t', ' ')
+                writer.write("$HEADER_PREFIX$idx\t$safeTitle")
+                writer.newLine()
+                for (p in ch.paragraphs) {
+                    val safePara = sanitizeLine(p)
+                    if (safePara.isNotEmpty()) {
+                        writer.write(safePara)
+                        writer.newLine()
+                    }
+                }
+            }
+        }
+        if (cacheFile.exists()) cacheFile.delete()
+        if (!tmpFile.renameTo(cacheFile)) {
+            tmpFile.copyTo(cacheFile, overwrite = true)
+            tmpFile.delete()
+        }
+    }
+
+    /**
+     * 单趟流式扫描整个章节缓存文件，找出该角色（含别名）出现过的所有章节摘要（低内存）。
+     */
+    fun scanRoleChapterHits(
+        cacheFile: File,
+        roleName: String,
+        aliases: List<String> = emptyList(),
+        maxExcerptChars: Int = 220
+    ): List<RoleChapterHit> {
+        if (!cacheFile.exists() || cacheFile.length() <= 0L) return emptyList()
+        val sortedTerms = BookChapterLocator.normalizeSearchTerms(roleName, aliases)
+        if (sortedTerms.isEmpty()) return emptyList()
+
+        val hits = ArrayList<RoleChapterHit>()
+        var curIndex = -1
+        var curTitle = ""
+        var chapterTotal = 0
+        var firstHit: String? = null
+        var firstDialogueHit: String? = null
+
+        fun flush() {
+            if (curIndex >= 0 && chapterTotal > 0) {
+                val chosen = (firstDialogueHit ?: firstHit).orEmpty()
+                val excerpt = if (chosen.length > maxExcerptChars) {
+                    chosen.take(maxExcerptChars).trimEnd() + "…"
+                } else {
+                    chosen
+                }
+                hits.add(
+                    RoleChapterHit(
+                        chapterIndex = curIndex,
+                        chapterNumber = curIndex + 1,
+                        chapterTitle = BookChapterLocator.cleanChapterTitle(curTitle, curIndex + 1),
+                        occurrenceCount = chapterTotal,
+                        previewExcerpt = excerpt
+                    )
+                )
+            }
+            chapterTotal = 0
+            firstHit = null
+            firstDialogueHit = null
+        }
+
+        cacheFile.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.startsWith(HEADER_PREFIX)) {
+                    flush()
+                    val payload = line.removePrefix(HEADER_PREFIX)
+                    val tabPos = payload.indexOf('\t')
+                    curIndex = if (tabPos >= 0) payload.substring(0, tabPos).toIntOrNull() ?: -1 else -1
+                    curTitle = if (tabPos >= 0) payload.substring(tabPos + 1) else ""
+                } else if (curIndex >= 0 && line.isNotEmpty()) {
+                    val cnt = BookChapterLocator.countNonOverlappingOccurrences(line, sortedTerms)
+                    if (cnt > 0) {
+                        chapterTotal += cnt
+                        if (firstHit == null) firstHit = line
+                        if (firstDialogueHit == null && line.any { it in setOf('“', '”', '「', '」', '『', '』', '"') }) {
+                            firstDialogueHit = line
+                        }
+                    }
+                }
+            }
+        }
+        flush()
+        return hits
+    }
+
+    /**
+     * 按 chapterIndex 读取单章正文（只把目标这一章装入内存）。
+     */
+    fun readSingleChapter(cacheFile: File, targetChapterIndex: Int): CachedChapterContent? {
+        if (!cacheFile.exists() || cacheFile.length() <= 0L) return null
+        var matched = false
+        var title = ""
+        val paras = ArrayList<String>()
+        cacheFile.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.startsWith(HEADER_PREFIX)) {
+                    if (matched) break
+                    val payload = line.removePrefix(HEADER_PREFIX)
+                    val tabPos = payload.indexOf('\t')
+                    val idx = if (tabPos >= 0) payload.substring(0, tabPos).toIntOrNull() ?: -1 else -1
+                    if (idx == targetChapterIndex) {
+                        matched = true
+                        title = if (tabPos >= 0) payload.substring(tabPos + 1) else ""
+                    }
+                } else if (matched && line.isNotEmpty()) {
+                    paras.add(line)
+                }
+            }
+        }
+        return if (matched && paras.isNotEmpty()) {
+            CachedChapterContent(targetChapterIndex, title, paras)
+        } else {
+            null
+        }
     }
 }

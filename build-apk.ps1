@@ -101,7 +101,7 @@ New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
 # 自动读取 app/build.gradle.kts 中的 versionName
 $gradleBuildFile = Join-Path $projectRoot 'app\build.gradle.kts'
-$appVersion = '8.0.4'
+$appVersion = '8.0.6'
 if (Test-Path $gradleBuildFile) {
     $verMatch = Select-String -Path $gradleBuildFile -Pattern 'versionName\s*=\s*"([^"]+)"' | Select-Object -First 1
     if ($verMatch -and $verMatch.Matches.Count -gt 0) {

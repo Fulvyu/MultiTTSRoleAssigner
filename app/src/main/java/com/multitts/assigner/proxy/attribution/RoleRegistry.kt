@@ -465,6 +465,28 @@ class RoleRegistry(
         onRolePersisted?.invoke(updated)
     }
 
+    /** 单角色重分更新：仅替换音色，保留角色原有性别、年龄段与锁定状态 */
+    @Synchronized
+    fun updateRoleVoicePreservingLock(
+        bookGroup: String,
+        roleName: String,
+        voice: VoiceSpeaker,
+        persistToDb: Boolean = true
+    ) {
+        val canonical = canonicalizeName(bookGroup, roleName)
+        val map = bookRoles.getOrPut(bookGroup) { LinkedHashMap() }
+        val prev = map[canonical] ?: RoleEntry(name = canonical, group = bookGroup, isDynamic = true)
+        val updated = prev.copy(
+            speakerId = voice.id,
+            speakerName = voice.speakerName
+        )
+        map[canonical] = updated
+        rebuildAliasIndex(bookGroup)
+        if (persistToDb) {
+            onRolePersisted?.invoke(updated)
+        }
+    }
+
     /** 查找角色对应的零宽隐形锚点标签（与 RolesZipCodec.buildAnchorCompatPair 下标一一对应） */
     @Synchronized
     fun findAnchorTagForSpeaker(bookGroup: String, speakerKey: String): String? {

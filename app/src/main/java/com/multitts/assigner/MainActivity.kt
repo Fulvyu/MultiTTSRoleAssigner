@@ -74,6 +74,7 @@ import com.multitts.assigner.ui.MainViewModel
 import com.multitts.assigner.ui.MoreHubScreen
 import com.multitts.assigner.ui.ProxyHomeScreen
 import com.multitts.assigner.ui.ProxyViewModel
+import com.multitts.assigner.ui.RoleChapterOccurrencesScreen
 import com.multitts.assigner.ui.RolesScreen
 import com.multitts.assigner.ui.SandboxScreen
 import com.multitts.assigner.ui.ScanProgressDialog
@@ -140,7 +141,7 @@ class MainActivity : ComponentActivity() {
                 val failedAuditionPrompt by proxyViewModel.failedAuditionPrompt.collectAsState()
                 val userSoundEffects by proxyViewModel.userSoundEffects.collectAsState()
                 val packAudioAssets by proxyViewModel.packAudioAssets.collectAsState()
-                val roleChapterPreview by viewModel.roleChapterPreview.collectAsState()
+                val roleChapterList by viewModel.roleChapterList.collectAsState()
                 val unreadableLocalBookIds by viewModel.unreadableLocalBookIds.collectAsState()
                 val backupImportSummary by viewModel.backupImportSummary.collectAsState()
                 val currentBookScriptStats by viewModel.currentBookScriptStats.collectAsState()
@@ -359,9 +360,41 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val activeBook = currentBook
+                val activeChapterList = roleChapterList
                 when {
+                    activeChapterList != null && activeBook != null -> {
+                        BackHandler {
+                            if (activeChapterList.activeChapterIndex != null) {
+                                viewModel.dismissSingleChapterDetail()
+                            } else {
+                                viewModel.dismissRoleChapterOccurrences()
+                            }
+                        }
+                        Scaffold(
+                            containerColor = palette.canvas,
+                            snackbarHost = { SnackbarHost(snackbarHostState) }
+                        ) { _ ->
+                            RoleChapterOccurrencesScreen(
+                                bookTitle = activeBook.title,
+                                state = activeChapterList,
+                                onBack = { viewModel.dismissRoleChapterOccurrences() },
+                                onStopScan = { viewModel.stopRoleChapterScan() },
+                                onResumeScan = { viewModel.resumeRoleChapterScan() },
+                                onRelinkBookSource = {
+                                    pendingRelinkBookId = activeBook.id
+                                    relinkBookSourceLauncher.launch(
+                                        arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
+                                    )
+                                },
+                                onOpenChapter = { hit -> viewModel.openSingleChapterDetail(hit) },
+                                onDismissChapter = { viewModel.dismissSingleChapterDetail() }
+                            )
+                        }
+                    }
+
                     activeBook != null -> {
                         BackHandler {
+                            proxyViewModel.stopAudition()
                             viewModel.selectBook(null)
                         }
                         val enabledEngineSet = remember(engines) {
@@ -381,14 +414,25 @@ class MainActivity : ComponentActivity() {
                                 recycleSafeGapChars = settings.recycleSafeGapChars,
                                 tierCutoffs = settings.tierCutoffs,
                                 enabledEngines = enabledEngineSet,
+                                hasEngineFilter = engines.isNotEmpty(),
+                                onlineVoiceIds = onlineVoiceIds,
+                                auditioningVoiceId = auditioningVoiceId,
                                 excludeAllNarrators = settings.excludeAllNarrators,
                                 voiceSourceScope = settings.defaultVoiceSourceScope,
                                 isActiveListening = (activeBook.id == activeBookId),
                                 onSetActiveBook = { proxyViewModel.setActiveListeningBook(activeBook.id) },
-                                onBack = { viewModel.selectBook(null) },
+                                onBack = {
+                                    proxyViewModel.stopAudition()
+                                    viewModel.selectBook(null)
+                                },
                                 onExportZip = { launchExportZip(activeBook.id) },
                                 onShareZip = { launchShareZip(activeBook.id) },
                                 onReassign = { viewModel.reassignCurrentBook(settings.defaultVoiceSourceScope) },
+                                onReassignRole = { rid ->
+                                    viewModel.reassignSingleRole(rid, settings.defaultVoiceSourceScope)
+                                },
+                                onAuditionVoice = { vp -> proxyViewModel.auditionSingleVoice(vp) },
+                                onStopAudition = { proxyViewModel.stopAudition() },
                                 onUpdateVoiceSourceScope = { scope ->
                                     viewModel.updateVoiceSourceScope(scope, reassignActive = true)
                                 },
@@ -456,12 +500,8 @@ class MainActivity : ComponentActivity() {
                                     viewModel.batchSetRolesHidden(activeBook.id, ids, hidden)
                                 },
                                 isLocalSourceReadable = activeBook.id !in unreadableLocalBookIds,
-                                roleChapterPreview = roleChapterPreview,
                                 onViewRoleChapter = { role ->
-                                    viewModel.openRoleChapterPreview(activeBook.id, role)
-                                },
-                                onDismissRoleChapterPreview = {
-                                    viewModel.dismissRoleChapterPreview()
+                                    viewModel.openRoleChapterOccurrences(activeBook.id, role)
                                 },
                                 bookScriptStats = currentBookScriptStats,
                                 onStartBookScriptPreannotate = { options ->

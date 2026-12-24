@@ -23,7 +23,10 @@ import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
+import com.multitts.assigner.engine.BookChapterCacheStore
 import com.multitts.assigner.engine.BookChapterLocator
+import com.multitts.assigner.engine.CachedChapterContent
+import com.multitts.assigner.engine.ChapterOccurrenceDetail
 import com.multitts.assigner.engine.DialogueScanner
 import com.multitts.assigner.engine.LegadoBookshelfResponse
 import com.multitts.assigner.engine.LegadoClient
@@ -34,6 +37,7 @@ import com.multitts.assigner.engine.MultiTtsDirectorySync
 import com.multitts.assigner.engine.MultiTtsExporter
 import com.multitts.assigner.engine.NerModelData
 import com.multitts.assigner.engine.OnnxBertNer
+import com.multitts.assigner.engine.RoleChapterHit
 import com.multitts.assigner.engine.TextExtractor
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.engine.VoicePackImporter
@@ -52,6 +56,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 class BookSourceUnavailableException(message: String) : IllegalStateException(message)
 
@@ -397,6 +402,7 @@ class AppRepository(
             }
 
             val tmpFile = File.createTempFile("legado_para_", ".txt", context.cacheDir)
+            val fetchedChapterCache = LinkedHashMap<Int, CachedChapterContent>()
             try {
                 var totalChars = 0L
                 var paragraphCount = 0
@@ -428,6 +434,11 @@ class AppRepository(
                         if (contentRes.isSuccess) {
                             val paras = LegadoClient.splitContentToParagraphs(contentRes.getOrThrow())
                             if (paras.isNotEmpty()) {
+                                fetchedChapterCache[ch.index] = CachedChapterContent(
+                                    chapterIndex = ch.index,
+                                    title = ch.title,
+                                    paragraphs = paras
+                                )
                                 if (ch.title.isNotBlank()) {
                                     writer.write(ch.title)
                                     writer.newLine()
@@ -618,6 +629,15 @@ class AppRepository(
 
                 val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
                 db.roleDao().replaceBookRoles(bookId, entities)
+                // 持久化保存本次从阅读拉取的章节正文缓存（供「查看原文章节」秒扫全文，增量追更自动合并）
+                if (fetchedChapterCache.isNotEmpty()) {
+                    runCatching {
+                        BookChapterCacheStore.mergeAndSaveChapters(
+                            getBookChapterCacheFile(bookId),
+                            fetchedChapterCache
+                        )
+                    }
+                }
                 onBookRolesChanged?.invoke(bookId)
 
                 // 若本地已部署且运行了端侧小模型(GGUF/llama-server)，扫描结束后自动执行疑似人名二次复核（未配置则跳过）
@@ -642,6 +662,12 @@ class AppRepository(
         }
     }
 
+    data class SingleRoleReassignOutcome(
+        val roleName: String,
+        val voice: VoiceProfile?,
+        val changed: Boolean
+    )
+
     /**
      * 按当前最新音色排序、开关及书籍设置重新分配未锁定的角色音色。
      */
@@ -662,6 +688,70 @@ class AppRepository(
         )
         refreshBookCounters(bookId)
         onBookRolesChanged?.invoke(bookId)
+    }
+
+    /**
+     * 仅对单个角色重新随机分配音色（不改动同书其他角色，保持原锁定状态不变，尽量避开当前音色）。
+     */
+    suspend fun reassignSingleRole(
+        roleId: Long,
+        voiceSourceScope: VoiceSourceScope? = null
+    ): Result<SingleRoleReassignOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val entity = db.roleDao().getById(roleId)
+                ?: throw IllegalArgumentException("未找到对应角色记录")
+            val book = db.bookDao().getById(entity.bookId)
+                ?: throw IllegalArgumentException("未找到对应书籍工程")
+            val allRoles = db.roleDao().getByBook(entity.bookId).map { it.toDomain() }
+            val targetRole = entity.toDomain()
+            val settings = settingsStore.settings.value
+            val options = buildOptionsForBook(book, settings, voiceSourceScopeOverride = voiceSourceScope)
+
+            val voiceEntities = db.voiceDao().getAll()
+            val profiles = onlineEngineConfigStore.applyOnlineFlags(voiceEntities.map { it.toProfile() })
+            val prefs = voiceEntities.associate { it.id to it.toPreference() }
+
+            val res = VoiceAssigner.reassignSingleRole(
+                targetRole = targetRole,
+                allRoles = allRoles,
+                voices = profiles,
+                preferences = prefs,
+                options = options,
+                avoidCurrentVoice = true
+            )
+            val assigned = res.assignedVoice
+                ?: throw IllegalStateException("当前筛选条件下暂无可用音色，请检查音色库与引擎开关")
+
+            db.roleDao().update(
+                entity.copy(
+                    speakerId = assigned.id,
+                    speakerName = assigned.speakerName
+                )
+            )
+            refreshBookCounters(entity.bookId)
+            onBookRolesChanged?.invoke(entity.bookId)
+            SingleRoleReassignOutcome(
+                roleName = targetRole.name,
+                voice = assigned,
+                changed = res.changed
+            )
+        }
+    }
+
+    /**
+     * 按书名（组名）与角色名（或别名）查找 Room 书库中的角色 ID，供代理角色表复用单角色重分。
+     */
+    suspend fun findRoleIdInBookGroup(bookGroup: String, roleName: String): Long? = withContext(Dispatchers.IO) {
+        val cleanName = roleName.trim()
+        if (cleanName.isEmpty()) return@withContext null
+        val books = db.bookDao().getAll()
+        val matchedBook = books.firstOrNull { it.title == bookGroup }
+            ?: books.firstOrNull { it.title.equals(bookGroup, ignoreCase = true) }
+            ?: books.firstOrNull { it.title.contains(bookGroup, ignoreCase = true) || bookGroup.contains(it.title, ignoreCase = true) }
+            ?: return@withContext null
+        val roles = db.roleDao().getByBook(matchedBook.id)
+        roles.firstOrNull { it.name == cleanName }?.id
+            ?: roles.firstOrNull { cleanName in it.toDomain().aliases }?.id
     }
 
     suspend fun updateBookConfig(
@@ -1199,8 +1289,346 @@ class AppRepository(
         clearBookParagraphCache(bookId)
     }
 
+    private val streamingChapterBuffers = ConcurrentHashMap<Long, ConcurrentHashMap<Int, CachedChapterContent>>()
+
+    private fun getBookChapterCacheFile(bookId: Long): File =
+        File(File(context.filesDir, "book_chapter_cache"), "book_${bookId}.chcache")
+
     internal fun clearBookParagraphCache(bookId: Long) {
         runCatching { File(context.cacheDir, "preload_book_${bookId}.txt").delete() }
+        runCatching { getBookChapterCacheFile(bookId).delete() }
+        streamingChapterBuffers.remove(bookId)
+    }
+
+    data class RoleChapterScanUpdate(
+        val hits: List<RoleChapterHit>,
+        val scannedChapters: Int,
+        val totalChapters: Int,
+        val isScanning: Boolean,
+        val isIncompleteCache: Boolean = false,
+        val statusHint: String = ""
+    )
+
+    private fun ensureLocalParagraphFile(book: BookProjectEntity): File {
+        val cachedParagraphFile = File(context.cacheDir, "preload_book_${book.id}.txt")
+        if (cachedParagraphFile.exists() && cachedParagraphFile.length() > 0L) {
+            return cachedParagraphFile
+        }
+        val uriStr = book.sourceUri.trim()
+        if (!uriStr.lowercase().startsWith("content://")) {
+            throw BookSourceUnavailableException("该本地书籍尚未关联有效原文权限（仅支持系统文件选择器关联），请重新选择原书 TXT/EPUB")
+        }
+        val parsedUri = Uri.parse(uriStr)
+        if (!parsedUri.scheme.equals("content", ignoreCase = true)) {
+            throw BookSourceUnavailableException("不支持的原书文件协议，请通过系统文件选择器重新关联")
+        }
+        val tmpOut = File(context.cacheDir, "preload_book_${book.id}.tmp")
+        var count = 0
+        val ok = runCatching {
+            context.contentResolver.openInputStream(parsedUri)?.use { stream ->
+                tmpOut.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                    TextExtractor.extract(book.fileName, stream) { para ->
+                        writer.write(para)
+                        writer.newLine()
+                        count++
+                    }
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+        if (!ok || count == 0 || !tmpOut.exists() || tmpOut.length() <= 0L) {
+            tmpOut.delete()
+            throw BookSourceUnavailableException("原书文件权限已失效或文件已被移动，请重新关联本地 TXT/EPUB")
+        }
+        if (cachedParagraphFile.exists()) cachedParagraphFile.delete()
+        tmpOut.renameTo(cachedParagraphFile)
+        return cachedParagraphFile
+    }
+
+    /**
+     * 全文扫描指定角色（含别名）在所有章节的出现情况：
+     *   - 本地书（或已关联本地 TXT/EPUB 原书的书）：单趟流式扫描秒出全书所有命中章节；
+     *   - Legado 阅读联动书：优先秒读本地持久化章节缓存；若有未缓存章节则自动流式直连阅读补扫、
+     *     实时回调命中结果并分批落盘缓存（支持随时停止与断点续传，首次全书扫完后本书所有角色秒开）。
+     */
+    suspend fun scanRoleAllChapterHits(
+        bookId: Long,
+        roleName: String,
+        aliases: List<String> = emptyList(),
+        fetchMissingFromLegado: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+        onUpdate: (RoleChapterScanUpdate) -> Unit
+    ): Result<RoleChapterScanUpdate> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw BookSourceUnavailableException("未找到对应书籍工程")
+            val isLegadoBook = book.legadoBookUrl.isNotBlank()
+            val hasLinkedLocalFile = book.sourceUri.trim().lowercase().startsWith("content://")
+            val sortedTerms = BookChapterLocator.normalizeSearchTerms(roleName, aliases)
+
+            // 1. 本地书或已显式关联本地 TXT/EPUB 原书：直接秒扫全文
+            if (!isLegadoBook || hasLinkedLocalFile) {
+                val paraFile = ensureLocalParagraphFile(book)
+                val fileIndex = BookChapterLocator.indexParagraphFile(paraFile)
+                val hits = fileIndex.scanAllRoleChapterHits(roleName, aliases)
+                val finalState = RoleChapterScanUpdate(
+                    hits = hits,
+                    scannedChapters = fileIndex.chapters.size,
+                    totalChapters = fileIndex.chapters.size,
+                    isScanning = false,
+                    isIncompleteCache = false,
+                    statusHint = "已检索本地全文 ${fileIndex.chapters.size} 章"
+                )
+                onUpdate(finalState)
+                return@runCatching finalState
+            }
+
+            // 2. Legado 阅读联动书：先秒读本地持久章节缓存
+            val cacheFile = getBookChapterCacheFile(bookId)
+            val cachedIndices = BookChapterCacheStore.readCachedIndices(cacheFile)
+            val hitMap = LinkedHashMap<Int, RoleChapterHit>()
+            if (cachedIndices.isNotEmpty()) {
+                val cachedHits = BookChapterCacheStore.scanRoleChapterHits(cacheFile, roleName, aliases)
+                cachedHits.forEach { hitMap[it.chapterIndex] = it }
+            }
+
+            val appSettings = settingsStore.settings.value
+            val legadoCfg = LegadoConfig(
+                mode = appSettings.legadoMode,
+                customPackage = appSettings.legadoCustomPackage,
+                httpBaseUrl = appSettings.legadoHttpBaseUrl
+            )
+            val chaptersRes = LegadoClient.fetchChapterList(context, legadoCfg, book.legadoBookUrl, null)
+            val allChapters = chaptersRes.getOrElse { emptyList() }.filter { !it.isVolume }
+
+            // 若当前无法连接阅读但已有本地缓存，直接展示本地缓存结果
+            if (allChapters.isEmpty()) {
+                if (cachedIndices.isNotEmpty()) {
+                    val cachedState = RoleChapterScanUpdate(
+                        hits = hitMap.values.sortedBy { it.chapterIndex },
+                        scannedChapters = cachedIndices.size,
+                        totalChapters = cachedIndices.size,
+                        isScanning = false,
+                        isIncompleteCache = false,
+                        statusHint = "已从本地缓存检索 ${cachedIndices.size} 章（阅读暂未连接）"
+                    )
+                    onUpdate(cachedState)
+                    return@runCatching cachedState
+                }
+                throw BookSourceUnavailableException("无法从阅读获取《${book.title}》目录，请确认阅读软件书架中仍有该书，或关联本地 TXT/EPUB 原书")
+            }
+
+            val missingChapters = allChapters.filter { it.index !in cachedIndices }
+            val totalCount = allChapters.size
+            val alreadyCachedCount = totalCount - missingChapters.size
+
+            // 缓存已覆盖全书或无需拉取缺失章：秒开返回
+            if (missingChapters.isEmpty() || !fetchMissingFromLegado) {
+                val state = RoleChapterScanUpdate(
+                    hits = hitMap.values.sortedBy { it.chapterIndex },
+                    scannedChapters = alreadyCachedCount,
+                    totalChapters = totalCount,
+                    isScanning = false,
+                    isIncompleteCache = missingChapters.isNotEmpty(),
+                    statusHint = if (missingChapters.isEmpty()) {
+                        "已从本地缓存秒速检索全书 $totalCount 章"
+                    } else {
+                        "已检索本地缓存 $alreadyCachedCount / $totalCount 章"
+                    }
+                )
+                onUpdate(state)
+                return@runCatching state
+            }
+
+            // 先立刻把已缓存命中的章节推给界面，再流式补扫剩余章节
+            onUpdate(
+                RoleChapterScanUpdate(
+                    hits = hitMap.values.sortedBy { it.chapterIndex },
+                    scannedChapters = alreadyCachedCount,
+                    totalChapters = totalCount,
+                    isScanning = true,
+                    isIncompleteCache = true,
+                    statusHint = "正在直连阅读补扫全文并建缓存（首次建完后全书角色均秒开）"
+                )
+            )
+
+            val bookMemBuffer = streamingChapterBuffers.computeIfAbsent(bookId) { ConcurrentHashMap() }
+            val pendingFlush = LinkedHashMap<Int, CachedChapterContent>(64)
+            var processed = alreadyCachedCount
+            var newlyFetched = 0
+            var skipped = 0
+            var lastEmitMs = 0L
+
+            try {
+                for (ch in missingChapters) {
+                    if (isCancelled()) break
+                    val startMs = System.currentTimeMillis()
+                    val contentRes = LegadoClient.fetchChapterContent(
+                        context = context,
+                        config = legadoCfg,
+                        bookUrl = book.legadoBookUrl,
+                        chapterIndex = ch.index,
+                        resolvedAuthority = null
+                    )
+                    val elapsedMs = System.currentTimeMillis() - startMs
+                    var matchedNow = false
+                    if (contentRes.isSuccess) {
+                        val paras = LegadoClient.splitContentToParagraphs(contentRes.getOrThrow())
+                        if (paras.isNotEmpty()) {
+                            val cached = CachedChapterContent(ch.index, ch.title, paras)
+                            bookMemBuffer[ch.index] = cached
+                            pendingFlush[ch.index] = cached
+                            newlyFetched++
+                            val hit = BookChapterLocator.buildChapterHitFromParagraphs(
+                                chapterIndex = ch.index,
+                                chapterNumber = ch.index + 1,
+                                chapterTitle = ch.title,
+                                paragraphs = paras,
+                                sortedTerms = sortedTerms
+                            )
+                            if (hit != null) {
+                                hitMap[hit.chapterIndex] = hit
+                                matchedNow = true
+                            }
+                        } else {
+                            skipped++
+                        }
+                    } else {
+                        skipped++
+                    }
+                    processed++
+
+                    // 每累积 60 章落盘保存一次，防中途退出丢失进度且控内存
+                    if (pendingFlush.size >= 60) {
+                        runCatching { BookChapterCacheStore.mergeAndSaveChapters(cacheFile, pendingFlush) }
+                        pendingFlush.clear()
+                    }
+
+                    val nowMs = System.currentTimeMillis()
+                    if (matchedNow || processed == totalCount || nowMs - lastEmitMs >= 180L) {
+                        lastEmitMs = nowMs
+                        onUpdate(
+                            RoleChapterScanUpdate(
+                                hits = hitMap.values.sortedBy { it.chapterIndex },
+                                scannedChapters = processed,
+                                totalChapters = totalCount,
+                                isScanning = true,
+                                isIncompleteCache = processed < totalCount,
+                                statusHint = "正在检索 ${ch.title}（$processed/$totalCount 章）"
+                            )
+                        )
+                    }
+
+                    // 仅对网络慢拉章节轻歇，阅读本地/已缓存章节全速检索
+                    if (elapsedMs >= 45L && !isCancelled()) {
+                        delay(15)
+                    }
+                }
+            } finally {
+                if (pendingFlush.isNotEmpty()) {
+                    runCatching { BookChapterCacheStore.mergeAndSaveChapters(cacheFile, pendingFlush) }
+                    pendingFlush.clear()
+                }
+                streamingChapterBuffers.remove(bookId)
+            }
+
+            val stoppedEarly = isCancelled() && processed < totalCount
+            val finalState = RoleChapterScanUpdate(
+                hits = hitMap.values.sortedBy { it.chapterIndex },
+                scannedChapters = processed,
+                totalChapters = totalCount,
+                isScanning = false,
+                isIncompleteCache = stoppedEarly,
+                statusHint = when {
+                    stoppedEarly -> "已暂停（已缓存 $processed / $totalCount 章，可随时继续补扫剩余章节）"
+                    skipped > 0 -> "全文检索完成（$totalCount 章，跳过 $skipped 章无正文，已写入本地缓存）"
+                    else -> "全文 $totalCount 章已检索并写入本地缓存，下次秒开"
+                }
+            )
+            onUpdate(finalState)
+            finalState
+        }
+    }
+
+    /**
+     * 按需加载单章的逐处出现片段（每处独立卡片 + 前后各 2 段上下文）与整章完整正文。
+     */
+    suspend fun loadRoleSingleChapterOccurrences(
+        bookId: Long,
+        chapterIndex: Int,
+        chapterNumber: Int,
+        chapterTitle: String,
+        roleName: String,
+        aliases: List<String> = emptyList()
+    ): Result<ChapterOccurrenceDetail> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw BookSourceUnavailableException("未找到对应书籍工程")
+            val isLegadoBook = book.legadoBookUrl.isNotBlank()
+            val hasLinkedLocalFile = book.sourceUri.trim().lowercase().startsWith("content://")
+
+            if (!isLegadoBook || hasLinkedLocalFile) {
+                val paraFile = ensureLocalParagraphFile(book)
+                val fileIndex = BookChapterLocator.indexParagraphFile(paraFile)
+                return@runCatching fileIndex.readChapterOccurrences(
+                    chapterIndex = chapterIndex,
+                    roleName = roleName,
+                    aliases = aliases,
+                    contextRadius = 2
+                ) ?: throw BookSourceUnavailableException("未能读取第 $chapterNumber 章正文")
+            }
+
+            // Legado 书：优先读流式内存缓冲 → 本地持久缓存 → 直连阅读拉取单章兜底
+            val fromMem = streamingChapterBuffers[bookId]?.get(chapterIndex)
+            val cacheFile = getBookChapterCacheFile(bookId)
+            val cached = fromMem ?: BookChapterCacheStore.readSingleChapter(cacheFile, chapterIndex)
+            if (cached != null && cached.paragraphs.isNotEmpty()) {
+                return@runCatching BookChapterLocator.extractChapterOccurrences(
+                    chapterIndex = chapterIndex,
+                    chapterNumber = chapterNumber,
+                    chapterTitle = cached.title.ifBlank { chapterTitle },
+                    paragraphs = cached.paragraphs,
+                    roleName = roleName,
+                    aliases = aliases,
+                    contextRadius = 2
+                )
+            }
+
+            val appSettings = settingsStore.settings.value
+            val legadoCfg = LegadoConfig(
+                mode = appSettings.legadoMode,
+                customPackage = appSettings.legadoCustomPackage,
+                httpBaseUrl = appSettings.legadoHttpBaseUrl
+            )
+            val content = LegadoClient.fetchChapterContent(
+                context = context,
+                config = legadoCfg,
+                bookUrl = book.legadoBookUrl,
+                chapterIndex = chapterIndex,
+                resolvedAuthority = null
+            ).getOrElse {
+                throw BookSourceUnavailableException("未能从阅读拉取第 $chapterNumber 章正文：${it.message}")
+            }
+            val paras = LegadoClient.splitContentToParagraphs(content)
+            if (paras.isEmpty()) {
+                throw BookSourceUnavailableException("第 $chapterNumber 章暂无正文内容")
+            }
+            runCatching {
+                BookChapterCacheStore.mergeAndSaveChapters(
+                    cacheFile,
+                    mapOf(chapterIndex to CachedChapterContent(chapterIndex, chapterTitle, paras))
+                )
+            }
+            BookChapterLocator.extractChapterOccurrences(
+                chapterIndex = chapterIndex,
+                chapterNumber = chapterNumber,
+                chapterTitle = chapterTitle,
+                paragraphs = paras,
+                roleName = roleName,
+                aliases = aliases,
+                contextRadius = 2
+            )
+        }
     }
 
     /** 检查本地书籍的原文件 URI 是否仍具有可读取权限（严禁读取 file:// 私有路径，阅读来源返回 true）。 */
