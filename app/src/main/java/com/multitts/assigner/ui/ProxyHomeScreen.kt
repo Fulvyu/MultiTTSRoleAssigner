@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -104,6 +105,7 @@ fun ProxyHomeScreen(
     viewModel: ProxyViewModel,
     onlineVoiceCount: Int = 0,
     onOpenDecisions: () -> Unit,
+    onOpenSessionDetail: (Long?) -> Unit = { onOpenDecisions() },
     onOpenRolesTab: () -> Unit,
     onOpenLlmSettings: () -> Unit,
     onOpenAdvanced: () -> Unit,
@@ -120,6 +122,8 @@ fun ProxyHomeScreen(
     val statusMsg by viewModel.statusMessage.collectAsState()
     val roles by viewModel.roles.collectAsState()
     val logs by viewModel.liveLogs.collectAsState()
+    val recentDecisionLogs by viewModel.recentDecisionLogs.collectAsState()
+    val listeningSessions by viewModel.listeningSessions.collectAsState()
     val diagnostics by viewModel.diagnostics.collectAsState()
     val preloadStats by viewModel.preloadStats.collectAsState()
     val modelStatus by viewModel.modelRuntimeStatus.collectAsState()
@@ -196,7 +200,15 @@ fun ProxyHomeScreen(
         }
     }
 
-    val difficultLogs = remember(logs) { logs.filter { it.isDifficultCase } }
+    val effectiveRecentLogs = remember(recentDecisionLogs, logs) {
+        if (recentDecisionLogs.isNotEmpty()) recentDecisionLogs else logs
+    }
+    val todayDateKey = remember(listeningSessions) {
+        com.multitts.assigner.data.repo.DecisionHistoryRepository.formatDateKey(System.currentTimeMillis())
+    }
+    val todayDialogueCount = remember(listeningSessions, todayDateKey) {
+        listeningSessions.filter { it.sessionDate == todayDateKey }.sumOf { it.dialogueCount }
+    }
     val driverReady = when (settings.downstreamMode) {
         DownstreamMode.HTTP_FORWARDER -> probe?.forwarderOnline == true
         DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH,
@@ -548,8 +560,8 @@ fun ProxyHomeScreen(
                                 Text(runtimeStr, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
                             }
                             Column {
-                                Text("已救回疑难句", fontSize = 11.sp, color = palette.textMuted)
-                                Text("${difficultLogs.size} 句", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                                Text("今日判定对话", fontSize = 11.sp, color = palette.textMuted)
+                                Text("$todayDialogueCount 次", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
                             }
                         }
                     }
@@ -879,7 +891,7 @@ fun ProxyHomeScreen(
             }
         }
 
-        // 最近救回的疑难对话（最多 3 条）
+        // 对话判定记录（保持原格式预览最近 3 条全部对话；点击条目进本次二级菜单，点右上角胶囊进一级听书记录）
         BentoCard(contentPadding = PaddingValues(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -887,20 +899,42 @@ fun ProxyHomeScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "最近疑难对话判定",
+                    text = "对话判定记录",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
-                Row(
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.accentSoft,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = onOpenDecisions)
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("全部", fontSize = 12.sp, color = palette.accent)
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "历次听书记录",
+                            tint = palette.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "听书记录",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -947,22 +981,24 @@ fun ProxyHomeScreen(
             }
             Spacer(Modifier.height(10.dp))
 
-            val previewItems = (if (difficultLogs.isNotEmpty()) difficultLogs else logs).take(3)
+            val previewItems = effectiveRecentLogs.take(3)
+            val fallbackSessionId = listeningSessions.firstOrNull()?.id
             if (previewItems.isEmpty()) {
                 Text(
-                    text = "开启电源并在阅读里听书，系统遇到无“xx道/xx说”的裸对话时会自动判定发音人并记录在这里。",
+                    text = "开启电源并在阅读里听书，所有对话判定（含 xxx道 与无提示词对白）都会记录在这里，点一下即可纠偏。",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     previewItems.forEach { item ->
+                        val targetSessionId = item.sessionId.takeIf { it > 0L } ?: fallbackSessionId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(palette.nestedTile)
-                                .clickable(onClick = onOpenDecisions)
+                                .clickable { onOpenSessionDetail(targetSessionId) }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -979,7 +1015,7 @@ fun ProxyHomeScreen(
                                 Text(
                                     text = item.reason,
                                     fontSize = 11.sp,
-                                    color = palette.textSecondary,
+                                    color = if (item.isManuallyCorrected) palette.statusGreen else palette.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )

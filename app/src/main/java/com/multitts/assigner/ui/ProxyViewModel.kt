@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multitts.assigner.MultiTtsApp
 import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.db.ListeningSessionEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AssignOptions
 import com.multitts.assigner.data.model.RoleItem
@@ -24,6 +25,7 @@ import com.multitts.assigner.proxy.bridge.AudioPreloadStats
 import com.multitts.assigner.proxy.bridge.AuditionPlayer
 import com.multitts.assigner.proxy.bridge.DownstreamProbeResult
 import com.multitts.assigner.proxy.bridge.LegadoHttpTtsServer
+import com.multitts.assigner.proxy.bridge.LongSentenceProsodyStabilizer
 import com.multitts.assigner.proxy.bridge.MultiTtsMarkupInjector
 import com.multitts.assigner.proxy.bridge.SmartProxyForegroundService
 import com.multitts.assigner.proxy.bridge.WavAudioUtils
@@ -96,6 +98,10 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     val settings: StateFlow<ProxySettings> = app.proxySettingsStore.settingsFlow
     val liveLogs: StateFlow<List<AttributionLogItem>> = app.coordinator.liveLogs
+    val listeningSessions: StateFlow<List<ListeningSessionEntity>> = app.decisionHistoryRepository.observeSessions()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val recentDecisionLogs: StateFlow<List<AttributionLogItem>> = app.decisionHistoryRepository.observeRecentLogs(50)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val diagnostics: StateFlow<ProxyDiagnosticsSnapshot> = app.diagnostics.state
     val preloadStats: StateFlow<AudioPreloadStats> = app.chapterAudioPreloader.stats
     val modelRuntimeStatus: StateFlow<ModelRuntimeStatus> = app.modelLifecycleManager.runtimeStatus
@@ -1221,12 +1227,33 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 查询某条疑难对话前后 5000 字内出现的所有候选角色（按字距由近到远） */
+    /** 查询某条对话前后 5000 字内出现的所有候选角色（按字距由近到远） */
     fun getNearbySpeakersForLog(logItem: AttributionLogItem, windowChars: Int = 5000): List<String> {
         return app.coordinator.getNearbySpeakersForLog(logItem, windowChars)
     }
 
-    /** 实时日志一键纠偏：指定正确说话人与音色，自动双向回写书库并即时在线学习入库 */
+    /** 观察某次听书记录（一级）下的全部对话判定明细（二级） */
+    fun observeLogsForSession(sessionId: Long): kotlinx.coroutines.flow.Flow<List<AttributionLogItem>> {
+        return app.decisionHistoryRepository.observeLogsForSession(sessionId)
+    }
+
+    /** 删除单次听书记录（自动级联删除其下的对话判定明细） */
+    fun deleteListeningSession(sessionId: Long, label: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.decisionHistoryRepository.deleteSession(sessionId)
+            postNotice("已删除听书记录「$label」", showToast = true)
+        }
+    }
+
+    /** 清空全部听书与对话判定历史记录 */
+    fun clearAllListeningHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.decisionHistoryRepository.clearAllHistory()
+            postNotice("已清空全部听书判定记录", showToast = true)
+        }
+    }
+
+    /** 实时/历史日志一键纠偏：指定正确说话人与音色，自动双向回写书库、更新听书记录统计并即时在线学习入库 */
     fun correctLogSpeaker(logItem: AttributionLogItem, targetSpeakerName: String, voice: VoiceSpeaker?) {
         viewModelScope.launch(Dispatchers.IO) {
             val st = settings.value
@@ -1255,11 +1282,20 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 prevSpeakerBeforeThis = prevSpeaker
             )
             app.stateMachine.overrideLastSpeaker(logItem.bookName, targetSpeakerName)
+            val resolvedVoiceName = chosenVoice?.speakerName ?: targetSpeakerName
+            val resolvedVoiceId = chosenVoice?.effectiveVoiceKey() ?: logItem.assignedVoiceId
             app.coordinator.refreshLogEntryCorrection(
                 logId = logItem.id,
                 newSpeakerName = targetSpeakerName,
-                newVoiceName = chosenVoice?.speakerName ?: targetSpeakerName,
-                newVoiceId = chosenVoice?.effectiveVoiceKey() ?: logItem.assignedVoiceId
+                newVoiceName = resolvedVoiceName,
+                newVoiceId = resolvedVoiceId
+            )
+            app.decisionHistoryRepository.recordManualCorrection(
+                logId = logItem.id,
+                sessionIdHint = logItem.sessionId,
+                newSpeakerName = targetSpeakerName,
+                newVoiceName = resolvedVoiceName,
+                newVoiceId = resolvedVoiceId
             )
             app.bookScriptStore.updateSingleEntry(
                 bookTitle = logItem.bookName,
@@ -1394,6 +1430,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             app.audioEffectDecoder.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             res.onSuccess { imported ->
                 when (imported.kind) {
@@ -1424,6 +1461,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             _importingRules.value = true
             app.soundAndRuleRepository.clearPack(kind)
             app.audioEffectDecoder.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             postNotice("已清空「${kind.label}」", showToast = true)
         }
@@ -1458,6 +1496,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 updateSettings { it.copy(enableReadingRules = true) }
             }
             app.audioEffectDecoder.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             val finalMsg = buildString {
                 if (summaries.isNotEmpty()) append(summaries.joinToString("；"))
@@ -1513,6 +1552,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 updateSettings { it.copy(enableSoundEffects = true) }
             }
             app.audioEffectDecoder.clearCache()
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             val msg = buildString {
                 if (singleCount > 0) append("已导入 $singleCount 个独立音效")
@@ -1555,6 +1595,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun addSoundTriggerRule(name: String, group: String, source: String, target: String, isRegex: Boolean) {
         viewModelScope.launch {
             app.soundAndRuleRepository.addSoundTriggerRule(name, group, source, target, isRegex)
+            app.chapterAudioPreloader.invalidateCache()
             postNotice("已新增音效触发规则「${name.ifBlank { source }}」", showToast = true)
         }
     }
@@ -1562,6 +1603,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleSoundTriggerRule(rule: EditableSoundTriggerRule) {
         viewModelScope.launch {
             app.soundAndRuleRepository.toggleSoundTriggerRule(rule)
+            app.chapterAudioPreloader.invalidateCache()
         }
     }
 
@@ -1576,6 +1618,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             app.soundAndRuleRepository.updateSoundTriggerRule(rule, name, group, source, target, isRegex, activate)
+            app.chapterAudioPreloader.invalidateCache()
             postNotice("已更新触发规则「$name」", showToast = true)
         }
     }
@@ -1583,6 +1626,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSoundTriggerRule(rule: EditableSoundTriggerRule) {
         viewModelScope.launch {
             app.soundAndRuleRepository.deleteSoundTriggerRule(rule)
+            app.chapterAudioPreloader.invalidateCache()
             postNotice("已删除触发规则「${rule.name}」", showToast = true)
         }
     }
@@ -1591,6 +1635,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _importingRules.value = true
             app.soundAndRuleRepository.clearSoundTriggerRules()
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             postNotice("已清空音效触发规则", showToast = true)
         }
@@ -1623,34 +1668,46 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun addCustomReadingRule(name: String, source: String, target: String, isRegex: Boolean) {
         viewModelScope.launch {
             app.soundAndRuleRepository.addCustomRule(name, source, target, isRegex)
-            postNotice("已添加自定义纠偏规则：$source -> $target", showToast = true)
+            val autoEnabled = if (!settings.value.enableReadingRules) {
+                app.proxySettingsStore.update { it.copy(enableReadingRules = true) }
+                true
+            } else {
+                false
+            }
+            app.chapterAudioPreloader.invalidateCache()
+            val suffix = if (autoEnabled) "（已自动开启朗读修正开关并刷新缓存）" else "（已刷新预读缓存）"
+            postNotice("已添加自定义纠偏规则：$source -> $target$suffix", showToast = true)
         }
     }
 
     fun toggleCustomReadingRule(id: String) {
         viewModelScope.launch {
             app.soundAndRuleRepository.toggleCustomRule(id)
+            app.chapterAudioPreloader.invalidateCache()
         }
     }
 
     fun deleteCustomReadingRule(id: String) {
         viewModelScope.launch {
             app.soundAndRuleRepository.deleteCustomRule(id)
+            app.chapterAudioPreloader.invalidateCache()
         }
     }
 
     fun toggleReadingRule(rule: EditableReadingRule) {
         viewModelScope.launch {
             app.soundAndRuleRepository.toggleReadingRule(rule)
+            app.chapterAudioPreloader.invalidateCache()
         }
     }
 
     fun batchSetReadingRulesActive(rules: List<EditableReadingRule>, activate: Boolean) {
         viewModelScope.launch {
             val changed = app.soundAndRuleRepository.batchSetReadingRulesActive(rules, activate)
+            app.chapterAudioPreloader.invalidateCache()
             val action = if (activate) "开启" else "关闭"
             if (changed > 0) {
-                postNotice("已一键$action $changed 条规则", showToast = true)
+                postNotice("已一键$action $changed 条规则（已刷新预读缓存）", showToast = true)
             } else {
                 postNotice("当前筛选下的规则已全部$action", showToast = true)
             }
@@ -1668,14 +1725,16 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             app.soundAndRuleRepository.updateReadingRule(rule, name, group, source, target, isRegex, activate)
-            postNotice("已更新规则「$name」", showToast = true)
+            app.chapterAudioPreloader.invalidateCache()
+            postNotice("已更新规则「$name」（已刷新预读缓存）", showToast = true)
         }
     }
 
     fun deleteReadingRule(rule: EditableReadingRule) {
         viewModelScope.launch {
             app.soundAndRuleRepository.deleteReadingRule(rule)
-            postNotice("已删除规则「${rule.name}」", showToast = true)
+            app.chapterAudioPreloader.invalidateCache()
+            postNotice("已删除规则「${rule.name}」（已刷新预读缓存）", showToast = true)
         }
     }
 
@@ -1729,7 +1788,20 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                     injected.annotatedText
                 }
             }
-            _rulePreview.value = basePreview.copy(markupAnnotatedText = annotatedLines.joinToString("\n"))
+            val longSubChunks = basePreview.readingSegments
+                .filter { it.first != SegmentType.SOUND_EFFECT }
+                .flatMap { (_, segText) ->
+                    LongSentenceProsodyStabilizer.splitForOfflineTts(
+                        text = segText,
+                        enabled = st.enableLongSentenceProsodyProtection,
+                        thresholdChars = st.longSentenceSplitThreshold
+                    )
+                }
+                .map { it.text to it.convertedFromComma }
+            _rulePreview.value = basePreview.copy(
+                markupAnnotatedText = annotatedLines.joinToString("\n"),
+                longSentenceSubChunks = longSubChunks
+            )
         }
     }
 

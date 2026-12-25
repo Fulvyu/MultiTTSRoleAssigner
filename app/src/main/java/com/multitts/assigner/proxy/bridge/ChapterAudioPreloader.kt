@@ -275,7 +275,8 @@ class ChapterAudioPreloader(
     private val coordinator: AttributionCoordinator,
     private val downstream: MultiTtsDownstreamClient,
     private val settingsProvider: () -> ProxySettings,
-    private val legadoConfigProvider: () -> LegadoConfig = { LegadoConfig() }
+    private val legadoConfigProvider: () -> LegadoConfig = { LegadoConfig() },
+    private val rulesVersionProvider: () -> Long = { 0L }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val liveRequestsInFlight = AtomicInteger(0)
@@ -915,11 +916,16 @@ class ChapterAudioPreloader(
     private fun maxAheadParagraphsFor(preloadCount: Int): Int =
         (120 * preloadCount).coerceIn(100, 600)
 
-    private fun buildTuningSignature(settings: ProxySettings): String {
+    internal fun buildTuningSignature(settings: ProxySettings): String {
         val gSpd = (settings.globalVoiceSpeed * 100).toInt()
         val gPit = (settings.globalVoicePitch * 100).toInt()
         val gVol = (settings.globalVoiceVolume * 100).toInt()
-        return "${cacheEpoch.get()}_${gSpd}_${gPit}_${gVol}_${settings.inferenceMode.ordinal}_${settings.downstreamMode.ordinal}_${settings.enableSoundEffects}_${settings.pauseBetweenRolesMs}"
+        val ruleVer = rulesVersionProvider()
+        val splitTh = if (settings.enableLongSentenceProsodyProtection) settings.longSentenceSplitThreshold else 0
+        return "${cacheEpoch.get()}_${gSpd}_${gPit}_${gVol}_${settings.inferenceMode.ordinal}_${settings.downstreamMode.ordinal}_" +
+            "${settings.enableSoundEffects}_${settings.pauseBetweenRolesMs}_" +
+            "${settings.enableReadingRules}_${settings.enableDatetimeRules}_${settings.enablePolyphoneRules}_${settings.allowLatinPinyinRules}_" +
+            "${settings.enableProsodyProtection}_${splitTh}_$ruleVer"
     }
 
     companion object {

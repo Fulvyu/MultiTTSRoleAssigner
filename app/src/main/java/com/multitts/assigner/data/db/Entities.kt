@@ -255,3 +255,86 @@ data class CorrectionSampleEntity(
     val keywordsCsv: String = "",
     val createdAtMs: Long = System.currentTimeMillis()
 )
+
+/** 一级听书记录表（按「日期 yyyy-MM-dd + 书名」唯一聚合，持久化判定对话与人工修正统计） */
+@Entity(
+    tableName = "listening_sessions",
+    indices = [
+        Index(value = ["sessionDate", "bookName"], unique = true),
+        Index(value = ["lastUpdatedAtMs"])
+    ]
+)
+data class ListeningSessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val sessionDate: String,
+    val bookName: String,
+    val dialogueCount: Int = 0,
+    val manualCorrectionCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastUpdatedAtMs: Long = System.currentTimeMillis()
+)
+
+/** 二级对话判定记录表（收录该次听书的全部非旁白对话，含带 xxx道/xxx说 的显式记录） */
+@Entity(
+    tableName = "dialogue_decision_logs",
+    foreignKeys = [
+        ForeignKey(
+            entity = ListeningSessionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["sessionId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index("sessionId"),
+        Index("timestampMs")
+    ]
+)
+data class DialogueDecisionLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val sessionId: Long,
+    val timestampMs: Long,
+    val bookName: String,
+    val segmentType: String = "DIALOGUE",
+    val utteranceText: String,
+    val contextSnippet: String = "",
+    val speakerName: String,
+    val speakerKey: String,
+    val assignedVoiceId: String = "",
+    val assignedVoiceName: String = "",
+    val confidence: Double = 1.0,
+    val tierUsed: String = "STATE_MACHINE",
+    val reason: String = "",
+    val isAmbiguous: Boolean = false,
+    val latencyMs: Long = 0L,
+    val isDifficultCase: Boolean = false,
+    val charOffset: Long = 0L,
+    val isManuallyCorrected: Boolean = false
+) {
+    fun toLogItem(): com.multitts.assigner.proxy.compat.AttributionLogItem =
+        com.multitts.assigner.proxy.compat.AttributionLogItem(
+            id = id,
+            timestampMs = timestampMs,
+            bookName = bookName,
+            segmentType = runCatching {
+                com.multitts.assigner.proxy.compat.SegmentType.valueOf(segmentType)
+            }.getOrDefault(com.multitts.assigner.proxy.compat.SegmentType.DIALOGUE),
+            utteranceText = utteranceText,
+            contextSnippet = contextSnippet,
+            speakerName = speakerName,
+            speakerKey = speakerKey,
+            assignedVoiceId = assignedVoiceId,
+            assignedVoiceName = assignedVoiceName,
+            confidence = confidence,
+            tierUsed = runCatching {
+                com.multitts.assigner.proxy.compat.InferenceTier.valueOf(tierUsed)
+            }.getOrDefault(com.multitts.assigner.proxy.compat.InferenceTier.STATE_MACHINE),
+            reason = reason,
+            isAmbiguous = isAmbiguous,
+            latencyMs = latencyMs,
+            isDifficultCase = isDifficultCase,
+            charOffset = charOffset,
+            sessionId = sessionId,
+            isManuallyCorrected = isManuallyCorrected
+        )
+}

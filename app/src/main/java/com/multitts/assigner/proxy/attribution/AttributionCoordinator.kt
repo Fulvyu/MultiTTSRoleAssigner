@@ -33,7 +33,8 @@ class AttributionCoordinator(
     private val soundAndRuleEngine: SoundAndRuleEngine? = null,
     var chapterPreloader: ChapterDialoguePreloader? = null,
     var learningEngine: CorrectionLearningEngine? = null,
-    var bookScriptStore: BookScriptStore? = null
+    var bookScriptStore: BookScriptStore? = null,
+    var onDecisionLogged: ((AttributionLogItem) -> Unit)? = null
 ) {
     private data class ParagraphContextRecord(
         val startOffset: Long,
@@ -67,7 +68,8 @@ class AttributionCoordinator(
             soundAndRuleEngine = soundAndRuleEngine,
             chapterPreloader = chapterPreloader,
             learningEngine = learningEngine,
-            bookScriptStore = bookScriptStore
+            bookScriptStore = bookScriptStore,
+            onDecisionLogged = null
         )
     }
 
@@ -550,7 +552,8 @@ class AttributionCoordinator(
                     assignedVoiceName = newVoiceName,
                     reason = "人工已纠偏",
                     isAmbiguous = false,
-                    confidence = 1.0
+                    confidence = 1.0,
+                    isManuallyCorrected = true
                 )
                 val list = logDeque.toMutableList()
                 list[idx] = updated
@@ -672,5 +675,6 @@ class AttributionCoordinator(
             logDeque.addLast(item)
             _liveLogs.value = logDeque.reversed()
         }
+        onDecisionLogged?.invoke(item)
     }
 }

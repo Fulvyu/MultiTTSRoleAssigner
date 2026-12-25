@@ -134,7 +134,8 @@ data class TextPipelinePreview(
     val readingSegments: List<Pair<SegmentType, String>>,
     val traces: List<RuleHitTrace>,
     val elapsedMs: Long,
-    val markupAnnotatedText: String = ""
+    val markupAnnotatedText: String = "",
+    val longSentenceSubChunks: List<Pair<String, Boolean>> = emptyList()
 )
 
 /** 当前 5 套内置/导入配置包的加载与拦截统计（供 UI 展示） */

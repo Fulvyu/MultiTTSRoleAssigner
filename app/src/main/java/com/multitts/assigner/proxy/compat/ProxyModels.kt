@@ -267,7 +267,7 @@ data class AttributionDecision(
     val assignedVoiceCode: String = ""
 )
 
-/** 实时归属日志条（保留最近 50 句供 App 内核查与一键纠错） */
+/** 实时/持久化对话判定日志条（支持归属一级听书记录及人工修正状态追踪） */
 @Serializable
 data class AttributionLogItem(
     val id: Long,
@@ -286,7 +286,9 @@ data class AttributionLogItem(
     val isAmbiguous: Boolean,
     val latencyMs: Long,
     val isDifficultCase: Boolean = false,
-    val charOffset: Long = 0L
+    val charOffset: Long = 0L,
+    val sessionId: Long = 0L,
+    val isManuallyCorrected: Boolean = false
 )
 
 /** 代理全局设置 */
@@ -337,6 +339,10 @@ data class ProxySettings(
     val enablePolyphoneRules: Boolean = true,
     val allowLatinPinyinRules: Boolean = false,
     val enableProsodyProtection: Boolean = true,
+    /** 长句防变调保护：将超长连续逗号句按阈值均衡拆片并以句号收尾+静音裁剪无缝拼接，根治离线神经TTS尾音翘调 */
+    val enableLongSentenceProsodyProtection: Boolean = true,
+    /** 长句防变调单句触发字数阈值（0 表示关闭，推荐 45 字，可选 35 / 45 / 60） */
+    val longSentenceSplitThreshold: Int = 45,
     val soundEffectGapMs: Int = 25,
     val notificationKeepAlive: Boolean = false,
     val preventCpuSleep: Boolean = false,

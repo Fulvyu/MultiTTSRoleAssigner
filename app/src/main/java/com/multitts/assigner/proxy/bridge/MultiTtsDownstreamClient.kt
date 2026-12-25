@@ -520,56 +520,79 @@ class MultiTtsDownstreamClient(
             }
 
             if (outcome == null) {
-                if (settings.downstreamMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH) {
-                    val needsMarkup = when (dec.segment.type) {
-                        SegmentType.DIALOGUE, SegmentType.THOUGHT -> true
-                        SegmentType.SYSTEM -> settings.injectSystemMarkup
-                        else -> false
-                    }
-                    if (needsMarkup) {
-                        val tag = MultiTtsMarkupInjector.resolveRoleTag(
-                            dec = dec,
-                            roleRegistry = roleRegistry,
-                            bookGroup = bookKey,
-                            settings = settings,
-                            context = originalParagraph
-                        )
-                        val wrapped = MultiTtsMarkupInjector.wrapSingleUtterance(tag, dec.segment.text)
-                        outcome = synthesizeMarkupPassthroughOnNarrator(
-                            wrapped,
-                            listOf(tag),
-                            effectiveSegSpeed,
-                            segPitch,
-                            segVolume,
-                            isBackgroundPreload = isBackgroundPreload
-                        )
-                    } else {
-                        outcome = synthesizePlainNarratorSegment(
-                            dec.segment.text,
-                            effectiveSegSpeed,
-                            segPitch,
-                            segVolume,
-                            isBackgroundPreload = isBackgroundPreload
-                        )
-                    }
-                } else {
-                    val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
-                        roleRegistry?.findAnchorTagForSpeaker(bookKey, dec.speakerKey)
-                    } else {
-                        null
-                    }
-                    outcome = synthesizeSegmentWithDiagnostics(
-                        text = dec.segment.text,
-                        voiceId = dec.assignedVoiceId,
-                        voiceCode = dec.assignedVoiceCode,
-                        voiceDisplayName = dec.assignedVoiceName,
-                        isNarration = isNar,
-                        speed = effectiveSegSpeed,
+                val subChunks = LongSentenceProsodyStabilizer.splitForOfflineTts(
+                    text = dec.segment.text,
+                    enabled = settings.enableLongSentenceProsodyProtection,
+                    thresholdChars = settings.longSentenceSplitThreshold
+                )
+                if (subChunks.size <= 1) {
+                    val singleText = subChunks.firstOrNull()?.text ?: dec.segment.text
+                    outcome = synthesizeOfflineSingleText(
+                        text = singleText,
+                        dec = dec,
+                        bookKey = bookKey,
+                        originalParagraph = originalParagraph,
+                        isNar = isNar,
+                        effectiveSegSpeed = effectiveSegSpeed,
+                        segPitch = segPitch,
+                        segVolume = segVolume,
                         settings = settings,
-                        fallbackAnchorTag = anchorTag,
-                        pitch = segPitch,
-                        volume = segVolume,
+                        roleRegistry = roleRegistry,
                         isBackgroundPreload = isBackgroundPreload
+                    )
+                } else {
+                    val subWavsWithGap = ArrayList<Pair<ByteArray, Int>>(subChunks.size)
+                    var representativeStatus: VoiceSwitchStatus = if (isNar) VoiceSwitchStatus.NARRATOR_DEFAULT else VoiceSwitchStatus.SILENT_FALLBACK
+                    var representativeDetail = ""
+                    var prevConvertedFromComma = false
+                    for ((subIdx, sub) in subChunks.withIndex()) {
+                        if (isBackgroundPreload && activeLiveRequestCount > 0) {
+                            return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
+                        }
+                        val subOut = synthesizeOfflineSingleText(
+                            text = sub.text,
+                            dec = dec,
+                            bookKey = bookKey,
+                            originalParagraph = originalParagraph,
+                            isNar = isNar,
+                            effectiveSegSpeed = effectiveSegSpeed,
+                            segPitch = segPitch,
+                            segVolume = segVolume,
+                            settings = settings,
+                            roleRegistry = roleRegistry,
+                            isBackgroundPreload = isBackgroundPreload
+                        )
+                        if (subIdx == 0 || representativeStatus == VoiceSwitchStatus.SILENT_FALLBACK) {
+                            representativeStatus = subOut.status
+                            representativeDetail = subOut.detail
+                        }
+                        if (subOut.wavBytes.size > 44) {
+                            var processedWav = subOut.wavBytes
+                            if (prevConvertedFromComma) {
+                                processedWav = WavAudioUtils.trimLeadingSilenceForSeamlessJoin(processedWav)
+                            }
+                            if (sub.convertedFromComma) {
+                                processedWav = WavAudioUtils.trimTrailingSilenceForSeamlessJoin(processedWav)
+                            }
+                            subWavsWithGap.add(processedWav to sub.pauseAfterMs)
+                        }
+                        prevConvertedFromComma = sub.convertedFromComma
+                    }
+                    val mergedSubWav = if (subWavsWithGap.isNotEmpty()) {
+                        WavAudioUtils.mergeWavsWithGaps(subWavsWithGap)
+                    } else if (isBackgroundPreload) {
+                        ByteArray(0)
+                    } else {
+                        WavAudioUtils.buildSilentWav(24000, 120)
+                    }
+                    outcome = SynthesisOutcome(
+                        wavBytes = mergedSubWav,
+                        status = representativeStatus,
+                        detail = if (representativeDetail.isNotBlank()) {
+                            "$representativeDetail · 长句护航(${subChunks.size}片)"
+                        } else {
+                            "长句护航(${subChunks.size}片)"
+                        }
                     )
                 }
             }
@@ -644,10 +667,83 @@ class MultiTtsDownstreamClient(
                     kotlin.math.abs(v.volume - 1.0f) >= 0.01f
                 )
         }
-        return if (hasOnlineVoice || hasPerVoiceTuning) {
+        val hasLongSentenceNeedingSplit = settings.enableLongSentenceProsodyProtection &&
+            settings.longSentenceSplitThreshold > 0 &&
+            decisions.any { dec ->
+                dec.segment.type != SegmentType.SOUND_EFFECT &&
+                    LongSentenceProsodyStabilizer.needsSplit(dec.segment.text, settings)
+            }
+        return if (hasOnlineVoice || hasPerVoiceTuning || hasLongSentenceNeedingSplit) {
             BatchRoutingPlan.SEGMENTED_HYBRID_ROUTING
         } else {
             BatchRoutingPlan.WHOLE_PARAGRAPH_MARKUP_PASSTHROUGH
+        }
+    }
+
+    private suspend fun synthesizeOfflineSingleText(
+        text: String,
+        dec: AttributionDecision,
+        bookKey: String,
+        originalParagraph: String,
+        isNar: Boolean,
+        effectiveSegSpeed: Int,
+        segPitch: Float,
+        segVolume: Float,
+        settings: ProxySettings,
+        roleRegistry: RoleRegistry?,
+        isBackgroundPreload: Boolean
+    ): SynthesisOutcome {
+        return if (settings.downstreamMode == DownstreamMode.MULTITTS_MARKUP_PASSTHROUGH) {
+            val needsMarkup = when (dec.segment.type) {
+                SegmentType.DIALOGUE, SegmentType.THOUGHT -> true
+                SegmentType.SYSTEM -> settings.injectSystemMarkup
+                else -> false
+            }
+            if (needsMarkup) {
+                val tag = MultiTtsMarkupInjector.resolveRoleTag(
+                    dec = dec,
+                    roleRegistry = roleRegistry,
+                    bookGroup = bookKey,
+                    settings = settings,
+                    context = originalParagraph
+                )
+                val wrapped = MultiTtsMarkupInjector.wrapSingleUtterance(tag, text)
+                synthesizeMarkupPassthroughOnNarrator(
+                    wrapped,
+                    listOf(tag),
+                    effectiveSegSpeed,
+                    segPitch,
+                    segVolume,
+                    isBackgroundPreload = isBackgroundPreload
+                )
+            } else {
+                synthesizePlainNarratorSegment(
+                    text,
+                    effectiveSegSpeed,
+                    segPitch,
+                    segVolume,
+                    isBackgroundPreload = isBackgroundPreload
+                )
+            }
+        } else {
+            val anchorTag = if (settings.downstreamMode == DownstreamMode.ANCHOR_COMPAT && !isNar) {
+                roleRegistry?.findAnchorTagForSpeaker(bookKey, dec.speakerKey)
+            } else {
+                null
+            }
+            synthesizeSegmentWithDiagnostics(
+                text = text,
+                voiceId = dec.assignedVoiceId,
+                voiceCode = dec.assignedVoiceCode,
+                voiceDisplayName = dec.assignedVoiceName,
+                isNarration = isNar,
+                speed = effectiveSegSpeed,
+                settings = settings,
+                fallbackAnchorTag = anchorTag,
+                pitch = segPitch,
+                volume = segVolume,
+                isBackgroundPreload = isBackgroundPreload
+            )
         }
     }
 

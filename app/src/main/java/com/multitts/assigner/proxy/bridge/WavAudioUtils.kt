@@ -98,6 +98,92 @@ object WavAudioUtils {
     }
 
     /**
+     * 温和裁剪 WAV 尾部多余纯静音并施加线性微淡出（用于长句逗号拆片改为句号收尾后的自然无缝拼接）。
+     * 采用保守低能量阈值（<= 220 / 32768，约 -43 dBFS），绝不误切任何轻声或清辅音尾音。
+     */
+    fun trimTrailingSilenceForSeamlessJoin(
+        wavBytes: ByteArray,
+        keepTailMs: Int = 45,
+        fadeOutMs: Int = 4,
+        silenceThreshold: Int = 220
+    ): ByteArray {
+        val parsed = parseWavOrNull(wavBytes) ?: return wavBytes
+        val pcm = toMono16Bit(parsed)
+        val totalSamples = pcm.size / 2
+        if (totalSamples < 64) return wavBytes
+
+        val src = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        var lastVoiceIdx = -1
+        for (i in totalSamples - 1 downTo 0) {
+            if (kotlin.math.abs(src.getShort(i * 2).toInt()) > silenceThreshold) {
+                lastVoiceIdx = i
+                break
+            }
+        }
+        if (lastVoiceIdx < 0) return wavBytes
+
+        val keepSamples = (parsed.sampleRate * keepTailMs.coerceIn(10, 300)) / 1000
+        val newEndExclusive = (lastVoiceIdx + 1 + keepSamples).coerceAtMost(totalSamples)
+        if (newEndExclusive >= totalSamples) return wavBytes
+
+        val trimmed = pcm.copyOf(newEndExclusive * 2)
+        val fadeSamples = ((parsed.sampleRate * fadeOutMs.coerceIn(0, 20)) / 1000).coerceAtMost(newEndExclusive)
+        if (fadeSamples > 1) {
+            val bb = ByteBuffer.wrap(trimmed).order(ByteOrder.LITTLE_ENDIAN)
+            val fadeStart = newEndExclusive - fadeSamples
+            for (k in 0 until fadeSamples) {
+                val idx = fadeStart + k
+                val factor = (fadeSamples - 1 - k).toFloat() / fadeSamples.toFloat()
+                val v = (bb.getShort(idx * 2).toFloat() * factor).toInt().coerceIn(-32768, 32767)
+                bb.putShort(idx * 2, v.toShort())
+            }
+        }
+        return wrapPcmAsWav(trimmed, sampleRate = parsed.sampleRate, channels = 1, bitsPerSample = 16)
+    }
+
+    /**
+     * 温和裁剪 WAV 片首多余纯静音并施加线性微淡入，避免长句拆片后出现双倍停顿或接缝咔嗒声。
+     */
+    fun trimLeadingSilenceForSeamlessJoin(
+        wavBytes: ByteArray,
+        keepHeadMs: Int = 20,
+        fadeInMs: Int = 4,
+        silenceThreshold: Int = 220
+    ): ByteArray {
+        val parsed = parseWavOrNull(wavBytes) ?: return wavBytes
+        val pcm = toMono16Bit(parsed)
+        val totalSamples = pcm.size / 2
+        if (totalSamples < 64) return wavBytes
+
+        val src = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        var firstVoiceIdx = -1
+        for (i in 0 until totalSamples) {
+            if (kotlin.math.abs(src.getShort(i * 2).toInt()) > silenceThreshold) {
+                firstVoiceIdx = i
+                break
+            }
+        }
+        if (firstVoiceIdx <= 0) return wavBytes
+
+        val keepSamples = (parsed.sampleRate * keepHeadMs.coerceIn(5, 150)) / 1000
+        val newStart = (firstVoiceIdx - keepSamples).coerceAtLeast(0)
+        if (newStart <= 0) return wavBytes
+
+        val newCount = totalSamples - newStart
+        val trimmed = pcm.copyOfRange(newStart * 2, totalSamples * 2)
+        val fadeSamples = ((parsed.sampleRate * fadeInMs.coerceIn(0, 20)) / 1000).coerceAtMost(newCount)
+        if (fadeSamples > 1) {
+            val bb = ByteBuffer.wrap(trimmed).order(ByteOrder.LITTLE_ENDIAN)
+            for (k in 0 until fadeSamples) {
+                val factor = (k + 1).toFloat() / fadeSamples.toFloat()
+                val v = (bb.getShort(k * 2).toFloat() * factor).toInt().coerceIn(-32768, 32767)
+                bb.putShort(k * 2, v.toShort())
+            }
+        }
+        return wrapPcmAsWav(trimmed, sampleRate = parsed.sampleRate, channels = 1, bitsPerSample = 16)
+    }
+
+    /**
      * 对完整 WAV 字节流应用内置 Sonic DSP 调音：
      * - 独立变速不变调（speed: 0.50x ~ 2.00x）
      * - 独立变调不变速（pitch: 0.50x ~ 2.00x）

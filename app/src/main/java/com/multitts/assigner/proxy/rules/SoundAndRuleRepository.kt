@@ -58,6 +58,10 @@ class SoundAndRuleRepository(
     private val _packAudioAssets = MutableStateFlow<List<AudioEffectAssetEntry>>(emptyList())
     val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = _packAudioAssets.asStateFlow()
 
+    private val rulesVersionCounter = java.util.concurrent.atomic.AtomicLong(1L)
+
+    fun currentRulesVersion(): Long = rulesVersionCounter.get()
+
     @Volatile
     private var rawAudiosReplaces: List<ReplaceRuleItem> = emptyList()
 
@@ -636,6 +640,7 @@ class SoundAndRuleRepository(
         currentSources = currentSources.copy(customRules = list)
         engine.updateCustomRules(list, currentSources)
         rebuildReadingRulesSnapshot()
+        rulesVersionCounter.incrementAndGet()
     }
 
     private fun rebuildReadingRulesSnapshot() {
@@ -837,6 +842,7 @@ class SoundAndRuleRepository(
         )
 
         rebuildReadingRulesSnapshot()
+        rulesVersionCounter.incrementAndGet()
 
         val counts = engine.getCurrentRuleCounts()
         _stats.value = SoundAndRuleStats(

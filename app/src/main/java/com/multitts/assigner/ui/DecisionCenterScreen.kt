@@ -1,5 +1,6 @@
 package com.multitts.assigner.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -26,11 +27,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
@@ -54,11 +57,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.multitts.assigner.data.db.ListeningSessionEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.VoiceProfile
@@ -75,22 +78,35 @@ import com.multitts.assigner.ui.components.UnifiedVoicePickerDialog
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import com.multitts.assigner.ui.theme.tierContainerColor
 import com.multitts.assigner.ui.theme.tierTextColor
+import kotlinx.coroutines.flow.flowOf
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private enum class SessionLogFilter {
+    ALL,
+    DIFFICULT,
+    CORRECTED
+}
+
+private val SESSION_TIME_HM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val LOG_TIME_HMS: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 /**
- * 二级页：疑难判定中心
- *   - 疑难记录：展示并一键纠偏缺少“xx道/xx说”的难判对话（修改后自动双向写回书库）；
+ * 对话判定记录中心（一级听书记录 → 二级全部对话明细）与代理角色表：
+ *   - 一级菜单：按「日期 + 书名」聚合展示每次听书记录，含「判定对话 xxx 次」「人工修正 xxx 次」，支持删单条/清空；
+ *   - 二级菜单：展示该次听书的全部非旁白对话（包含带 xxx道/xxx说 的显式记录），支持筛选、搜索与一键纠偏写回书库；
  *   - 代理角色表：查看当前代理使用的角色池与动态发现的新角色，支持导入/导出及重绑音色。
  */
 @Composable
 fun DecisionCenterScreen(
     viewModel: ProxyViewModel,
     initialSubTab: Int = 0,
-    onBack: () -> Unit,
-    onOpenLocalLlm: () -> Unit
+    initialSessionId: Long? = null,
+    onBack: () -> Unit
 ) {
-    val context = LocalContext.current
     val palette = LocalBentoPalette.current
-    val logs by viewModel.liveLogs.collectAsState()
+    val sessions by viewModel.listeningSessions.collectAsState()
     val roles by viewModel.roles.collectAsState()
     val voices by viewModel.voices.collectAsState()
     val voiceEntities by viewModel.voiceEntities.collectAsState()
@@ -103,9 +119,24 @@ fun DecisionCenterScreen(
     }
 
     var selectedTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
-    var onlyDifficult by remember { mutableStateOf(true) }
+    var activeSessionId by remember(initialSessionId) { mutableStateOf(initialSessionId) }
+    var enteredFromSessionList by remember(initialSessionId) { mutableStateOf(initialSessionId == null) }
+
+    var logFilter by remember(activeSessionId) { mutableStateOf(SessionLogFilter.ALL) }
+    var searchQuery by remember(activeSessionId) { mutableStateOf("") }
     var editingLog by remember { mutableStateOf<AttributionLogItem?>(null) }
     var editingRole by remember { mutableStateOf<RoleEntry?>(null) }
+    var pendingDeleteSession by remember { mutableStateOf<ListeningSessionEntity?>(null) }
+    var showClearAllConfirm by remember { mutableStateOf(false) }
+
+    val activeSession = remember(sessions, activeSessionId) {
+        activeSessionId?.let { id -> sessions.firstOrNull { it.id == id } }
+    }
+    val sessionLogsFlow = remember(activeSessionId) {
+        val sid = activeSessionId
+        if (sid != null) viewModel.observeLogsForSession(sid) else flowOf(emptyList())
+    }
+    val sessionLogs by sessionLogsFlow.collectAsState(initial = emptyList())
 
     val importRolesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importRolesZip(uri)
@@ -114,7 +145,70 @@ fun DecisionCenterScreen(
         if (uri != null) viewModel.exportRolesZip(uri)
     }
 
-    BentoSubPageScaffold(title = "疑难判定中心", onBack = onBack) { innerPadding ->
+    val isInDetailView = selectedTab == 0 && activeSessionId != null
+
+    // 从一级列表点进二级详情时，系统返回键先退回一级列表；从首页直达二级详情时则直接返回首页
+    BackHandler(enabled = isInDetailView && enteredFromSessionList) {
+        activeSessionId = null
+    }
+
+    val scaffoldTitle = if (isInDetailView) {
+        activeSession?.let { "${it.bookName} · ${it.sessionDate}" } ?: "本次对话判定记录"
+    } else {
+        "对话判定记录"
+    }
+
+    BentoSubPageScaffold(
+        title = scaffoldTitle,
+        onBack = {
+            if (isInDetailView && enteredFromSessionList) {
+                activeSessionId = null
+            } else {
+                onBack()
+            }
+        },
+        actions = {
+            if (isInDetailView) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.accentSoft,
+                    modifier = Modifier
+                        .padding(end = 12.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            enteredFromSessionList = true
+                            activeSessionId = null
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "历次听书",
+                            tint = palette.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "历次听书",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent
+                        )
+                    }
+                }
+            } else if (selectedTab == 0 && sessions.isNotEmpty()) {
+                TextButton(
+                    onClick = { showClearAllConfirm = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text("清空", fontSize = 13.sp, color = palette.danger, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -123,50 +217,164 @@ fun DecisionCenterScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            BentoIconSegmentedBar(
-                options = listOf(
-                    "疑难记录" to Icons.Default.Psychology,
-                    "代理角色表" to Icons.Default.People
-                ),
-                selectedIndex = selectedTab,
-                onSelect = { selectedTab = it }
-            )
+            if (!isInDetailView) {
+                BentoIconSegmentedBar(
+                    options = listOf(
+                        "听书记录" to Icons.Default.History,
+                        "代理角色表" to Icons.Default.People
+                    ),
+                    selectedIndex = selectedTab,
+                    onSelect = { selectedTab = it }
+                )
+            }
 
-            if (selectedTab == 0) {
-                val displayLogs = remember(logs, onlyDifficult) {
-                    if (onlyDifficult) logs.filter { it.isDifficultCase } else logs
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = onlyDifficult,
-                            onClick = { onlyDifficult = true },
-                            leadingIcon = { Icon(Icons.Default.FilterList, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("仅看疑难对白") }
-                        )
-                        FilterChip(
-                            selected = !onlyDifficult,
-                            onClick = { onlyDifficult = false },
-                            label = { Text("全部对白 (${logs.size})") }
-                        )
-                    }
-                }
-
-                if (displayLogs.isEmpty()) {
+            if (selectedTab == 0 && activeSessionId == null) {
+                // 一级菜单：每次听书记录（按 日期 + 书名 聚合，展示判定对话次数与人工修正次数）
+                if (sessions.isEmpty()) {
                     BentoCard(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = if (onlyDifficult && logs.isNotEmpty()) "当前暂无疑难句，全部都带明确提示词" else "暂无识别记录",
+                            text = "暂无听书记录",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "听书时遇到无“xx道/xx说”的裸对话、长段独白或动作继承，系统推理依据都会记录在这里，点一下即可纠偏并写回书库。",
+                            text = "听书时产生的所有对话判定（包含带“xx道/xx说”的记录和无提示词对白）都会按「日期 + 书名」自动聚合保存在这里，默认保留最近 60 天。",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "共 ${sessions.size} 次听书记录 · 按日期与书名自动聚合（自动保留近 60 天）",
+                        fontSize = 11.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(sessions, key = { it.id }) { session ->
+                            ListeningSessionCard(
+                                session = session,
+                                onClick = {
+                                    enteredFromSessionList = true
+                                    activeSessionId = session.id
+                                },
+                                onDelete = { pendingDeleteSession = session }
+                            )
+                        }
+                    }
+                }
+            } else if (isInDetailView) {
+                // 二级菜单：该次听书的全部对话判定记录（默认展示全部，含 xxx道）
+                val difficultCount = remember(sessionLogs) { sessionLogs.count { it.isDifficultCase } }
+                val correctedCount = remember(sessionLogs) { sessionLogs.count { it.isManuallyCorrected } }
+                val displayLogs = remember(sessionLogs, logFilter, searchQuery) {
+                    val q = searchQuery.trim()
+                    sessionLogs.filter { item ->
+                        val passFilter = when (logFilter) {
+                            SessionLogFilter.ALL -> true
+                            SessionLogFilter.DIFFICULT -> item.isDifficultCase
+                            SessionLogFilter.CORRECTED -> item.isManuallyCorrected
+                        }
+                        val passQuery = q.isEmpty() ||
+                            item.utteranceText.contains(q, ignoreCase = true) ||
+                            item.speakerName.contains(q, ignoreCase = true) ||
+                            item.reason.contains(q, ignoreCase = true) ||
+                            item.assignedVoiceName.contains(q, ignoreCase = true)
+                        passFilter && passQuery
+                    }
+                }
+
+                // 顶部统计标签
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BentoMiniTag(
+                        text = "判定对话 ${activeSession?.dialogueCount ?: sessionLogs.size} 次",
+                        bgColor = palette.accentSoft,
+                        textColor = palette.accent
+                    )
+                    BentoMiniTag(
+                        text = "人工修正 ${activeSession?.manualCorrectionCount ?: correctedCount} 次",
+                        bgColor = if ((activeSession?.manualCorrectionCount ?: correctedCount) > 0) {
+                            palette.statusGreenBg
+                        } else {
+                            palette.nestedTile
+                        },
+                        textColor = if ((activeSession?.manualCorrectionCount ?: correctedCount) > 0) {
+                            palette.statusGreen
+                        } else {
+                            palette.textSecondary
+                        }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    placeholder = { Text("搜索台词、角色名或判定依据...", fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "清空搜索", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = logFilter == SessionLogFilter.ALL,
+                        onClick = { logFilter = SessionLogFilter.ALL },
+                        label = { Text("全部对话 (${sessionLogs.size})", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = logFilter == SessionLogFilter.DIFFICULT,
+                        onClick = { logFilter = SessionLogFilter.DIFFICULT },
+                        leadingIcon = {
+                            Icon(Icons.Default.FilterList, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        label = { Text("仅疑难 ($difficultCount)", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = logFilter == SessionLogFilter.CORRECTED,
+                        onClick = { logFilter = SessionLogFilter.CORRECTED },
+                        label = { Text("已修正 ($correctedCount)", fontSize = 12.sp) }
+                    )
+                }
+
+                if (displayLogs.isEmpty()) {
+                    BentoCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = if (sessionLogs.isEmpty()) "该次听书暂无对话记录" else "当前筛选或搜索条件下无匹配对话",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = if (sessionLogs.isEmpty()) {
+                                "在阅读中继续听书后，对话判定会实时记录到这里，点一下即可人工纠偏。"
+                            } else {
+                                "可切换回「全部对话」或清空搜索关键词查看完整记录。"
+                            },
                             fontSize = 12.sp,
                             color = palette.textSecondary
                         )
@@ -174,73 +382,19 @@ fun DecisionCenterScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
                         items(displayLogs, key = { it.id }) { item ->
-                            BentoCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                borderColor = if (item.isAmbiguous) palette.amber else null,
-                                onClick = { editingLog = item },
-                                contentPadding = PaddingValues(14.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        BentoMiniTag(item.speakerName, palette.accentSoft, palette.accent)
-                                        Text(
-                                            text = item.assignedVoiceName,
-                                            fontSize = 12.sp,
-                                            color = palette.textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        text = "${(item.confidence * 100).toInt()}% · ${item.latencyMs}ms",
-                                        fontSize = 11.sp,
-                                        color = palette.textMuted
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = "「${item.utteranceText}」",
-                                    fontSize = 14.sp,
-                                    color = palette.textPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = "[${item.bookName}] ${item.reason}",
-                                    fontSize = 11.sp,
-                                    color = if (item.isAmbiguous) palette.amber else palette.textSecondary
-                                )
-                            }
+                            DialogueDecisionLogCard(
+                                item = item,
+                                onClick = { editingLog = item }
+                            )
                         }
                     }
                 }
-
-                if (displayLogs.isEmpty()) {
-                    Spacer(Modifier.weight(1f))
-                }
-
-                // 疑难问题增强本地模型快捷下载引导（灰色小字，点击即复制）
-                RecommendedGgufLinksBlock(
-                    compact = true,
-                    onCopyUrl = { url, title ->
-                        viewModel.copyTextToClipboard(
-                            context = context,
-                            label = "gguf_download_url",
-                            text = url,
-                            toast = "已复制 $title 下载链接"
-                        )
-                    },
-                    onOpenModelSettings = onOpenLocalLlm
-                )
             } else {
+                // 代理角色表 Tab
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { importRolesLauncher.launch(arrayOf("*/*")) },
@@ -271,7 +425,8 @@ fun DecisionCenterScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
                         items(roles, key = { "${it.group}:${it.name}" }) { role ->
                             val matchedVoice = voices.firstOrNull { it.effectiveVoiceKey() == role.speakerId || it.id == role.speakerId }
@@ -384,6 +539,68 @@ fun DecisionCenterScreen(
         }
     }
 
+    pendingDeleteSession?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSession = null },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("删除该次听书记录？", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Text(
+                    "将删除「${target.bookName}（${target.sessionDate}）」及其下 ${target.dialogueCount} 条对话判定明细（不影响已学习入库的纠偏记忆和书库角色音色）。",
+                    fontSize = 13.sp,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.id
+                        val label = "${target.bookName} · ${target.sessionDate}"
+                        pendingDeleteSession = null
+                        if (activeSessionId == id) activeSessionId = null
+                        viewModel.deleteListeningSession(id, label)
+                    }
+                ) {
+                    Text("确认删除", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSession = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showClearAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirm = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("清空全部听书判定记录？", fontWeight = FontWeight.Bold, color = palette.textPrimary) },
+            text = {
+                Text(
+                    "将删除所有历次听书记录与对话判定明细（已写回书库的角色音色和纠错学习记忆不会被删除）。",
+                    fontSize = 13.sp,
+                    color = palette.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearAllConfirm = false
+                        activeSessionId = null
+                        viewModel.clearAllListeningHistory()
+                    }
+                ) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
     val logTarget = editingLog
     if (logTarget != null) {
         val nearbySpeakers = remember(logTarget.id, roles) {
@@ -444,6 +661,172 @@ fun DecisionCenterScreen(
             onSelect = { vp ->
                 viewModel.updateRoleVoice(latestRole, vp.toVoiceSpeaker())
                 editingRole = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun ListeningSessionCard(
+    session: ListeningSessionEntity,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    val lastTimeStr = remember(session.lastUpdatedAtMs) {
+        runCatching {
+            Instant.ofEpochMilli(session.lastUpdatedAtMs)
+                .atZone(ZoneId.systemDefault())
+                .format(SESSION_TIME_HM)
+        }.getOrDefault("")
+    }
+
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onClick,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = session.bookName,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    BentoMiniTag(
+                        text = if (lastTimeStr.isNotEmpty()) "${session.sessionDate} $lastTimeStr" else session.sessionDate,
+                        bgColor = palette.nestedTile,
+                        textColor = palette.textSecondary
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BentoMiniTag(
+                        text = "判定对话 ${session.dialogueCount} 次",
+                        bgColor = palette.accentSoft,
+                        textColor = palette.accent
+                    )
+                    BentoMiniTag(
+                        text = "人工修正 ${session.manualCorrectionCount} 次",
+                        bgColor = if (session.manualCorrectionCount > 0) palette.statusGreenBg else palette.nestedTile,
+                        textColor = if (session.manualCorrectionCount > 0) palette.statusGreen else palette.textSecondary
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "删除记录",
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "查看对话明细",
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialogueDecisionLogCard(
+    item: AttributionLogItem,
+    onClick: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    val timeText = remember(item.timestampMs) {
+        runCatching {
+            Instant.ofEpochMilli(item.timestampMs)
+                .atZone(ZoneId.systemDefault())
+                .format(LOG_TIME_HMS)
+        }.getOrDefault("")
+    }
+
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        borderColor = when {
+            item.isManuallyCorrected -> palette.statusGreen.copy(alpha = 0.6f)
+            item.isAmbiguous -> palette.amber
+            else -> null
+        },
+        onClick = onClick,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BentoMiniTag(item.speakerName, palette.accentSoft, palette.accent)
+                if (item.isManuallyCorrected) {
+                    BentoMiniTag("已修正", palette.statusGreenBg, palette.statusGreen)
+                } else if (item.isDifficultCase) {
+                    BentoMiniTag("疑难", palette.amberSoft, palette.amber)
+                }
+                Text(
+                    text = item.assignedVoiceName,
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = buildString {
+                    if (timeText.isNotEmpty()) append(timeText).append(" · ")
+                    append("${(item.confidence * 100).toInt()}%")
+                },
+                fontSize = 11.sp,
+                color = palette.textMuted
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "「${item.utteranceText}」",
+            fontSize = 14.sp,
+            color = palette.textPrimary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = item.reason,
+            fontSize = 11.sp,
+            color = when {
+                item.isManuallyCorrected -> palette.statusGreen
+                item.isAmbiguous -> palette.amber
+                else -> palette.textSecondary
             }
         )
     }

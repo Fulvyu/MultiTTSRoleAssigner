@@ -171,10 +171,10 @@ object SonicAudioProcessor {
         private fun findPitchPeriodInRange(samples: ShortArray, position: Int, minP: Int, maxP: Int): Int {
             var bestPeriod = 0
             var worstPeriod = 255
-            var minD = 1
-            var maxD = 0
+            var minD = 1L
+            var maxD = 0L
             for (period in minP..maxP) {
-                var diff = 0
+                var diff = 0L
                 for (i in 0 until period) {
                     diff += abs(samples[position + i].toInt() - samples[position + period + i].toInt())
                 }
@@ -187,8 +187,8 @@ object SonicAudioProcessor {
                     worstPeriod = period
                 }
             }
-            minDiff = if (bestPeriod > 0) minD / bestPeriod else 0
-            maxDiff = if (worstPeriod > 0) maxD / worstPeriod else 0
+            minDiff = if (bestPeriod > 0) (minD / bestPeriod).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else 0
+            maxDiff = if (worstPeriod > 0) (maxD / worstPeriod).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else 0
             return bestPeriod.coerceAtLeast(minP)
         }
 
@@ -318,14 +318,14 @@ object SonicAudioProcessor {
         }
 
         private fun interpolate(input: ShortArray, position: Int, oldSampleRate: Int, newSampleRate: Int): Short {
-            val left = input[position].toInt()
-            val right = input[position + 1].toInt()
-            val pos = newRatePosition * oldSampleRate
-            val leftPosition = oldRatePosition * newSampleRate
-            val rightPosition = (oldRatePosition + 1) * newSampleRate
+            val left = input[position].toLong()
+            val right = input[position + 1].toLong()
+            val pos = newRatePosition.toLong() * oldSampleRate
+            val leftPosition = oldRatePosition.toLong() * newSampleRate
+            val rightPosition = (oldRatePosition + 1L) * newSampleRate
             val ratio = rightPosition - pos
-            val width = rightPosition - leftPosition
-            return ((ratio * left + (width - ratio) * right) / width).coerceIn(-32768, 32767).toShort()
+            val width = (rightPosition - leftPosition).coerceAtLeast(1L)
+            return ((ratio * left + (width - ratio) * right) / width).coerceIn(-32768L, 32767L).toShort()
         }
 
         private fun adjustRate(rate: Float, originalOutputFrameCount: Int) {

@@ -229,6 +229,49 @@ fun SoundEffectsAndRulesScreen(
                 }
             }
 
+            // 长句防变调保护（稳妥默认 45 字均衡拆片 + 逗号转句号 + 静音裁剪无缝拼接）
+            item {
+                BentoCard {
+                    val thresholdOptions = listOf(35, 45, 60)
+                    val currentThreshold = if (settings.longSentenceSplitThreshold in thresholdOptions) {
+                        settings.longSentenceSplitThreshold
+                    } else {
+                        45
+                    }
+                    BentoSwitchRow(
+                        title = "长句防变调保护（防尾音怪音）",
+                        subtitle = "针对离线神经音色（如 BDeTTS 等）在长连续逗号句中段出现音调陡升或发飘：超过阈值时按逗号均衡拆片并以句号收尾，同时裁剪多余静音无缝拼接",
+                        checked = settings.enableLongSentenceProsodyProtection,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateSettings { it.copy(enableLongSentenceProsodyProtection = enabled) }
+                        }
+                    )
+                    if (settings.enableLongSentenceProsodyProtection) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "单句触发拆片字数阈值（当前 > $currentThreshold 字时才均衡拆分）",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        BentoSegmentedBar(
+                            items = thresholdOptions,
+                            selected = currentThreshold,
+                            labelProvider = { chars ->
+                                when (chars) {
+                                    35 -> "35 字 (精细)"
+                                    45 -> "45 字 (推荐)"
+                                    else -> "60 字 (宽松)"
+                                }
+                            },
+                            onSelect = { chars ->
+                                viewModel.updateSettings { it.copy(longSentenceSplitThreshold = chars) }
+                            }
+                        )
+                    }
+                }
+            }
+
             // 可折叠：单句实时预演诊断
             item {
                 BentoCard {
@@ -287,11 +330,7 @@ fun SoundEffectsAndRulesScreen(
                                     if (isAuditioning) {
                                         viewModel.stopAudition()
                                     } else {
-                                        val speakText = preview?.readingSegments
-                                            ?.joinToString("") { it.second }
-                                            ?.ifBlank { sampleText }
-                                            ?: sampleText
-                                        viewModel.auditionCustomNovel(speakText)
+                                        viewModel.auditionCustomNovel(sampleText)
                                     }
                                 },
                                 shape = RoundedCornerShape(12.dp)
@@ -309,28 +348,49 @@ fun SoundEffectsAndRulesScreen(
                         preview?.let { p ->
                             Spacer(Modifier.height(8.dp))
                             BentoNestedTile {
-                                Text(
-                                    text = "命中 ${p.traces.size} 条规则（耗时 ${p.elapsedMs}ms）",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.accent
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = p.readingSegments.joinToString("") { it.second }.ifBlank { p.cleanedText },
-                                    fontSize = 12.sp,
-                                    color = palette.textPrimary
-                                )
-                                if (p.traces.isNotEmpty()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    p.traces.take(8).forEach { tr ->
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "命中 ${p.traces.size} 条规则（耗时 ${p.elapsedMs}ms）",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent
+                                    )
+                                    Text(
+                                        text = p.readingSegments.joinToString("") { it.second }.ifBlank { p.cleanedText },
+                                        fontSize = 12.sp,
+                                        color = palette.textPrimary
+                                    )
+                                    if (p.longSentenceSubChunks.size > 1) {
+                                        Spacer(Modifier.height(2.dp))
                                         Text(
-                                            text = "· [${tr.stage}] ${tr.ruleName}: ${tr.beforeSnippet} → ${tr.afterSnippet}",
+                                            text = "长句防变调已均衡拆分为 ${p.longSentenceSubChunks.size} 片无缝合成：",
                                             fontSize = 11.sp,
-                                            color = palette.textSecondary,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.statusGreen
                                         )
+                                        p.longSentenceSubChunks.forEachIndexed { idx, (chunkText, fromComma) ->
+                                            val tag = if (fromComma) " [逗号→句号防翘调]" else ""
+                                            Text(
+                                                text = "  片${idx + 1} (${chunkText.length}字)$tag：$chunkText",
+                                                fontSize = 11.sp,
+                                                color = palette.textSecondary
+                                            )
+                                        }
+                                    }
+                                    if (p.traces.isNotEmpty()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        p.traces.take(8).forEach { tr ->
+                                            Text(
+                                                text = "· [${tr.stage}] ${tr.ruleName}: ${tr.beforeSnippet} → ${tr.afterSnippet}",
+                                                fontSize = 11.sp,
+                                                color = palette.textSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }

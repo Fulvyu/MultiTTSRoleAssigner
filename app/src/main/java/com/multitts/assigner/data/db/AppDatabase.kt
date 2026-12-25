@@ -206,6 +206,72 @@ interface CorrectionDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface DecisionHistoryDao {
+    @Query("SELECT * FROM listening_sessions ORDER BY lastUpdatedAtMs DESC, id DESC")
+    fun observeAllSessions(): Flow<List<ListeningSessionEntity>>
+
+    @Query("SELECT * FROM listening_sessions WHERE sessionDate = :sessionDate AND bookName = :bookName LIMIT 1")
+    suspend fun findSessionByDateAndBook(sessionDate: String, bookName: String): ListeningSessionEntity?
+
+    @Query("SELECT * FROM listening_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getSessionById(sessionId: Long): ListeningSessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSession(entity: ListeningSessionEntity): Long
+
+    @Query(
+        "UPDATE listening_sessions SET " +
+            "dialogueCount = (SELECT COUNT(*) FROM dialogue_decision_logs WHERE sessionId = :sessionId), " +
+            "manualCorrectionCount = (SELECT COUNT(*) FROM dialogue_decision_logs WHERE sessionId = :sessionId AND isManuallyCorrected = 1), " +
+            "lastUpdatedAtMs = CASE WHEN :updatedAtMs > lastUpdatedAtMs THEN :updatedAtMs ELSE lastUpdatedAtMs END " +
+            "WHERE id = :sessionId"
+    )
+    suspend fun syncSessionCounts(sessionId: Long, updatedAtMs: Long)
+
+    @Query("SELECT * FROM dialogue_decision_logs WHERE sessionId = :sessionId ORDER BY timestampMs DESC, id DESC")
+    fun observeLogsBySession(sessionId: Long): Flow<List<DialogueDecisionLogEntity>>
+
+    @Query("SELECT * FROM dialogue_decision_logs ORDER BY timestampMs DESC, id DESC LIMIT :limit")
+    fun observeRecentLogs(limit: Int = 50): Flow<List<DialogueDecisionLogEntity>>
+
+    @Query("SELECT * FROM dialogue_decision_logs WHERE id = :logId LIMIT 1")
+    suspend fun getLogById(logId: Long): DialogueDecisionLogEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertLog(entity: DialogueDecisionLogEntity): Long
+
+    @Query(
+        "UPDATE dialogue_decision_logs SET " +
+            "speakerName = :speakerName, " +
+            "speakerKey = :speakerKey, " +
+            "assignedVoiceId = :assignedVoiceId, " +
+            "assignedVoiceName = :assignedVoiceName, " +
+            "reason = :reason, " +
+            "isAmbiguous = 0, " +
+            "confidence = 1.0, " +
+            "isManuallyCorrected = 1 " +
+            "WHERE id = :logId"
+    )
+    suspend fun markLogManuallyCorrected(
+        logId: Long,
+        speakerName: String,
+        speakerKey: String,
+        assignedVoiceId: String,
+        assignedVoiceName: String,
+        reason: String
+    ): Int
+
+    @Query("DELETE FROM listening_sessions WHERE id = :sessionId")
+    suspend fun deleteSessionById(sessionId: Long)
+
+    @Query("DELETE FROM listening_sessions")
+    suspend fun deleteAllSessions()
+
+    @Query("DELETE FROM listening_sessions WHERE lastUpdatedAtMs < :cutoffMs")
+    suspend fun deleteSessionsOlderThan(cutoffMs: Long): Int
+}
+
 @Database(
     entities = [
         BookProjectEntity::class,
@@ -213,9 +279,11 @@ interface CorrectionDao {
         VoiceProfileEntity::class,
         EngineStateEntity::class,
         BlacklistWordEntity::class,
-        CorrectionSampleEntity::class
+        CorrectionSampleEntity::class,
+        ListeningSessionEntity::class,
+        DialogueDecisionLogEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -224,6 +292,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun voiceDao(): VoiceDao
     abstract fun blacklistDao(): BlacklistDao
     abstract fun correctionDao(): CorrectionDao
+    abstract fun decisionHistoryDao(): DecisionHistoryDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -304,6 +373,60 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_9_10 = object : Migration(9, 10) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE voices ADD COLUMN isMissingInMultiTts INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS listening_sessions (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "sessionDate TEXT NOT NULL, " +
+                        "bookName TEXT NOT NULL, " +
+                        "dialogueCount INTEGER NOT NULL DEFAULT 0, " +
+                        "manualCorrectionCount INTEGER NOT NULL DEFAULT 0, " +
+                        "createdAtMs INTEGER NOT NULL DEFAULT 0, " +
+                        "lastUpdatedAtMs INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_listening_sessions_sessionDate_bookName " +
+                        "ON listening_sessions(sessionDate, bookName)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_listening_sessions_lastUpdatedAtMs " +
+                        "ON listening_sessions(lastUpdatedAtMs)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS dialogue_decision_logs (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "sessionId INTEGER NOT NULL, " +
+                        "timestampMs INTEGER NOT NULL, " +
+                        "bookName TEXT NOT NULL, " +
+                        "segmentType TEXT NOT NULL DEFAULT 'DIALOGUE', " +
+                        "utteranceText TEXT NOT NULL, " +
+                        "contextSnippet TEXT NOT NULL DEFAULT '', " +
+                        "speakerName TEXT NOT NULL, " +
+                        "speakerKey TEXT NOT NULL, " +
+                        "assignedVoiceId TEXT NOT NULL DEFAULT '', " +
+                        "assignedVoiceName TEXT NOT NULL DEFAULT '', " +
+                        "confidence REAL NOT NULL DEFAULT 1.0, " +
+                        "tierUsed TEXT NOT NULL DEFAULT 'STATE_MACHINE', " +
+                        "reason TEXT NOT NULL DEFAULT '', " +
+                        "isAmbiguous INTEGER NOT NULL DEFAULT 0, " +
+                        "latencyMs INTEGER NOT NULL DEFAULT 0, " +
+                        "isDifficultCase INTEGER NOT NULL DEFAULT 0, " +
+                        "charOffset INTEGER NOT NULL DEFAULT 0, " +
+                        "isManuallyCorrected INTEGER NOT NULL DEFAULT 0, " +
+                        "FOREIGN KEY(sessionId) REFERENCES listening_sessions(id) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_dialogue_decision_logs_sessionId " +
+                        "ON dialogue_decision_logs(sessionId)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_dialogue_decision_logs_timestampMs " +
+                        "ON dialogue_decision_logs(timestampMs)"
+                )
             }
         }
     }

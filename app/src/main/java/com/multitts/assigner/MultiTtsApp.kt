@@ -45,7 +45,8 @@ class MultiTtsApp : Application() {
                 AppDatabase.MIGRATION_6_7,
                 AppDatabase.MIGRATION_7_8,
                 AppDatabase.MIGRATION_8_9,
-                AppDatabase.MIGRATION_9_10
+                AppDatabase.MIGRATION_9_10,
+                AppDatabase.MIGRATION_10_11
             )
             .build()
     }
@@ -105,6 +106,10 @@ class MultiTtsApp : Application() {
         CorrectionLearningEngine(database.correctionDao())
     }
 
+    val decisionHistoryRepository: com.multitts.assigner.data.repo.DecisionHistoryRepository by lazy {
+        com.multitts.assigner.data.repo.DecisionHistoryRepository(database.decisionHistoryDao())
+    }
+
     val bookScriptStore: com.multitts.assigner.proxy.attribution.BookScriptStore by lazy {
         com.multitts.assigner.proxy.attribution.BookScriptStore(applicationContext)
     }
@@ -162,7 +167,12 @@ class MultiTtsApp : Application() {
             soundAndRuleEngine = soundAndRuleRepository.engine,
             chapterPreloader = chapterPreloader,
             learningEngine = correctionLearningEngine,
-            bookScriptStore = bookScriptStore
+            bookScriptStore = bookScriptStore,
+            onDecisionLogged = { item ->
+                appScope.launch {
+                    runCatching { decisionHistoryRepository.recordDecision(item) }
+                }
+            }
         ).apply {
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         }
@@ -196,7 +206,8 @@ class MultiTtsApp : Application() {
                     customPackage = s.legadoCustomPackage,
                     httpBaseUrl = s.legadoHttpBaseUrl
                 )
-            }
+            },
+            rulesVersionProvider = { soundAndRuleRepository.currentRulesVersion() }
         )
     }
 
@@ -228,6 +239,7 @@ class MultiTtsApp : Application() {
         // 建立统一音色库、书库与听书代理的双向同步，并在后台加载用户已导入的音效与朗读规则
         appScope.launch {
             correctionLearningEngine.loadFromDbIfNeeded()
+            runCatching { decisionHistoryRepository.purgeExpiredSessions() }
             soundAndRuleRepository.initializeAsync()
             proxyBridgeSync.initialSyncAndObserve()
         }

@@ -158,6 +158,7 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(0) }
                 var subPage by remember { mutableStateOf(ProxySubPage.NONE) }
                 var decisionsInitialSubTab by remember { mutableIntStateOf(0) }
+                var decisionsInitialSessionId by remember { mutableStateOf<Long?>(null) }
                 var pendingIncrementalBookId by remember { mutableStateOf<Long?>(null) }
                 var pendingScanChoice by remember { mutableStateOf<Pair<Uri, Long?>?>(null) }
                 var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -538,8 +539,8 @@ class MainActivity : ComponentActivity() {
                                 ProxySubPage.DECISIONS -> DecisionCenterScreen(
                                     viewModel = proxyViewModel,
                                     initialSubTab = decisionsInitialSubTab,
-                                    onBack = { subPage = ProxySubPage.NONE },
-                                    onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM }
+                                    initialSessionId = decisionsInitialSessionId,
+                                    onBack = { subPage = ProxySubPage.NONE }
                                 )
                                 ProxySubPage.SANDBOX -> SandboxScreen(
                                     viewModel = proxyViewModel,
@@ -602,10 +603,17 @@ class MainActivity : ComponentActivity() {
                                         onlineVoiceCount = onlineVoiceIds.size,
                                         onOpenDecisions = {
                                             decisionsInitialSubTab = 0
+                                            decisionsInitialSessionId = null
+                                            subPage = ProxySubPage.DECISIONS
+                                        },
+                                        onOpenSessionDetail = { sid ->
+                                            decisionsInitialSubTab = 0
+                                            decisionsInitialSessionId = sid
                                             subPage = ProxySubPage.DECISIONS
                                         },
                                         onOpenRolesTab = {
                                             decisionsInitialSubTab = 1
+                                            decisionsInitialSessionId = null
                                             subPage = ProxySubPage.DECISIONS
                                         },
                                         onOpenLlmSettings = { subPage = ProxySubPage.LOCAL_LLM },
@@ -798,6 +806,7 @@ class MainActivity : ComponentActivity() {
                                         voiceCount = voices.size,
                                         onOpenDecisions = {
                                             decisionsInitialSubTab = 0
+                                            decisionsInitialSessionId = null
                                             subPage = ProxySubPage.DECISIONS
                                         },
                                         onOpenSandbox = { subPage = ProxySubPage.SANDBOX },

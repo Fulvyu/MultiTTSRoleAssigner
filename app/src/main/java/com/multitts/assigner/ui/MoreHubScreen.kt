@@ -111,7 +111,7 @@ fun MoreHubScreen(
     val palette = LocalBentoPalette.current
     val settings by viewModel.settings.collectAsState()
     val mem by viewModel.memoryStats.collectAsState()
-    val logs by viewModel.liveLogs.collectAsState()
+    val sessions by viewModel.listeningSessions.collectAsState()
     val readingRules by viewModel.readingRules.collectAsState()
     val soundTriggerRules by viewModel.soundTriggerRules.collectAsState()
     val userSoundEffects by viewModel.userSoundEffects.collectAsState()
@@ -201,12 +201,18 @@ fun MoreHubScreen(
                 onClick = onOpenSoundEffects
             )
             HorizontalDivider(color = palette.border, thickness = 0.8.dp)
+            val totalSessionDialogues = remember(sessions) { sessions.sumOf { it.dialogueCount } }
+            val totalSessionCorrections = remember(sessions) { sessions.sumOf { it.manualCorrectionCount } }
             BentoMenuItemRow(
                 icon = Icons.Default.Psychology,
                 iconTint = palette.accent,
                 iconBg = palette.accentSoft,
-                title = "疑难判定中心与角色纠偏",
-                subtitle = "已记录 ${logs.size} 条对话归属依据 · 纠偏实时同步书库",
+                title = "对话判定记录与角色纠偏",
+                subtitle = if (sessions.isEmpty()) {
+                    "按日期与书名记录全部对话判定（含 xxx道）· 纠偏实时同步书库"
+                } else {
+                    "共 ${sessions.size} 次听书 · 判定 $totalSessionDialogues 次 · 人工修正 $totalSessionCorrections 次"
+                },
                 onClick = onOpenDecisions
             )
             HorizontalDivider(color = palette.border, thickness = 0.8.dp)
