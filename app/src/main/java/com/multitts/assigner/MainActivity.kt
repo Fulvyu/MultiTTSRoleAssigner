@@ -82,6 +82,7 @@ import com.multitts.assigner.ui.ScriptMissingRolesDialog
 import com.multitts.assigner.ui.SettingsScreen
 import com.multitts.assigner.ui.SoundEffectsAndRulesScreen
 import com.multitts.assigner.ui.SoundEffectsLibraryScreen
+import com.multitts.assigner.ui.AdFilterSettingsScreen
 import com.multitts.assigner.ui.TextRulesSubScreen
 import com.multitts.assigner.ui.VoicesScreen
 import com.multitts.assigner.ui.components.BentoNestedTile
@@ -95,6 +96,7 @@ private enum class ProxySubPage {
     DECISIONS,
     SANDBOX,
     TEXT_RULES,
+    AD_FILTER,
     LOCAL_LLM,
     ADVANCED,
     SOUND_RULES,
@@ -550,6 +552,10 @@ class MainActivity : ComponentActivity() {
                                     viewModel = proxyViewModel,
                                     onBack = { subPage = ProxySubPage.NONE }
                                 )
+                                ProxySubPage.AD_FILTER -> AdFilterSettingsScreen(
+                                    viewModel = proxyViewModel,
+                                    onBack = { subPage = ProxySubPage.NONE }
+                                )
                                 ProxySubPage.LOCAL_LLM -> LocalLlmSubScreen(
                                     viewModel = proxyViewModel,
                                     onBack = { subPage = ProxySubPage.NONE }
@@ -811,6 +817,7 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onOpenSandbox = { subPage = ProxySubPage.SANDBOX },
                                         onOpenTextRules = { subPage = ProxySubPage.TEXT_RULES },
+                                        onOpenAdFilter = { subPage = ProxySubPage.AD_FILTER },
                                         onOpenSoundRules = { subPage = ProxySubPage.SOUND_RULES },
                                         onOpenSoundEffects = { subPage = ProxySubPage.SOUND_EFFECTS },
                                         onOpenLocalLlm = { subPage = ProxySubPage.LOCAL_LLM },

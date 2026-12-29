@@ -220,7 +220,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 AppBackupManager.exportBackupJson(
                     db = app.database,
                     onlineStore = app.onlineEngineConfigStore,
-                    proxySettingsStore = app.proxySettingsStore
+                    proxySettingsStore = app.proxySettingsStore,
+                    adFilterRepository = app.adFilterRepository
                 )
             }.onSuccess { rawJson ->
                 onReady(AppBackupManager.suggestedFileName(), rawJson)
@@ -250,7 +251,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository = repo,
                     onlineStore = app.onlineEngineConfigStore,
                     proxySettingsStore = app.proxySettingsStore,
-                    rawJson = rawJson
+                    rawJson = rawJson,
+                    adFilterRepository = app.adFilterRepository
                 )
             }
             importRes.onSuccess { summary ->
@@ -486,8 +488,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 app.chapterAudioPreloader.invalidateCache()
                 refreshCurrentBookScriptStats(targetBook?.title ?: report.stats.bookTitle)
                 val verTag = "v${report.detectedSchemaVersion}"
+                val cleanNote = if (report.stats.cleanDirectiveCount > 0) "、${report.stats.cleanDirectiveCount} 条广告清洗" else ""
                 _toastEvent.tryEmit(
-                    "已导入 $verTag 剧本《${report.stats.bookTitle}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条台词归属"
+                    "已导入 $verTag 剧本《${report.stats.bookTitle}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条台词归属$cleanNote"
                 )
                 val missing = repo.findMissingRolesFromScript(bookId, report.speakerCounts)
                 if (missing.isNotEmpty()) {
@@ -563,8 +566,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 app.chapterAudioPreloader.invalidateCache()
                 _selectedBookId.value = book.id
                 refreshCurrentBookScriptStats(book.title)
+                val cleanNote = if (report.stats.cleanDirectiveCount > 0) "、${report.stats.cleanDirectiveCount} 条广告清洗" else ""
                 _toastEvent.tryEmit(
-                    "已导入 v${report.detectedSchemaVersion} 剧本至《${book.title}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条"
+                    "已导入 v${report.detectedSchemaVersion} 剧本至《${book.title}》：共 ${report.stats.chapterCount} 章 ${report.stats.entryCount} 条$cleanNote"
                 )
                 val missing = repo.findMissingRolesFromScript(book.id, report.speakerCounts)
                 if (missing.isNotEmpty()) {

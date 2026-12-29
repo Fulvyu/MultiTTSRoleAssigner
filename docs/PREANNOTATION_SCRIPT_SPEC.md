@@ -44,6 +44,12 @@
       ["如果没用定位文件，也可直接写台词原文", 2],
       ["带段落指纹的原文条目", 0, 0, "p9a1b2c3d4e5"]
     ]
+  },
+  "c": {
+    "p1a2b3c4d5e6": "S",
+    "p2b3c4d5e6f7": "K",
+    "p3c4d5e6f7a8": ["D", "请记住本书首发域名：www.rulianshi.cc。"],
+    "p4d5e6f7a8b9": ["R", "杨间推开了门。"]
   }
 }
 ```
@@ -56,14 +62,16 @@
 | `t` | 否 | 更新时间戳（毫秒） |
 | `d` | 否 | 全文默认 `source` 标签（省略默认 `"EXTERNAL_V2"`，**禁止填 `"SM_FALLBACK"`**） |
 | `s` | 建议 | 说话人标准名字符串字典数组，条目中用 0-based 整数下标引用 |
-| `e` | 是 | 按章号（字符串键，如 `"1"`, `"127"`）分组的条目二维数组 |
+| `e` | 选填 | 按章号（字符串键，如 `"1"`, `"127"`）分组的条目二维数组（与 `c` 至少填其一） |
+| `c` | 否 | 灰色可疑广告/非正文段落清洗表（以原始段落指纹 `p...` 为键，支持 `"K"` 保留白名单、`"S"` 整段跳过、`["D", "待删子串", ...]` 局部删减、`["R", "删减后正文"]` 替换） |
 
 ### 条目数组 `e[chapterIndex]` 的三种合法形态（可混用）
 
-1. **双指纹模式（强烈推荐，体积最小、零串角）**
-   - 格式：`[pHash, uHash, speakerIdx]` 或 `[pHash, uHash, speakerIdx, segType]`
+1. **双指纹 / 三指纹模式（强烈推荐，体积最小、零串角）**
+   - 格式：`[pHash, uHash, speakerIdx]`、`[pHash, uHash, speakerIdx, segType]`，或尾部追加可选前一段指纹 `qHash`：`[pHash, uHash, speakerIdx, "q..."]` / `[pHash, uHash, speakerIdx, segType, "q..."]`
    - `pHash`：12 字符段落指纹 `p` + 11 位 hex（直接抄定位文件 `[#...|p...|u...]` 中的 `p...`）
    - `uHash`：12 字符台词指纹 `u` + 11 位 hex（直接抄定位文件 `[#...|p...|u...]` 中的 `u...`）
+   - `qHash`（可选，v8.0.9+ 向下兼容扩展）：12 字符前一段指纹 `q` + 11 位 hex（算法与 `p` 完全一致），用于独立成段短句（如“嗯。”“啊？”）在同章/跨章出现多次时的 L0 上下文精确锚定；内置 `pack_v2_script.py` 会从 `hard_index.json` 自动写入，旧版未含 `qHash` 的剧本完全兼容。
    - `speakerIdx`：`s` 字典中的整数下标（也兼容直接写说话人字符串）
    - `segType`（可选）：`0` 或省略 = `"DIALOGUE"`（对白）；`1` = `"THOUGHT"`（心理独白）
 
@@ -84,8 +92,11 @@
 # model: GEMINI_WEB
 1	p8f3a1c20b4e	u7d219e4a10f	杨间
 1	p3c11a8b90de	u4b02f11a9e3	江艳	T
+p1a2b3c4d5e6	SKIP
+p2b3c4d5e6f7	KEEP
+p3c4d5e6f7a8	DEL:请记住本书首发域名：www.rulianshi.cc。
 ```
-也支持直接运行素材包内置的 `pack_v2_script.py`，读取 `hard_index.json` 与极简 `章.序<TAB>说话人` 清单做零漏标校验并一键生成 `.json.gz`。
+也支持直接运行素材包内置的 `pack_v2_script.py`，读取 `hard_index.json` 与极简 `章.序<TAB>说话人` / `N章.序<TAB>KEEP|SKIP|DEL:...` 清单做零漏标校验并一键生成 `.json.gz`。
 
 ---
 
@@ -120,6 +131,9 @@ def make_fp(prefix: str, text: str) -> str:
 def paragraph_fp(paragraph: str) -> str:
     return make_fp("p", paragraph)
 
+def prev_paragraph_fp(prev_paragraph: str) -> str:
+    return make_fp("q", prev_paragraph)
+
 def utterance_fp(utterance: str) -> str:
     return make_fp("u", utterance)
 ```
@@ -138,5 +152,6 @@ def utterance_fp(utterance: str) -> str:
 4. 纯拟声词/无语义声音（如“砰”“哐当”“……”）：归为 __NARRATOR__。
 5. 书面非人声文本（信件/日记/公告/短信等）：使用简洁自定义角色名（如 公告、短信），不要用 __SYSTEM__。
 6. 心理独白（标记为 :T）：归思考者本人，在 v2 条目第 4 位填 1；普通对白（:D）省略第 4 位。
-7. 必须零漏标、零重复：每个标记条目直接复用其 `p...` 和 `u...` 指纹输出为 `[pHash, uHash, speakerIdx]`（或含段型 1），绝不抄错或修改指纹。
+7. 灰色可疑广告/非正文（标记为 `[#N章.序|p...]`）：仅针对难分清是否属正文的片段给出三态裁决——正常剧情输出 `KEEP`（对应 `c` 中 `"K"`），整段广告/感言输出 `SKIP`（`"S"`），正文中夹杂局部广告输出 `DEL:待删连续子串`（多处用 `||` 分隔，对应 `["D", "..."]`）。
+8. 必须零漏标、零重复：每个标记条目直接复用其 `p...` 和 `u...` 指纹输出，绝不抄错或修改指纹。
 ```

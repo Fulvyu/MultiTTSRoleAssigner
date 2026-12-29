@@ -243,7 +243,9 @@ data class AppBackupPayload(
     val books: List<BackupBookEntry> = emptyList(),
     val blacklistWords: List<String> = emptyList(),
     val correctionSamples: List<BackupCorrectionEntry> = emptyList(),
-    val proxyVoicePrefs: BackupProxyVoicePrefs = BackupProxyVoicePrefs()
+    val proxyVoicePrefs: BackupProxyVoicePrefs = BackupProxyVoicePrefs(),
+    val adCustomRules: List<com.multitts.assigner.proxy.rules.CustomAdFilterRule> = emptyList(),
+    val adWhitelist: List<com.multitts.assigner.proxy.rules.AdWhitelistEntry> = emptyList()
 )
 
 data class BackupImportSummary(
@@ -342,7 +344,8 @@ object AppBackupManager {
     suspend fun exportBackupJson(
         db: AppDatabase,
         onlineStore: OnlineEngineConfigStore,
-        proxySettingsStore: ProxySettingsStore
+        proxySettingsStore: ProxySettingsStore,
+        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null
     ): String = withContext(Dispatchers.IO) {
         val voices = db.voiceDao().getAll().map { BackupVoiceEntry.fromEntity(it) }
         val engines = db.voiceDao().getEngines().map {
@@ -412,7 +415,9 @@ object AppBackupManager {
             books = books,
             blacklistWords = blacklist,
             correctionSamples = corrections,
-            proxyVoicePrefs = voicePrefs
+            proxyVoicePrefs = voicePrefs,
+            adCustomRules = adFilterRepository?.currentCustomRules().orEmpty(),
+            adWhitelist = adFilterRepository?.currentWhitelist().orEmpty()
         )
         prettyJson.encodeToString(payload)
     }
@@ -424,7 +429,8 @@ object AppBackupManager {
         proxySettingsStore: ProxySettingsStore,
         rawJson: String,
         installedVoiceIdsOverride: Set<String>? = null,
-        legadoBookshelfFetcher: (suspend () -> List<com.multitts.assigner.data.model.LegadoBookInfo>)? = null
+        legadoBookshelfFetcher: (suspend () -> List<com.multitts.assigner.data.model.LegadoBookInfo>)? = null,
+        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null
     ): BackupImportSummary = withContext(Dispatchers.IO) {
         if (rawJson.length > MAX_BACKUP_JSON_CHARS) {
             throw IllegalArgumentException("备份文件体积过大，拒绝导入")
@@ -676,6 +682,13 @@ object AppBackupManager {
                 narratorFollowsMultiTtsDefault = prefs.narratorFollowsMultiTtsDefault,
                 activeBookId = restoredActiveBook?.id ?: cur.activeBookId,
                 activeBookTitle = restoredActiveBook?.title ?: prefs.activeBookTitle.ifBlank { cur.activeBookTitle }
+            )
+        }
+
+        if (adFilterRepository != null && (payload.adCustomRules.isNotEmpty() || payload.adWhitelist.isNotEmpty())) {
+            adFilterRepository.replaceAllFromBackup(
+                rules = payload.adCustomRules,
+                whitelistEntries = payload.adWhitelist
             )
         }
 

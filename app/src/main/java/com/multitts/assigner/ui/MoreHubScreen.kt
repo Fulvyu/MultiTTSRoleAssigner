@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
@@ -97,6 +98,7 @@ fun MoreHubScreen(
     onOpenDecisions: () -> Unit,
     onOpenSandbox: () -> Unit,
     onOpenTextRules: () -> Unit,
+    onOpenAdFilter: () -> Unit = {},
     onOpenSoundRules: () -> Unit,
     onOpenSoundEffects: () -> Unit,
     onOpenLocalLlm: () -> Unit,
@@ -116,6 +118,9 @@ fun MoreHubScreen(
     val soundTriggerRules by viewModel.soundTriggerRules.collectAsState()
     val userSoundEffects by viewModel.userSoundEffects.collectAsState()
     val packAudioAssets by viewModel.packAudioAssets.collectAsState()
+    val adCustomRules by viewModel.adCustomRules.collectAsState()
+    val adWhitelist by viewModel.adWhitelist.collectAsState()
+    val adRecentLogs by viewModel.adRecentLogs.collectAsState()
     val blacklist by viewModel.blacklistWords.collectAsState()
     var showBlacklistDialog by remember { mutableStateOf(false) }
     var showClearVoicesDialog by remember { mutableStateOf(false) }
@@ -175,6 +180,19 @@ fun MoreHubScreen(
         val totalSoundEffects = userSoundEffects.size + packAudioAssets.size
 
         BentoCard(contentPadding = PaddingValues(0.dp)) {
+            BentoMenuItemRow(
+                icon = Icons.Default.FilterAlt,
+                iconTint = palette.accent,
+                iconBg = palette.accentSoft,
+                title = "广告与非正文过滤",
+                subtitle = if (!settings.enableAdAndNoiseFilter) {
+                    "已关闭 · 支持跳过盗版网址、作者求票与标题感谢后缀"
+                } else {
+                    "已开启 · 自定义 ${adCustomRules.size} · 白名单 ${adWhitelist.size} · 最近拦截 ${adRecentLogs.size} 条"
+                },
+                onClick = onOpenAdFilter
+            )
+            HorizontalDivider(color = palette.border, thickness = 0.8.dp)
             BentoMenuItemRow(
                 icon = Icons.Default.RecordVoiceOver,
                 iconTint = palette.accent,

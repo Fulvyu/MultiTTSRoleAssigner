@@ -60,11 +60,12 @@ class ProxyTtsService : TextToSpeechService() {
         SmartProxyForegroundService.notifyLiveTtsActivity(app)
 
         val preloadedWav = app.chapterAudioPreloader.lookupCachedWav(resolvedBook, text, settings)
+        var skippedCompletely = false
         val mergedWav = if (preloadedWav != null && preloadedWav.size > 44) {
             app.chapterAudioPreloader.onParagraphServed(resolvedBook, text, settings)
             runCatching {
                 runBlocking {
-                    app.coordinator.attributeParagraph(
+                    app.coordinator.attributeParagraphDetailed(
                         bookName = rawBook,
                         paragraph = text,
                         settings = settings,
@@ -78,26 +79,37 @@ class ProxyTtsService : TextToSpeechService() {
             app.chapterAudioPreloader.onLiveRequestStart()
             try {
                 runBlocking {
-                    val decisions = app.coordinator.attributeParagraph(
+                    val detailed = app.coordinator.attributeParagraphDetailed(
                         bookName = rawBook,
                         paragraph = text,
                         settings = settings,
                         recordToLiveLog = true
                     )
-                    app.downstreamClient.synthesizeDecisionsWav(
-                        decisions = decisions,
-                        bookKey = resolvedBook,
-                        speed = normalizedSpeed,
-                        settings = settings,
-                        roleRegistry = app.coordinator.roleRegistry,
-                        diagnostics = app.diagnostics,
-                        originalParagraph = text
-                    ).wavBytes
+                    if (detailed.skippedByFilter) {
+                        skippedCompletely = true
+                        ByteArray(0)
+                    } else {
+                        app.downstreamClient.synthesizeDecisionsWav(
+                            decisions = detailed.decisions,
+                            bookKey = resolvedBook,
+                            speed = normalizedSpeed,
+                            settings = settings,
+                            roleRegistry = app.coordinator.roleRegistry,
+                            diagnostics = app.diagnostics,
+                            originalParagraph = detailed.filteredParagraph
+                        ).wavBytes
+                    }
                 }
             } finally {
                 app.chapterAudioPreloader.onLiveRequestEnd()
                 app.chapterAudioPreloader.onParagraphServed(resolvedBook, text, settings)
             }
+        }
+
+        if (skippedCompletely) {
+            callback.start(24000, AudioFormat.ENCODING_PCM_16BIT, 1)
+            callback.done()
+            return
         }
 
         val pcm = WavAudioUtils.parseWavOrNull(mergedWav)

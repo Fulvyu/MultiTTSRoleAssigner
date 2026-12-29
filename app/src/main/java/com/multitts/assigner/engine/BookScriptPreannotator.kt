@@ -20,6 +20,10 @@ import com.multitts.assigner.proxy.compat.SpecialRoles
 import com.multitts.assigner.proxy.inference.BatchDialogueQuery
 import com.multitts.assigner.proxy.inference.LocalLlmBackend
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
+import com.multitts.assigner.proxy.rules.AdAndNoiseFilterEngine
+import com.multitts.assigner.proxy.rules.AdFilterRepository
+import com.multitts.assigner.proxy.rules.NoiseAction
+import com.multitts.assigner.proxy.rules.ScriptCleanDirective
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -47,7 +51,8 @@ data class ScriptPreannotateSummary(
     val skippedChapters: Int,
     val annotatedEntriesCount: Int,
     val stoppedEarly: Boolean,
-    val backendLabel: String
+    val backendLabel: String,
+    val cleanDirectivesCount: Int = 0
 )
 
 private data class ChapterPendingSource(
@@ -58,6 +63,8 @@ private data class ChapterPendingSource(
 
 private data class StagedSegment(
     val paragraphIdx: Int,
+    val cleanParagraph: String,
+    val prevCleanParagraph: String,
     val utterance: String,
     val isThought: Boolean,
     val smSpeakerKey: String,
@@ -85,6 +92,7 @@ class BookScriptPreannotator(
     private val bookScriptStore: BookScriptStore,
     private val commonBigrams: Set<String> = emptySet(),
     private val learningEngine: CorrectionLearningEngine? = null,
+    private val adFilterRepository: AdFilterRepository? = null,
     private val bookGroupResolver: (String) -> String = { it }
 ) {
 
@@ -158,6 +166,7 @@ class BookScriptPreannotator(
                 var processedChapters = 0
                 var skippedChapters = 0
                 var totalEntriesWritten = 0
+                var totalCleanWritten = 0
                 var stoppedEarly = false
                 var consecutiveFetchFailures = 0
                 var consecutiveModelFailures = 0
@@ -261,14 +270,16 @@ class BookScriptPreannotator(
                         break
                     }
 
-                    if (chapterOutcome.entries.isNotEmpty()) {
+                    if (chapterOutcome.entries.isNotEmpty() || chapterOutcome.cleanDirectives.isNotEmpty()) {
                         bookScriptStore.mergeAndSave(
                             bookTitle = safeBook,
                             modelName = modelLabel,
                             newEntries = chapterOutcome.entries,
-                            overwriteExisting = options.overwriteExisting
+                            overwriteExisting = options.overwriteExisting,
+                            newCleanDirectives = chapterOutcome.cleanDirectives
                         )
                         totalEntriesWritten += chapterOutcome.entries.size
+                        totalCleanWritten += chapterOutcome.cleanDirectives.size
                     }
                     processedChapters++
                 }
@@ -277,7 +288,8 @@ class BookScriptPreannotator(
                     ScanProgress(
                         stage = if (stoppedEarly) "已停止并保存已完成章节" else "全书剧本预标注完成",
                         progress = 1f,
-                        detail = "处理 $processedChapters 章，跳过 $skippedChapters 章，新增/更新 $totalEntriesWritten 条台词归属",
+                        detail = "处理 $processedChapters 章，跳过 $skippedChapters 章，新增/更新 $totalEntriesWritten 条台词归属" +
+                            if (totalCleanWritten > 0) "、$totalCleanWritten 条可疑广告清洗" else "",
                         canStopEarly = false
                     )
                 )
@@ -289,7 +301,8 @@ class BookScriptPreannotator(
                         skippedChapters = skippedChapters,
                         annotatedEntriesCount = totalEntriesWritten,
                         stoppedEarly = stoppedEarly,
-                        backendLabel = modelLabel
+                        backendLabel = modelLabel,
+                        cleanDirectivesCount = totalCleanWritten
                     )
                 )
             } catch (t: Throwable) {
@@ -302,7 +315,15 @@ class BookScriptPreannotator(
 
     private data class ChapterAnnotateOutcome(
         val entries: List<BookScriptEntry>,
+        val cleanDirectives: Map<String, ScriptCleanDirective> = emptyMap(),
         val modelInterruptedReason: String? = null
+    )
+
+    private data class StagedSuspectNoise(
+        val paragraphIdx: Int,
+        val rawParagraph: String,
+        val rawParagraphHash: String,
+        val suspectReason: String
     )
 
     private data class PlannedLlmBatch(
@@ -325,14 +346,50 @@ class BookScriptPreannotator(
         onBatchProgress: (batchIdx: Int, totalBatches: Int) -> Unit
     ): ChapterAnnotateOutcome {
         val stagedSegments = ArrayList<StagedSegment>(paragraphs.size * 2)
+        val stagedSuspects = ArrayList<StagedSuspectNoise>()
         val rollingRawContext = ArrayDeque<String>(8)
         var lastDecidedSpeaker: String? = null
+        var lastCleanParagraph = ""
+        val customAdRules = adFilterRepository?.currentCustomRules().orEmpty()
+        val adWhitelist = adFilterRepository?.currentWhitelist().orEmpty()
 
-        // 第 1 遍：隔离状态机初筛整章段落，标识高置信显式句与需要 LLM 裁决的疑难句
+        // 第 1 遍：隔离状态机初筛整章段落，同时筛选灰色可疑广告片段（高置信广告直接跳过）
         for (pIdx in paragraphs.indices) {
             if (isCancelled()) break
-            val para = paragraphs[pIdx].trim()
-            if (para.isEmpty()) continue
+            val rawPara = paragraphs[pIdx].trim()
+            if (rawPara.isEmpty()) continue
+            val isBoundary = pIdx <= 1 || pIdx >= paragraphs.lastIndex - 2
+            val existingClean = bookScriptStore.lookupCleanDirective(safeBook, rawPara)
+            val noiseRes = AdAndNoiseFilterEngine.evaluateParagraph(
+                rawParagraph = rawPara,
+                settings = settings,
+                customRules = customAdRules,
+                whitelist = adWhitelist,
+                scriptDirective = existingClean,
+                isChapterBoundary = isBoundary
+            )
+            if (noiseRes.action == NoiseAction.SKIP || noiseRes.cleanedText.isBlank()) {
+                continue
+            }
+            if (existingClean == null &&
+                noiseRes.isSuspectForReview &&
+                settings.enableAdAndNoiseFilter &&
+                settings.enableLocalLlmNoiseReview
+            ) {
+                val rawPHash = BookScriptStore.paragraphFingerprint(rawPara)
+                if (rawPHash.isNotEmpty()) {
+                    stagedSuspects.add(
+                        StagedSuspectNoise(
+                            paragraphIdx = pIdx,
+                            rawParagraph = rawPara,
+                            rawParagraphHash = rawPHash,
+                            suspectReason = noiseRes.suspectReason
+                        )
+                    )
+                }
+            }
+            val para = noiseRes.cleanedText
+            val prevCleanPara = lastCleanParagraph
             val lookahead = paragraphs.getOrNull(pIdx + 1)
 
             val rawSegs = TextSegmenter.segmentParagraph(
@@ -343,7 +400,12 @@ class BookScriptPreannotator(
                 enableProsodyProtection = settings.enableProsodyProtection
             ).filter { it.type != SegmentType.SOUND_EFFECT }
                 .mapIndexed { i, seg -> seg.copy(indexInParagraph = i) }
-            if (rawSegs.isEmpty()) continue
+            if (rawSegs.isEmpty()) {
+                if (para.isNotBlank() && !com.multitts.assigner.proxy.attribution.AttributionCoordinator.isLikelyChapterHeading(para)) {
+                    lastCleanParagraph = para
+                }
+                continue
+            }
 
             val smResults = isolatedSm.processParagraph(
                 bookKey = safeBook,
@@ -378,6 +440,8 @@ class BookScriptPreannotator(
                 stagedSegments.add(
                     StagedSegment(
                         paragraphIdx = pIdx,
+                        cleanParagraph = para,
+                        prevCleanParagraph = prevCleanPara,
                         utterance = seg.text,
                         isThought = (seg.type == SegmentType.THOUGHT),
                         smSpeakerKey = resolvedKey,
@@ -395,11 +459,14 @@ class BookScriptPreannotator(
                 }
             }
 
+            if (para.isNotBlank() && !com.multitts.assigner.proxy.attribution.AttributionCoordinator.isLikelyChapterHeading(para)) {
+                lastCleanParagraph = para
+            }
             if (rollingRawContext.size >= 6) rollingRawContext.removeFirst()
             rollingRawContext.addLast(para.take(130))
         }
 
-        if (stagedSegments.isEmpty()) return ChapterAnnotateOutcome(emptyList())
+        if (stagedSegments.isEmpty() && stagedSuspects.isEmpty()) return ChapterAnnotateOutcome(emptyList())
 
         // 预先规划本章全部连续疑难对话批次，便于汇报精确章内进度
         val plannedBatches = ArrayList<PlannedLlmBatch>()
@@ -520,7 +587,33 @@ class BookScriptPreannotator(
             }
         }
 
-        // 汇总本章输出条目
+        // 第 2.5 遍：对本章筛选出的灰色可疑广告/非正文片段，交由端侧本地 LLM 给出三态裁决并记录至清洗表 c
+        val chapterCleanDirectives = LinkedHashMap<String, ScriptCleanDirective>()
+        for (suspect in stagedSuspects) {
+            coroutineContext.ensureActive()
+            if (isCancelled() || modelInterruptedReason != null || modelLifecycleManager.isModelPaused()) break
+            onHeartbeat()
+            val ctxBefore = ((suspect.paragraphIdx - 2).coerceAtLeast(0) until suspect.paragraphIdx)
+                .mapNotNull { paragraphs.getOrNull(it)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            val ctxAfter = ((suspect.paragraphIdx + 1)..minOf(paragraphs.lastIndex, suspect.paragraphIdx + 2))
+                .mapNotNull { paragraphs.getOrNull(it)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            val verdict = runCatching {
+                backend.judgeNoiseParagraph(
+                    paragraph = suspect.rawParagraph,
+                    suspectReason = suspect.suspectReason,
+                    contextBefore = ctxBefore,
+                    contextAfter = ctxAfter,
+                    allowBlockForLock = true,
+                    lowPriority = true,
+                    timeoutMs = 15_000L
+                )
+            }.getOrNull()
+            if (verdict != null) {
+                chapterCleanDirectives[suspect.rawParagraphHash] = verdict
+            }
+        }
+
+        // 汇总本章输出条目（独立短句自动附带前一段指纹 q...，彻底解决同章多“嗯/啊”撞车）
         val entries = stagedSegments.mapIndexed { idx, seg ->
             val override = resolvedOverrides[idx]
             val finalSpeaker = override?.first ?: seg.smSpeakerKey
@@ -534,6 +627,12 @@ class BookScriptPreannotator(
                 !seg.smIsAmbiguous -> seg.smConfidence.coerceIn(0.7, 1.0)
                 else -> seg.smConfidence.coerceIn(0.3, 0.75)
             }
+            val pHash = BookScriptStore.paragraphFingerprint(seg.cleanParagraph)
+            val uHash = BookScriptStore.utteranceFingerprint(seg.utterance)
+            val attachPrevHash = seg.prevCleanParagraph.isNotEmpty() && (
+                BookScriptStore.isSameCanonicalFingerprint(pHash, uHash) ||
+                    BookScriptStore.canonicalForFingerprint(seg.utterance).length < 6
+                )
             BookScriptEntry(
                 chapterIndex = chapterIndex,
                 utterance = seg.utterance,
@@ -541,14 +640,14 @@ class BookScriptPreannotator(
                 segmentType = if (seg.isThought) "THOUGHT" else "DIALOGUE",
                 confidence = confidence,
                 source = sourceTag,
-                paragraphHash = paragraphs.getOrNull(seg.paragraphIdx)?.let {
-                    BookScriptStore.paragraphFingerprint(it)
-                }.orEmpty(),
-                utteranceHash = BookScriptStore.utteranceFingerprint(seg.utterance)
+                paragraphHash = pHash,
+                utteranceHash = uHash,
+                prevParagraphHash = if (attachPrevHash) BookScriptStore.prevParagraphFingerprint(seg.prevCleanParagraph) else ""
             )
         }
         return ChapterAnnotateOutcome(
             entries = entries,
+            cleanDirectives = chapterCleanDirectives,
             modelInterruptedReason = modelInterruptedReason
         )
     }

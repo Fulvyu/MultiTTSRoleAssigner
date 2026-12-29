@@ -422,6 +422,16 @@ class MultiTtsDownstreamClient(
         if (isBackgroundPreload && activeLiveRequestCount > 0) {
             return SynthesizedBatchResult(ByteArray(0), 0, 0, 0, null)
         }
+        // 整段已被广告/非正文过滤器跳过或无可发声片段时，返回 30ms 极短静音 WAV，杜绝直通模式误读原始段落
+        if (decisions.isEmpty()) {
+            return SynthesizedBatchResult(
+                wavBytes = WavAudioUtils.buildSilentWav(24000, 30),
+                dialogueTotal = 0,
+                dialogueHits = 0,
+                soundEffectsTriggered = 0,
+                lastFallbackDetail = null
+            )
+        }
         val routePlan = inspectBatchRoutingPlan(decisions, settings, roleRegistry, originalParagraph)
 
         // 路径 A：全离线 <<角色名>> 整段直通（保留原文引号、不拆碎旁白，且 100% 触发原版 MultiTTS 角色与自带规则）

@@ -276,7 +276,8 @@ class ChapterAudioPreloader(
     private val downstream: MultiTtsDownstreamClient,
     private val settingsProvider: () -> ProxySettings,
     private val legadoConfigProvider: () -> LegadoConfig = { LegadoConfig() },
-    private val rulesVersionProvider: () -> Long = { 0L }
+    private val rulesVersionProvider: () -> Long = { 0L },
+    private val adFilterVersionProvider: () -> Long = { 0L }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val liveRequestsInFlight = AtomicInteger(0)
@@ -362,14 +363,23 @@ class ChapterAudioPreloader(
         emitStats(isPrebuilding = false, statusText = "缓存已清理")
     }
 
-    /** 0ms 查询已提前合成好的整段 WAV 音频（L1 热内存 -> L2 磁盘 + 模糊匹配） */
+    /** 0ms 查询已提前合成好的整段 WAV 音频（L1 热内存 -> L2 磁盘 + 模糊匹配；短对白自动绑定前文防跨角串音） */
     fun lookupCachedWav(bookKey: String, paragraph: String, settings: ProxySettings): ByteArray? {
         val targetChapters = settings.preloadChapterCount.coerceIn(0, 5)
         if (targetChapters <= 0) return null
         val norm = normalizeForAudioKey(paragraph)
         if (norm.length < 2) return null
         val sig = buildTuningSignature(settings)
-        val exactKey = buildAudioKey(bookKey, norm, sig)
+        val exactKey = if (isContextSensitiveShortParagraph(paragraph, norm)) {
+            val prevPara = coordinator.getLastFullSpeechParagraph(bookKey)
+            val prevNorm = prevPara?.let { normalizeForAudioKey(it) }.orEmpty()
+            if (prevNorm.length < 4) {
+                return null
+            }
+            buildContextAudioKey(bookKey, norm, sig, prevPara!!)
+        } else {
+            buildAudioKey(bookKey, norm, sig)
+        }
         val wav = wavCache.lookup(exactKey, bookKey.trim(), norm, sig)
         if (wav != null) {
             hitCounter.incrementAndGet()
@@ -539,8 +549,9 @@ class ChapterAudioPreloader(
 
             val curList = activeChapterParagraphs
             val extraCount = (preloadCount - 1).coerceAtLeast(0)
-            val upcomingFlat = if (extraCount > 0) {
-                upcomingChapters.take(extraCount).flatMap { it.second }
+            val activeUpcoming = if (extraCount > 0) upcomingChapters.take(extraCount) else emptyList()
+            val upcomingFlat = if (activeUpcoming.isNotEmpty()) {
+                activeUpcoming.flatMap { it.second }
             } else {
                 emptyList()
             }
@@ -552,20 +563,48 @@ class ChapterAudioPreloader(
                 break
             }
 
-            val para = if (synthIdx < curList.size) curList[synthIdx] else upcomingFlat[synthIdx - curList.size]
+            val currentParaIdx = synthIdx
+            val para = if (currentParaIdx < curList.size) curList[currentParaIdx] else upcomingFlat[currentParaIdx - curList.size]
             val lookahead = when {
-                synthIdx + 1 < curList.size -> curList[synthIdx + 1]
-                synthIdx + 1 < totalAvailable -> upcomingFlat[synthIdx + 1 - curList.size]
+                currentParaIdx + 1 < curList.size -> curList[currentParaIdx + 1]
+                currentParaIdx + 1 < totalAvailable -> upcomingFlat[currentParaIdx + 1 - curList.size]
                 else -> null
+            }
+            // 计算同章前一段（用于短对白 WAV 缓存上下文隔离），跨越章节边界时同步重置预读协调器的剧本章节锚点
+            var prevParaInSameChapter: String? = null
+            var crossedIntoNewChapter = false
+            if (currentParaIdx < curList.size) {
+                if (currentParaIdx > 0) prevParaInSameChapter = curList[currentParaIdx - 1]
+            } else {
+                var offset = currentParaIdx - curList.size
+                for ((_, chParas) in activeUpcoming) {
+                    if (offset < chParas.size) {
+                        if (offset == 0) {
+                            crossedIntoNewChapter = true
+                        } else {
+                            prevParaInSameChapter = chParas[offset - 1]
+                        }
+                        break
+                    }
+                    offset -= chParas.size
+                }
+            }
+            if (crossedIntoNewChapter) {
+                preloadCoordinator.resetScriptChapterAnchor(bookKey)
             }
             synthIdx++
 
             val norm = normalizeForAudioKey(para)
-            if (norm.length < 2) continue
-
             val sig = buildTuningSignature(curSettings)
-            val key = buildAudioKey(bookKey, norm, sig)
-            if (wavCache.containsKey(key)) continue
+            val isShortSensitive = isContextSensitiveShortParagraph(para, norm)
+            val prevNorm = prevParaInSameChapter?.let { normalizeForAudioKey(it) }.orEmpty()
+            val cacheKey: String? = when {
+                norm.length < 2 -> null
+                isShortSensitive && prevNorm.length >= 4 -> buildContextAudioKey(bookKey, norm, sig, prevParaInSameChapter!!)
+                isShortSensitive -> null
+                else -> buildAudioKey(bookKey, norm, sig)
+            }
+            if (cacheKey != null && wavCache.containsKey(cacheKey)) continue
 
             // 严格让步：实时请求正在飞、或刚结束不足 220ms，主动让路防止与下一句撞车
             while (liveRequestsInFlight.get() > 0 ||
@@ -576,17 +615,28 @@ class ChapterAudioPreloader(
                 if (cacheEpoch.get() != startEpoch || activeBookKey != bookKey) return
             }
 
-            // 在隔离的状态机协调器上运行归属判定（0ms 消费剧本表 / 滑动预读缓存）
-            val decisions = runCatching {
-                preloadCoordinator.attributeParagraph(
+            // 在隔离的状态机协调器上运行广告过滤与归属判定（0ms 消费剧本表 / 滑动预读缓存；短句也推进状态机保持上下文连贯）
+            val detailed = runCatching {
+                preloadCoordinator.attributeParagraphDetailed(
                     bookName = bookKey,
                     paragraph = para,
                     settings = curSettings,
                     lookaheadParagraph = lookahead,
-                    recordToLiveLog = false
+                    recordToLiveLog = false,
+                    isBackgroundPreload = true
                 )
-            }.getOrNull().orEmpty()
-            if (decisions.isEmpty()) continue
+            }.getOrNull() ?: continue
+
+            if (cacheKey == null) continue
+
+            if (detailed.skippedByFilter) {
+                val silentSkipWav = WavAudioUtils.buildSilentWav(24000, 30)
+                if (liveRequestsInFlight.get() == 0 && cacheEpoch.get() == startEpoch) {
+                    wavCache.put(cacheKey, bookKey.trim(), norm, sig, silentSkipWav, preloadCount)
+                }
+                continue
+            }
+            if (detailed.decisions.isEmpty()) continue
 
             while (liveRequestsInFlight.get() > 0 ||
                 (System.currentTimeMillis() - downstream.lastLiveRequestEndedAtMs) < LIVE_GRACE_DELAY_MS
@@ -598,20 +648,20 @@ class ChapterAudioPreloader(
 
             val synthResult = runCatching {
                 downstream.synthesizeDecisionsWav(
-                    decisions = decisions,
+                    decisions = detailed.decisions,
                     bookKey = bookKey,
                     speed = 50,
                     settings = curSettings,
                     roleRegistry = preloadCoordinator.roleRegistry,
                     diagnostics = null,
-                    originalParagraph = para,
+                    originalParagraph = detailed.filteredParagraph,
                     isBackgroundPreload = true
                 )
             }.getOrNull()
 
             val wav = synthResult?.wavBytes
             if (wav != null && wav.size > 44 && liveRequestsInFlight.get() == 0 && cacheEpoch.get() == startEpoch) {
-                wavCache.put(key, bookKey.trim(), norm, sig, wav, preloadCount)
+                wavCache.put(cacheKey, bookKey.trim(), norm, sig, wav, preloadCount)
                 emitStats(isPrebuilding = true, statusText = "后台预读中 ($activeChapterTitle)")
             } else if (liveRequestsInFlight.get() > 0) {
                 // 被实时请求抢占打断的段落，回退索引待空闲后再补算
@@ -921,11 +971,14 @@ class ChapterAudioPreloader(
         val gPit = (settings.globalVoicePitch * 100).toInt()
         val gVol = (settings.globalVoiceVolume * 100).toInt()
         val ruleVer = rulesVersionProvider()
+        val adVer = adFilterVersionProvider()
         val splitTh = if (settings.enableLongSentenceProsodyProtection) settings.longSentenceSplitThreshold else 0
+        val adSig = "${settings.enableAdAndNoiseFilter}_${settings.enableAdUrlFilter}_${settings.enableAuthorNoteFilter}_" +
+            "${settings.enableChapterTitleSuffixFilter}_${settings.enableLocalLlmNoiseReview}_$adVer"
         return "${cacheEpoch.get()}_${gSpd}_${gPit}_${gVol}_${settings.inferenceMode.ordinal}_${settings.downstreamMode.ordinal}_" +
             "${settings.enableSoundEffects}_${settings.pauseBetweenRolesMs}_" +
             "${settings.enableReadingRules}_${settings.enableDatetimeRules}_${settings.enablePolyphoneRules}_${settings.allowLatinPinyinRules}_" +
-            "${settings.enableProsodyProtection}_${splitTh}_$ruleVer"
+            "${settings.enableProsodyProtection}_${splitTh}_${ruleVer}_$adSig"
     }
 
     companion object {
@@ -940,6 +993,32 @@ class ChapterAudioPreloader(
 
         internal fun buildAudioKey(bookKey: String, normalizedText: String, tuningSig: String): String {
             return "${bookKey.trim()}|$tuningSig|${normalizedText.take(80)}"
+        }
+
+        /** 判断是否为缺乏旁白锚点的短句（如“嗯。”“好吧。”“走吧。”“什么？”），防止跨角色复用缓存音色 */
+        internal fun isContextSensitiveShortParagraph(rawParagraph: String, normalizedText: String): Boolean {
+            if (normalizedText.length < 2) return true
+            if (normalizedText.length <= 3) return true
+            if (normalizedText.length <= 5) {
+                val trimmed = rawParagraph.trim()
+                if (trimmed.startsWith("“") || trimmed.startsWith("\"") ||
+                    trimmed.startsWith("「") || trimmed.startsWith("『") || trimmed.startsWith("‘")
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /** 短句 WAV 缓存键拼接前一段上下文指纹，兼顾 0ms 预读命中与跨角色零串音 */
+        internal fun buildContextAudioKey(
+            bookKey: String,
+            normalizedText: String,
+            tuningSig: String,
+            prevParagraph: String
+        ): String {
+            val prevFp = com.multitts.assigner.proxy.attribution.BookScriptStore.prevParagraphFingerprint(prevParagraph)
+            return "${bookKey.trim()}|$tuningSig|ctx:$prevFp|${normalizedText.take(80)}"
         }
     }
 }

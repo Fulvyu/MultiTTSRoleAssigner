@@ -10,6 +10,13 @@ import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.SpecialRoles
 import com.multitts.assigner.proxy.compat.UtteranceSegment
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
+import com.multitts.assigner.proxy.rules.AdAndNoiseFilterEngine
+import com.multitts.assigner.proxy.rules.AdFilterRepository
+import com.multitts.assigner.proxy.rules.NoiseAction
+import com.multitts.assigner.proxy.rules.NoiseCategory
+import com.multitts.assigner.proxy.rules.NoiseConfidence
+import com.multitts.assigner.proxy.rules.NoiseFilterResult
+import com.multitts.assigner.proxy.rules.ScriptCleanDirective
 import com.multitts.assigner.proxy.rules.SoundAndRuleEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,9 +26,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * 单段归属完整结果：除最终发声切分列表外，还透出经过广告/标题后缀过滤后的安全正文与跳过状态，
+ * 避免 `MULTITTS_MARKUP_PASSTHROUGH` 整段直通时误把未清洗原段送去发声。
+ */
+data class ParagraphAttributionResult(
+    val decisions: List<AttributionDecision>,
+    val filteredParagraph: String,
+    val noiseResult: NoiseFilterResult
+) {
+    val skippedByFilter: Boolean
+        get() = noiseResult.action == NoiseAction.SKIP || filteredParagraph.isBlank()
+}
+
+/**
  * 归属协调核心（AttributionCoordinator）：
  *   1. 支持通过 bookGroupResolver 将阅读传入的书名智能匹配到书库书籍（未匹配或系统 TTS 自动兜底当前听书）；
- *   2. 编排 TextSegmenter -> 状态机(协同轻量 ONNX NER) -> 门控增强小 LLM (超限降级)；
+ *   2. 编排 广告/非正文过滤 -> TextSegmenter -> 状态机(协同轻量 ONNX NER) -> 门控增强小 LLM (超限降级)；
  *   3. 将裁决结果通过 RoleRegistry 映射为实际可发声的 MultiTTS speakerCode；
  *   4. 实时写入最近 50 句环形日志流，供 App 查看推理依据、现场纠错或试测台双档对比。
  */
@@ -34,6 +54,7 @@ class AttributionCoordinator(
     var chapterPreloader: ChapterDialoguePreloader? = null,
     var learningEngine: CorrectionLearningEngine? = null,
     var bookScriptStore: BookScriptStore? = null,
+    var adFilterRepository: AdFilterRepository? = null,
     var onDecisionLogged: ((AttributionLogItem) -> Unit)? = null
 ) {
     private data class ParagraphContextRecord(
@@ -41,6 +62,13 @@ class AttributionCoordinator(
         val endOffset: Long,
         val speakers: Set<String>,
         val voiceIds: Set<String>
+    )
+
+    private data class ScriptChapterAnchorState(
+        val chapterIndex: Int,
+        val anchoredAtMs: Long,
+        val paragraphsSinceAnchor: Int = 0,
+        val consumedCollisionCounts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
     )
 
     private val logIdGen = AtomicLong(1L)
@@ -52,9 +80,94 @@ class AttributionCoordinator(
     private val bookOffsets = ConcurrentHashMap<String, Long>()
     private val bookContextStream = ConcurrentHashMap<String, ArrayDeque<ParagraphContextRecord>>()
     private val recentRawParagraphs = ConcurrentHashMap<String, ArrayDeque<String>>()
+    /** 每本书上一条完整有效正文段落（不截断，供剧本 L0 前文指纹 `q...` 与短句 WAV 缓存精准对齐） */
+    private val lastFullSpeechParagraph = ConcurrentHashMap<String, String>()
+    /** 每本书基于全书唯一剧本条目自动锚定的当前剧本章号（0ms 自校准，不依赖 0/1-based 外部章号对齐） */
+    private val bookScriptAnchors = ConcurrentHashMap<String, ScriptChapterAnchorState>()
+    private val localLlmNoiseCache = ConcurrentHashMap<String, ScriptCleanDirective>()
     private val maxRetainedStreamChars = 30_000L
 
-    /** 创建状态机完全隔离的预读专用协调器，共享角色库、预读与纠错记忆，绝不污染实时对话状态机。 */
+    /** 清空实时端侧模型灰色句复核缓存（用户修改广告规则或白名单时调用） */
+    fun clearLocalLlmNoiseCache() {
+        localLlmNoiseCache.clear()
+    }
+
+    /** 获取当前书籍自动锚定的离线剧本章号（过期或未锚定返回 null） */
+    fun getAnchoredScriptChapter(bookName: String): Int? {
+        val safeBook = resolveSafeBookKey(bookName)
+        return getValidScriptAnchor(safeBook)?.chapterIndex
+    }
+
+    /** 获取当前书籍上一条完整有效正文段落（用于前文指纹与短句音频缓存隔离） */
+    fun getLastFullSpeechParagraph(bookName: String): String? {
+        val safeBook = resolveSafeBookKey(bookName)
+        return lastFullSpeechParagraph[safeBook]
+    }
+
+    /** 重置指定书籍的剧本章节锚点与前文段落（切章/预读换章时调用） */
+    fun resetScriptChapterAnchor(bookName: String) {
+        val safeBook = resolveSafeBookKey(bookName)
+        bookScriptAnchors.remove(safeBook)
+        lastFullSpeechParagraph.remove(safeBook)
+    }
+
+    private fun resolveSafeBookKey(bookName: String): String {
+        val resolvedBook = bookGroupResolver?.invoke(bookName) ?: bookName
+        return resolvedBook.trim().ifEmpty { "默认小说" }
+    }
+
+    private fun getValidScriptAnchor(safeBook: String, nowMs: Long = System.currentTimeMillis()): ScriptChapterAnchorState? {
+        val state = bookScriptAnchors[safeBook] ?: return null
+        val expiredByTime = (nowMs - state.anchoredAtMs) > SCRIPT_ANCHOR_TTL_MS
+        val expiredByDistance = state.paragraphsSinceAnchor > SCRIPT_ANCHOR_MAX_PARAGRAPHS
+        if (expiredByTime || expiredByDistance) {
+            bookScriptAnchors.remove(safeBook, state)
+            return null
+        }
+        return state
+    }
+
+    private fun advanceOrResetScriptAnchor(safeBook: String, cleanParagraph: String) {
+        if (isLikelyChapterHeading(cleanParagraph)) {
+            bookScriptAnchors.remove(safeBook)
+            lastFullSpeechParagraph.remove(safeBook)
+            return
+        }
+        val state = getValidScriptAnchor(safeBook) ?: return
+        val next = state.copy(paragraphsSinceAnchor = state.paragraphsSinceAnchor + 1)
+        if (next.paragraphsSinceAnchor > SCRIPT_ANCHOR_MAX_PARAGRAPHS) {
+            bookScriptAnchors.remove(safeBook, state)
+        } else {
+            bookScriptAnchors[safeBook] = next
+        }
+    }
+
+    private fun recordScriptHitAnchor(safeBook: String, hit: BookScriptHit) {
+        val nowMs = System.currentTimeMillis()
+        if (hit.isReliableChapterAnchor && hit.chapterIndex >= 0) {
+            val prev = bookScriptAnchors[safeBook]
+            if (prev != null && prev.chapterIndex == hit.chapterIndex) {
+                bookScriptAnchors[safeBook] = prev.copy(
+                    anchoredAtMs = nowMs,
+                    paragraphsSinceAnchor = 0
+                )
+            } else {
+                bookScriptAnchors[safeBook] = ScriptChapterAnchorState(
+                    chapterIndex = hit.chapterIndex,
+                    anchoredAtMs = nowMs,
+                    paragraphsSinceAnchor = 0
+                )
+            }
+        }
+        if (hit.collisionKey.isNotEmpty()) {
+            val cur = bookScriptAnchors[safeBook]
+            if (cur != null && cur.chapterIndex == hit.chapterIndex) {
+                cur.consumedCollisionCounts.compute(hit.collisionKey) { _, old -> (old ?: 0) + 1 }
+            }
+        }
+    }
+
+    /** 创建状态机完全隔离的预读专用协调器，共享角色库、预读、广告规则与纠错记忆，绝不污染实时对话状态机。 */
     fun createIsolatedPreloadCoordinator(): AttributionCoordinator {
         val isolatedSm = DialogueStateMachine(stateMachine.modelData, roleRegistry).apply {
             commonBigrams = stateMachine.commonBigrams
@@ -69,14 +182,13 @@ class AttributionCoordinator(
             chapterPreloader = chapterPreloader,
             learningEngine = learningEngine,
             bookScriptStore = bookScriptStore,
+            adFilterRepository = adFilterRepository,
             onDecisionLogged = null
         )
     }
 
     /**
-     * 对单段文本执行完整切分 + 归属推理 + 音色分配。
-     * @param recordToLiveLog 试测台试跑可传 false，避免污染真实听书实时日志
-     * @param skipNeuralInference 音频缓存命中后仅需更新日志与上下文时传 true，跳过 ONNX/LLM
+     * 对单段文本执行完整切分 + 归属推理 + 音色分配（兼容旧签名）。
      */
     suspend fun attributeParagraph(
         bookName: String,
@@ -86,11 +198,95 @@ class AttributionCoordinator(
         recordToLiveLog: Boolean = true,
         skipNeuralInference: Boolean = false
     ): List<AttributionDecision> {
+        return attributeParagraphDetailed(
+            bookName = bookName,
+            paragraph = paragraph,
+            settings = settings,
+            lookaheadParagraph = lookaheadParagraph,
+            recordToLiveLog = recordToLiveLog,
+            skipNeuralInference = skipNeuralInference
+        ).decisions
+    }
+
+    /**
+     * 对单段文本执行广告/非正文过滤 + 切分 + 归属推理 + 音色分配，并返回过滤后的正文与跳过状态。
+     * @param recordToLiveLog 试测台试跑可传 false，避免污染真实听书实时日志
+     * @param skipNeuralInference 音频缓存命中后仅需更新日志与上下文时传 true，跳过 ONNX/LLM
+     * @param isBackgroundPreload 后台音频预读路径为 true，允许灰色可疑句低优先级调用本地 LLM 复核
+     */
+    suspend fun attributeParagraphDetailed(
+        bookName: String,
+        paragraph: String,
+        settings: ProxySettings,
+        lookaheadParagraph: String? = null,
+        recordToLiveLog: Boolean = true,
+        skipNeuralInference: Boolean = false,
+        isBackgroundPreload: Boolean = false
+    ): ParagraphAttributionResult {
         val resolvedBook = bookGroupResolver?.invoke(bookName) ?: bookName
         val safeBook = resolvedBook.trim().ifEmpty { "默认小说" }
 
-        val workingParagraph = soundAndRuleEngine?.preprocessParagraphForSoundEffects(paragraph, settings)?.text
-            ?: paragraph
+        // 第一关：预标注清洗表 `c` -> 白名单 -> 自定义屏蔽 -> 高置信广告/作者话术/标题后缀规则
+        val scriptDirective = bookScriptStore?.lookupCleanDirective(safeBook, paragraph)
+        var noiseResult = AdAndNoiseFilterEngine.evaluateParagraph(
+            rawParagraph = paragraph,
+            settings = settings,
+            customRules = adFilterRepository?.currentCustomRules().orEmpty(),
+            whitelist = adFilterRepository?.currentWhitelist().orEmpty(),
+            scriptDirective = scriptDirective
+        )
+
+        // 第二关：未命中预标注的灰色可疑句，仅在检测到本机已安装本地 GGUF 模型且未暂停时才顺带复核；未装模型直接 0ms 跳过
+        if (scriptDirective == null &&
+            noiseResult.isSuspectForReview &&
+            settings.enableAdAndNoiseFilter &&
+            settings.enableLocalLlmNoiseReview &&
+            !skipNeuralInference &&
+            !modelLifecycleManager.isModelPaused() &&
+            modelLifecycleManager.hasInstalledLocalLlm(settings) &&
+            (settings.inferenceMode == InferenceMode.SMART_HYBRID ||
+                settings.inferenceMode == InferenceMode.ENHANCED_LOCAL_LLM)
+        ) {
+            val llmDirective = reviewSuspectNoiseWithLocalLlm(
+                bookKey = safeBook,
+                paragraph = noiseResult.cleanedText.ifBlank { paragraph },
+                suspectReason = noiseResult.suspectReason,
+                lookaheadParagraph = lookaheadParagraph,
+                settings = settings,
+                isBackgroundPreload = isBackgroundPreload
+            )
+            if (llmDirective != null) {
+                val baseText = noiseResult.cleanedText.ifBlank { paragraph }.trim()
+                noiseResult = AdAndNoiseFilterEngine.applyScriptDirective(
+                    rawParagraph = paragraph,
+                    trimmedRaw = baseText,
+                    directive = llmDirective
+                )
+            }
+        }
+
+        if (recordToLiveLog && noiseResult.action != NoiseAction.KEEP) {
+            val srcTag = when (noiseResult.category) {
+                NoiseCategory.SCRIPT_DIRECTIVE -> "预标注剧本"
+                NoiseCategory.LOCAL_LLM -> "本地模型复核"
+                NoiseCategory.CUSTOM_BLOCK -> "自定义规则"
+                else -> "内置规则"
+            }
+            adFilterRepository?.recordFilterLog(safeBook, noiseResult, srcTag)
+        }
+
+        val filteredParagraph = noiseResult.cleanedText
+        if (noiseResult.action == NoiseAction.SKIP || filteredParagraph.isBlank()) {
+            // 整段广告/作者感言跳过：绝不进入状态机，完整保留前文说话人连贯性
+            return ParagraphAttributionResult(
+                decisions = emptyList(),
+                filteredParagraph = "",
+                noiseResult = noiseResult
+            )
+        }
+
+        val workingParagraph = soundAndRuleEngine?.preprocessParagraphForSoundEffects(filteredParagraph, settings)?.text
+            ?: filteredParagraph
 
         val rawSegments = TextSegmenter.segmentParagraph(
             paragraph = workingParagraph,
@@ -99,7 +295,13 @@ class AttributionCoordinator(
             enableNestedQuoteIsolation = settings.enableNestedQuoteIsolation,
             enableProsodyProtection = settings.enableProsodyProtection
         )
-        if (rawSegments.isEmpty()) return emptyList()
+        if (rawSegments.isEmpty()) {
+            return ParagraphAttributionResult(
+                decisions = emptyList(),
+                filteredParagraph = filteredParagraph,
+                noiseResult = noiseResult
+            )
+        }
 
         // 限制单段最大音效数量（0 表示不限）并分离音效与人声片段，确保状态机绝不被音效标签干扰
         val filteredSegments = ArrayList<UtteranceSegment>(rawSegments.size)
@@ -119,7 +321,13 @@ class AttributionCoordinator(
                 speechSegments.add(seg.copy(indexInParagraph = speechSegments.size))
             }
         }
-        if (filteredSegments.isEmpty()) return emptyList()
+        if (filteredSegments.isEmpty()) {
+            return ParagraphAttributionResult(
+                decisions = emptyList(),
+                filteredParagraph = filteredParagraph,
+                noiseResult = noiseResult
+            )
+        }
 
         // 引擎加载管理：
         //   - LIGHT_ONNX：使用网文专精 ONNX NER + 轻量双向 ONNX 对白归属（释放 LLM）
@@ -144,6 +352,9 @@ class AttributionCoordinator(
 
         val t0 = System.currentTimeMillis()
         val cleanSpeechParagraph = workingParagraph.replace(Regex("""\([^()\r\n]{1,22}(?:音效|单元)\)"""), "")
+        val prevFullParagraph = lastFullSpeechParagraph[safeBook]
+        val isHeadingPara = isLikelyChapterHeading(cleanSpeechParagraph)
+        advanceOrResetScriptAnchor(safeBook, cleanSpeechParagraph)
         val paraStartOffset = if (recordToLiveLog) {
             synchronized(bookContextStream) {
                 val cur = bookOffsets[safeBook] ?: 0L
@@ -215,12 +426,30 @@ class AttributionCoordinator(
                 learningEngine?.lookupExactCorrection(safeBook, smRes.segment.text)
             } else null
 
-            // 0.5 检查离线全书剧本预标注缓存（传入所在段落激活 L1 段落+台词双指纹零串角 0ms 秒命中）
+            // 0.5 检查离线全书剧本预标注缓存：
+            //   - 同时传入当前自锚定章号、完整前一段文本（L0 三指纹）及 L1 显式说话人护盾；
+            //   - 多说话人碰撞短句（如独立成段“嗯。”）仅在精确同章唯一时命中，否则安全回退状态机/ONNX/小LLM。
+            val isExplicitHighConf = smRes.segment.type == SegmentType.DIALOGUE &&
+                !smRes.isAmbiguous &&
+                smRes.confidence >= 0.90 &&
+                smRes.speakerKey != SpecialRoles.PASSERBY_KEY &&
+                !smRes.speakerKey.startsWith("__UNKNOWN") &&
+                (
+                    smRes.reason.startsWith("L1前置显式说话人") ||
+                        smRes.reason.startsWith("L1后置显式说话人") ||
+                        smRes.reason.startsWith("相邻双引号同组继承")
+                    )
+            val activeAnchor = getValidScriptAnchor(safeBook)
             val scriptHit = if (exactLearnedSpeaker == null && isDialogueOrThought) {
                 bookScriptStore?.lookup(
                     bookTitle = safeBook,
                     utteranceText = smRes.segment.text,
-                    paragraphText = cleanSpeechParagraph
+                    chapterIndexHint = activeAnchor?.chapterIndex,
+                    paragraphText = cleanSpeechParagraph,
+                    fallbackParagraphText = paragraph,
+                    prevParagraphText = prevFullParagraph,
+                    allowWeakUtteranceFallback = !isExplicitHighConf,
+                    consumedCollisionCounts = activeAnchor?.consumedCollisionCounts.orEmpty()
                 )
             } else null
 
@@ -242,6 +471,7 @@ class AttributionCoordinator(
                     stateMachine.overrideLastSpeaker(safeBook, finalSpeakerKey)
                 }
             } else if (scriptHit != null) {
+                recordScriptHitAnchor(safeBook, scriptHit)
                 finalSpeakerKey = scriptHit.speaker
                 finalConfidence = maxOf(finalConfidence, scriptHit.confidence)
                 finalTier = InferenceTier.STATE_MACHINE
@@ -418,6 +648,9 @@ class AttributionCoordinator(
                 )
             }
         }
+        if (!isHeadingPara && cleanSpeechParagraph.isNotBlank()) {
+            lastFullSpeechParagraph[safeBook] = cleanSpeechParagraph
+        }
         if (recordToLiveLog) {
             recordParagraphContext(
                 bookKey = safeBook,
@@ -437,7 +670,58 @@ class AttributionCoordinator(
                 chapterPreloader?.onParagraphPlayed(safeBook, cleanSpeechParagraph, settings)
             }
         }
-        return decisions
+        return ParagraphAttributionResult(
+            decisions = decisions,
+            filteredParagraph = filteredParagraph,
+            noiseResult = noiseResult
+        )
+    }
+
+    private suspend fun reviewSuspectNoiseWithLocalLlm(
+        bookKey: String,
+        paragraph: String,
+        suspectReason: String,
+        lookaheadParagraph: String?,
+        settings: ProxySettings,
+        isBackgroundPreload: Boolean
+    ): ScriptCleanDirective? {
+        if (!modelLifecycleManager.hasInstalledLocalLlm(settings)) return null
+        val pHash = BookScriptStore.paragraphFingerprint(paragraph)
+        val cacheKey = "$bookKey|$pHash"
+        if (pHash.isNotEmpty()) {
+            localLlmNoiseCache[cacheKey]?.let { return it }
+        }
+        val backend = modelLifecycleManager.acquireLocalLlmOrNull(
+            settings = settings,
+            allowCoResideWithOnnx = (settings.inferenceMode == InferenceMode.SMART_HYBRID)
+        ) ?: return null
+        val beforeCtx = synchronized(recentRawParagraphs) {
+            recentRawParagraphs[bookKey]?.toList()?.takeLast(2).orEmpty()
+        }
+        val afterCtx = listOfNotNull(lookaheadParagraph?.takeIf { it.isNotBlank() })
+        val timeoutMs = if (isBackgroundPreload) {
+            3500L
+        } else {
+            settings.localLlmTimeoutMs.coerceIn(500L, 1200L)
+        }
+        val directive = withTimeoutOrNull(timeoutMs) {
+            backend.judgeNoiseParagraph(
+                paragraph = paragraph,
+                suspectReason = suspectReason,
+                contextBefore = beforeCtx,
+                contextAfter = afterCtx,
+                allowBlockForLock = isBackgroundPreload,
+                lowPriority = isBackgroundPreload,
+                timeoutMs = timeoutMs
+            )
+        }
+        if (directive != null && pHash.isNotEmpty()) {
+            if (localLlmNoiseCache.size >= 512) {
+                localLlmNoiseCache.clear()
+            }
+            localLlmNoiseCache[cacheKey] = directive
+        }
+        return directive
     }
 
     private fun invokeLightOnnxAttributor(
@@ -676,5 +960,26 @@ class AttributionCoordinator(
             _liveLogs.value = logDeque.reversed()
         }
         onDecisionLogged?.invoke(item)
+    }
+
+    companion object {
+        /** 剧本自锚定有效期：30 分钟无新可靠锚点则自动失效，防止停播切章后误复用旧章锚点 */
+        private const val SCRIPT_ANCHOR_TTL_MS = 30L * 60_000L
+        /** 连续流过超过 180 段仍未再次锚定同章则失效（防范无章标题跨章） */
+        private const val SCRIPT_ANCHOR_MAX_PARAGRAPHS = 180
+
+        private val CHAPTER_HEADING_REGEX = Regex(
+            """^\s*(?:第\s*[零一二三四五六七八九十百千万两0-9]{1,8}\s*[章回卷](?:$|[\s:：·\-—、].*|[\u4E00-\u9FFF]{1,18}$)|Chapter\s*\d+(?:$|[\s:：·\-—].*)|(?:楔子|序章|引子|尾声|终章|番外)(?:$|[\s:：·\-—0-9零一二三四五六七八九十].*))""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isLikelyChapterHeading(paragraph: String): Boolean {
+            val t = paragraph.trim()
+            if (t.isEmpty() || t.length > 42) return false
+            if (t.indexOfAny(charArrayOf('“', '”', '「', '」', '『', '』', '"', '，', '。', '！', '？', '；')) >= 0) {
+                return false
+            }
+            return CHAPTER_HEADING_REGEX.matches(t)
+        }
     }
 }

@@ -8,6 +8,8 @@ import com.multitts.assigner.engine.LocatedChapter
 import com.multitts.assigner.engine.SmallModelVerifyOptions
 import com.multitts.assigner.proxy.attribution.CorrectionLearningEngine
 import com.multitts.assigner.proxy.compat.SpecialRoles
+import com.multitts.assigner.proxy.rules.NoiseAction
+import com.multitts.assigner.proxy.rules.ScriptCleanDirective
 import dev.ffmpegkit.llama.Llama
 import dev.ffmpegkit.llama.LlamaConfig
 import dev.ffmpegkit.llama.LlamaModel
@@ -105,6 +107,23 @@ interface LocalLlmBackend {
         titleCandidates: List<String>,
         options: SmallModelVerifyOptions
     ): ChapterRoleAuditVerdict? = null
+
+    /**
+     * 灰色可疑广告/非正文片段三态复核：
+     *   - 返回 KEEP：明确属于小说剧情/对话/描写，保留原文；
+     *   - 返回 SKIP：整段均为盗版广告、网址推广、作者感言、求票或感谢打赏，整段跳过；
+     *   - 返回 TRIM：段内夹杂局部广告/感谢尾巴，返回待删子串（经原文存在性校验）或删减后正文；
+     *   - 返回 null：模型不可用、正忙或超时，交由调用方保守放行。
+     */
+    suspend fun judgeNoiseParagraph(
+        paragraph: String,
+        suspectReason: String = "",
+        contextBefore: List<String> = emptyList(),
+        contextAfter: List<String> = emptyList(),
+        allowBlockForLock: Boolean = true,
+        lowPriority: Boolean = false,
+        timeoutMs: Long = 10_000L
+    ): ScriptCleanDirective? = null
 
     /**
      * 批量对白归属推理：对同一上下文片段内的多条待裁决句返回 `index -> Pair(角色名, 依据简述)`。
@@ -606,6 +625,65 @@ class LocalLlamaServerBackend(
             return@withContext runFullChapterPass() ?: firstVerdict
         }
         firstVerdict
+    }
+
+    override suspend fun judgeNoiseParagraph(
+        paragraph: String,
+        suspectReason: String,
+        contextBefore: List<String>,
+        contextAfter: List<String>,
+        allowBlockForLock: Boolean,
+        lowPriority: Boolean,
+        timeoutMs: Long
+    ): ScriptCleanDirective? = withContext(Dispatchers.IO) {
+        val target = paragraph.trim()
+        if (target.isEmpty()) return@withContext null
+        val prompt = buildNoiseJudgePrompt(target, suspectReason, contextBefore, contextAfter)
+        val sysPrompt = "你是中文网文听书清洗裁判，只输出一行结果：KEEP、SKIP 或 DEL:待删子串（多处用||分隔），禁止解释。"
+
+        // 1. 优先内置 llama.cpp 进程内推理
+        if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
+            val out = completeEmbedded(
+                systemPrompt = sysPrompt,
+                userPrompt = prompt,
+                maxTokens = 64,
+                callTimeoutMs = timeoutMs,
+                allowBlockForLock = allowBlockForLock,
+                lowPriority = lowPriority
+            )
+            if (out != null) {
+                return@withContext parseNoiseJudgeReply(out, target)
+            }
+            if (!allowBlockForLock) return@withContext null
+        }
+
+        // 2. 本机回环 llama-server /completion
+        val base = endpointBaseUrl.trimEnd('/')
+        if (!isLoopbackUrl(base)) return@withContext null
+        val bodyObj = buildJsonObject {
+            put("prompt", "$sysPrompt\n$prompt")
+            put("n_predict", 64)
+            put("temperature", 0.0)
+            put("cache_prompt", true)
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder()
+            .url("$base/completion")
+            .post(bodyObj.toString().toRequestBody(mediaType))
+            .build()
+        val raw = runCatching {
+            val extendedClient = client.newBuilder()
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            extendedClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val respStr = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(respStr).jsonObject
+                obj["content"]?.jsonPrimitive?.content
+                    ?: obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            }
+        }.getOrNull() ?: return@withContext null
+        parseNoiseJudgeReply(raw, target)
     }
 
     private suspend fun runSingleCompletion(
@@ -1354,6 +1432,74 @@ class LocalLlamaServerBackend(
                 ageGroup = ageGroup,
                 needMoreContext = needMoreContext
             )
+        }
+
+        internal fun buildNoiseJudgePrompt(
+            paragraph: String,
+            suspectReason: String,
+            contextBefore: List<String>,
+            contextAfter: List<String>
+        ): String {
+            val sb = StringBuilder(512)
+            sb.append("任务：判断目标段落是否包含盗版网站广告/网址、求月票/求订阅/打赏感谢、作者感言等非小说正文内容。\n")
+            if (contextBefore.isNotEmpty()) {
+                sb.append("【前文】\n")
+                contextBefore.takeLast(2).forEach { sb.append(it.take(120)).append('\n') }
+            }
+            sb.append("【目标段落】\n").append(paragraph.take(360)).append('\n')
+            if (suspectReason.isNotBlank()) {
+                sb.append("【可疑线索】").append(suspectReason).append('\n')
+            }
+            if (contextAfter.isNotEmpty()) {
+                sb.append("【后文】\n")
+                contextAfter.take(2).forEach { sb.append(it.take(120)).append('\n') }
+            }
+            sb.append("判定标准：\n")
+            sb.append("1. 若整段是正常小说剧情、描写或角色台词（含剧情内出现的网站/论坛/直播互动）-> 输出 KEEP\n")
+            sb.append("2. 若整段都是站外广告、网址提示、作者碎碎念、请假/加更、求票或感谢打赏 -> 输出 SKIP\n")
+            sb.append("3. 若正文中夹杂局部广告或感谢尾巴，删除局部后仍有正文 -> 输出 DEL:待删原文子串（精确照抄目标段落中的连续子串，多处用||分隔）\n")
+            sb.append("结果：")
+            return sb.toString()
+        }
+
+        internal fun parseNoiseJudgeReply(raw: String?, originalParagraph: String): ScriptCleanDirective? {
+            val cleaned = stripThinkingContent(raw.orEmpty())
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?: return null
+            val up = cleaned.uppercase()
+            return when {
+                up == "KEEP" || up.startsWith("KEEP ") || up.startsWith("KEEP：") || up.startsWith("KEEP:") ->
+                    ScriptCleanDirective(action = NoiseAction.KEEP, source = "LOCAL_LLM")
+                up == "SKIP" || up.startsWith("SKIP ") || up.startsWith("SKIP：") || up.startsWith("SKIP:") ->
+                    ScriptCleanDirective(action = NoiseAction.SKIP, source = "LOCAL_LLM")
+                up.startsWith("DEL:") || up.startsWith("DEL：") || up.startsWith("TRIM:") || up.startsWith("TRIM：") -> {
+                    val sepIdx = cleaned.indexOfAny(charArrayOf(':', '：'))
+                    if (sepIdx < 0) return null
+                    val payload = cleaned.substring(sepIdx + 1).trim()
+                    val subs = payload.split("||")
+                        .map { it.trim().trim('"', '“', '”', '`') }
+                        .filter { it.length >= 2 && originalParagraph.contains(it) }
+                    if (subs.isEmpty()) null else ScriptCleanDirective(
+                        action = NoiseAction.TRIM,
+                        deleteSubstrings = subs,
+                        source = "LOCAL_LLM"
+                    )
+                }
+                up.startsWith("SET:") || up.startsWith("SET：") -> {
+                    val sepIdx = cleaned.indexOfAny(charArrayOf(':', '：'))
+                    if (sepIdx < 0) return null
+                    val payload = cleaned.substring(sepIdx + 1).trim()
+                    if (payload.isEmpty() || payload.length >= originalParagraph.length) return null
+                    ScriptCleanDirective(
+                        action = NoiseAction.TRIM,
+                        replacementText = payload,
+                        source = "LOCAL_LLM"
+                    )
+                }
+                else -> null
+            }
         }
 
         private fun isLoopbackUrl(url: String): Boolean {

@@ -357,7 +357,17 @@ data class ProxySettings(
     /** MultiTTS 音色库连接模式：DIRECTORY_SAF（免 Root 目录同步）或 SHIZUKU_DIRECT（Shizuku 权限直读直写） */
     val voiceSyncMode: VoiceSyncMode = VoiceSyncMode.DIRECTORY_SAF,
     /** 听书音频预加载章节数：0=关闭，1=仅当前章，2=当前章+下1章，最高 5 章（默认 2 章） */
-    val preloadChapterCount: Int = 2
+    val preloadChapterCount: Int = 2,
+    /** 广告与非正文过滤总开关（默认开启，自动跳过/剥离盗版网址、作者求票与标题感谢后缀） */
+    val enableAdAndNoiseFilter: Boolean = true,
+    /** 过滤盗版站域名、网址链接、混淆域名与推广引流句 */
+    val enableAdUrlFilter: Boolean = true,
+    /** 过滤作者感言、求月票/推荐/订阅/打赏、PS 与本章完等非剧情话术 */
+    val enableAuthorNoteFilter: Boolean = true,
+    /** 剥离章节标题中附加的「感谢盟主/礼物/打赏/加更/求票/二合一」后缀，保留干净章名 */
+    val enableChapterTitleSuffixFilter: Boolean = true,
+    /** 启用端侧 GGUF 本地大模型时，对灰色难分清的可疑句顺带调用本地模型复核（未启模型则保守放行） */
+    val enableLocalLlmNoiseReview: Boolean = true
 )
 
 /** MultiTTS 音色库同步连接模式 */

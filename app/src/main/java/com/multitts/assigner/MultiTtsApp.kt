@@ -19,6 +19,7 @@ import com.multitts.assigner.proxy.bridge.OnlineTtsClient
 import com.multitts.assigner.proxy.bridge.ProxyDiagnosticsTracker
 import com.multitts.assigner.proxy.data.ProxySettingsStore
 import com.multitts.assigner.proxy.inference.ModelLifecycleManager
+import com.multitts.assigner.proxy.rules.AdFilterRepository
 import com.multitts.assigner.proxy.rules.AudioEffectDecoder
 import com.multitts.assigner.proxy.rules.SoundAndRuleRepository
 import kotlinx.coroutines.CoroutineScope
@@ -94,6 +95,10 @@ class MultiTtsApp : Application() {
         SoundAndRuleRepository(applicationContext)
     }
 
+    val adFilterRepository: AdFilterRepository by lazy {
+        AdFilterRepository(applicationContext)
+    }
+
     val audioEffectDecoder: AudioEffectDecoder by lazy {
         AudioEffectDecoder()
     }
@@ -126,6 +131,7 @@ class MultiTtsApp : Application() {
             bookScriptStore = bookScriptStore,
             commonBigrams = commonBigrams,
             learningEngine = correctionLearningEngine,
+            adFilterRepository = adFilterRepository,
             bookGroupResolver = { requested -> proxyBridgeSync.resolveBookGroup(requested) }
         )
     }
@@ -168,6 +174,7 @@ class MultiTtsApp : Application() {
             chapterPreloader = chapterPreloader,
             learningEngine = correctionLearningEngine,
             bookScriptStore = bookScriptStore,
+            adFilterRepository = adFilterRepository,
             onDecisionLogged = { item ->
                 appScope.launch {
                     runCatching { decisionHistoryRepository.recordDecision(item) }
@@ -207,7 +214,8 @@ class MultiTtsApp : Application() {
                     httpBaseUrl = s.legadoHttpBaseUrl
                 )
             },
-            rulesVersionProvider = { soundAndRuleRepository.currentRulesVersion() }
+            rulesVersionProvider = { soundAndRuleRepository.currentRulesVersion() },
+            adFilterVersionProvider = { adFilterRepository.currentVersion() }
         )
     }
 
@@ -241,6 +249,7 @@ class MultiTtsApp : Application() {
             correctionLearningEngine.loadFromDbIfNeeded()
             runCatching { decisionHistoryRepository.purgeExpiredSessions() }
             soundAndRuleRepository.initializeAsync()
+            adFilterRepository.initializeAsync()
             proxyBridgeSync.initialSyncAndObserve()
         }
     }

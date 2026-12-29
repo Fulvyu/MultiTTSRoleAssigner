@@ -322,6 +322,9 @@ class BackgroundTaskCoordinator(
                     proxySettings = app.proxySettingsStore.currentSettings(),
                     commonBigrams = app.commonBigrams,
                     learningEngine = app.correctionLearningEngine,
+                    bookScriptStore = app.bookScriptStore,
+                    customAdRules = app.adFilterRepository.currentCustomRules(),
+                    adWhitelist = app.adFilterRepository.currentWhitelist(),
                     lastScannedIndex = linkedBook?.legadoLastChapterIndex ?: -1,
                     isCancelled = { cancelFlag.get() }
                 ) { progress ->
@@ -386,6 +389,9 @@ class BackgroundTaskCoordinator(
                     proxySettings = app.proxySettingsStore.currentSettings(),
                     commonBigrams = app.commonBigrams,
                     learningEngine = app.correctionLearningEngine,
+                    bookScriptStore = app.bookScriptStore,
+                    customAdRules = app.adFilterRepository.currentCustomRules(),
+                    adWhitelist = app.adFilterRepository.currentWhitelist(),
                     isCancelled = { cancelFlag.get() }
                 ) { progress ->
                     _scanProgress.value = progress

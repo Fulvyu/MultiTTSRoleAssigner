@@ -82,6 +82,8 @@ fun BookExportOptionsDialog(
     var includeTxt by remember { mutableStateOf(true) }
     var includeEpub by remember { mutableStateOf(false) }
     var includeRoles by remember { mutableStateOf(true) }
+    var cleanAdAndTitleNoise by remember { mutableStateOf(true) }
+    var includeNoiseSuspects by remember { mutableStateOf(true) }
     var filterMode by remember { mutableStateOf(HardDialogueFilterMode.STRICT_SAFE) }
     var layoutMode by remember { mutableStateOf(HardDialogueLayoutMode.BOTH) }
     var chunkSizeChapters by remember { mutableStateOf(0) }
@@ -220,6 +222,35 @@ fun BookExportOptionsDialog(
                     }
                 }
 
+                if (format != BookExportFormat.PREANNOTATE_BUNDLE) {
+                    Text(
+                        text = "3. 广告与标题清洗",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                    BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { cleanAdAndTitleNoise = !cleanAdAndTitleNoise }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = cleanAdAndTitleNoise,
+                                onCheckedChange = { cleanAdAndTitleNoise = it },
+                                colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                            )
+                            Text(
+                                "同步清洗高置信广告链接、标题感谢后缀及已导入的预标注删减",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textPrimary
+                            )
+                        }
+                    }
+                }
+
                 if (format == BookExportFormat.PREANNOTATE_BUNDLE) {
                     Text(
                         text = "3. 素材包内含资源",
@@ -267,6 +298,32 @@ fun BookExportOptionsDialog(
                                     colors = CheckboxDefaults.colors(checkedColor = palette.accent)
                                 )
                                 Text("当前角色表 roles.yaml（如本书已识别角色）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { cleanAdAndTitleNoise = !cleanAdAndTitleNoise },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = cleanAdAndTitleNoise,
+                                    onCheckedChange = { cleanAdAndTitleNoise = it },
+                                    colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                                )
+                                Text("导出 TXT/EPUB 时同步清洗高置信广告与标题后缀", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { includeNoiseSuspects = !includeNoiseSuspects },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = includeNoiseSuspects,
+                                    onCheckedChange = { includeNoiseSuspects = it },
+                                    colors = CheckboxDefaults.colors(checkedColor = palette.accent)
+                                )
+                                Text("标出灰色难分清广告/作者话术 [#N章.序] 交大模型裁决", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
                             }
                         }
                     }
@@ -368,7 +425,9 @@ fun BookExportOptionsDialog(
                         bundleIncludeRoles = includeRoles,
                         filterMode = filterMode,
                         layoutMode = layoutMode,
-                        chunkSizeChapters = chunkSizeChapters
+                        chunkSizeChapters = chunkSizeChapters,
+                        cleanAdAndTitleNoise = cleanAdAndTitleNoise,
+                        includeNoiseSuspectsForPreannotate = includeNoiseSuspects
                     )
                 )
             }) {
@@ -437,7 +496,8 @@ fun BookExportCompletedDialog(
                             val savedPct = ((result.totalDialogues - result.hardDialogues) * 100 / result.totalDialogues)
                                 .coerceIn(0, 100)
                             Text(
-                                text = "疑难定位：筛出 ${result.hardDialogues} / ${result.totalDialogues} 条对白独白（跳过 ${savedPct}% 明确显式句）",
+                                text = "疑难定位：筛出 ${result.hardDialogues} / ${result.totalDialogues} 条对白独白（跳过 ${savedPct}% 明确显式句）" +
+                                    if (result.suspectNoiseCount > 0) " · 灰色可疑广告 ${result.suspectNoiseCount} 条" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.accent

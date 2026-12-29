@@ -167,23 +167,27 @@ class LegadoHttpTtsServer(
                             audioPreloader?.onLiveRequestStart()
                             try {
                                 synthesisOrderMutex.withLock {
-                                    val decisions = coordinator.attributeParagraph(
+                                    val detailed = coordinator.attributeParagraphDetailed(
                                         bookName = book,
                                         paragraph = text,
                                         settings = settings,
                                         lookaheadParagraph = lookahead,
                                         recordToLiveLog = true
                                     )
-                                    val wavChunks = downstream.synthesizeDecisionsWav(
-                                        decisions = decisions,
-                                        bookKey = resolvedBook,
-                                        speed = speed,
-                                        settings = settings,
-                                        roleRegistry = coordinator.roleRegistry,
-                                        diagnostics = diagnostics,
-                                        originalParagraph = text
-                                    )
-                                    wavChunks.wavBytes
+                                    if (detailed.skippedByFilter) {
+                                        WavAudioUtils.buildSilentWav(24000, 30)
+                                    } else {
+                                        val wavChunks = downstream.synthesizeDecisionsWav(
+                                            decisions = detailed.decisions,
+                                            bookKey = resolvedBook,
+                                            speed = speed,
+                                            settings = settings,
+                                            roleRegistry = coordinator.roleRegistry,
+                                            diagnostics = diagnostics,
+                                            originalParagraph = detailed.filteredParagraph
+                                        )
+                                        wavChunks.wavBytes
+                                    }
                                 }
                             } finally {
                                 audioPreloader?.onLiveRequestEnd()

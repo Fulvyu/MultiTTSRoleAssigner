@@ -93,6 +93,15 @@ class ModelLifecycleManager(
 
     fun isModelPaused(): Boolean = modelsPaused
 
+    /** 检测本机是否真实安装了本地小模型（.gguf 文件存在且非空，或测试注入了 customLlmFactory） */
+    fun hasInstalledLocalLlm(settings: ProxySettings): Boolean {
+        if (customLlmFactory != null) return true
+        val path = settings.ggufModelPath.trim()
+        if (path.isEmpty()) return false
+        val f = File(path)
+        return f.exists() && f.isFile && f.length() > 0L
+    }
+
     fun setInitialPausedState(paused: Boolean) {
         modelsPaused = paused
         publishStatus(

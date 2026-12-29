@@ -16,6 +16,10 @@ import com.multitts.assigner.proxy.attribution.TextSegmenter
 import com.multitts.assigner.proxy.compat.ProxySettings
 import com.multitts.assigner.proxy.compat.SegmentType
 import com.multitts.assigner.proxy.compat.SpecialRoles
+import com.multitts.assigner.proxy.rules.AdAndNoiseFilterEngine
+import com.multitts.assigner.proxy.rules.AdWhitelistEntry
+import com.multitts.assigner.proxy.rules.CustomAdFilterRule
+import com.multitts.assigner.proxy.rules.NoiseAction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -71,7 +75,11 @@ data class BookExportOptions(
     val contextBeforeParagraphs: Int = 4,
     val contextAfterParagraphs: Int = 2,
     /** 定位文件按章分片大小：0 表示不分片；>0（如 50 / 100）时在 parts/ 下按分片生成独立小文件 */
-    val chunkSizeChapters: Int = 0
+    val chunkSizeChapters: Int = 0,
+    /** 导出 TXT / EPUB 时同步清洗高置信广告、标题感谢后缀与已导入的预标注删减指令 */
+    val cleanAdAndTitleNoise: Boolean = true,
+    /** 预标注素材包中自动筛出灰色难分清广告/作者话术，以 [#N章.序|p...] 交由大模型三态裁决 */
+    val includeNoiseSuspectsForPreannotate: Boolean = true
 )
 
 data class ExportedChapter(
@@ -94,17 +102,33 @@ data class HardDialogueItem(
     val smSpeaker: String,
     val smConfidence: Double,
     val smReason: String,
-    val activeCandidates: List<String>
+    val activeCandidates: List<String>,
+    val prevParagraphHash: String = ""
+)
+
+/** 灰色难分清疑似广告/作者感言条目（仅交由大模型判断 KEEP / SKIP / DEL） */
+data class SuspectNoiseItem(
+    val id: String,
+    val chapterIndexOneBased: Int,
+    val chapterTitle: String,
+    val paragraphIndexOneBased: Int,
+    val paragraphHash: String,
+    val rawText: String,
+    val suspectReason: String
 )
 
 data class ChapterHardDialogueAnalysis(
     val chapter: ExportedChapter,
     val totalDialogues: Int,
     val hardItems: List<HardDialogueItem>,
-    /** 每一段（0-based）原位插入 `[#id:D|p...|u...]` 后的展示文本 */
+    /** 每一段（0-based）原位插入 `[#id:D|p...|u...]` / `[#Nid|p...]` 后的展示文本 */
     val markedParagraphs: List<String>,
     /** 每一段（0-based）命中的疑难条目列表 */
-    val itemsByParagraphZeroBased: Map<Int, List<HardDialogueItem>>
+    val itemsByParagraphZeroBased: Map<Int, List<HardDialogueItem>>,
+    /** 本章筛出的灰色难分清广告/非正文片段 */
+    val noiseSuspects: List<SuspectNoiseItem> = emptyList(),
+    /** 每一段（0-based）命中的灰色可疑条目 */
+    val noiseSuspectsByParagraphZeroBased: Map<Int, SuspectNoiseItem> = emptyMap()
 )
 
 data class HardDialogueAnalysisSummary(
@@ -112,7 +136,8 @@ data class HardDialogueAnalysisSummary(
     val filterMode: HardDialogueFilterMode,
     val chapters: List<ChapterHardDialogueAnalysis>,
     val totalDialogues: Int,
-    val totalHardDialogues: Int
+    val totalHardDialogues: Int,
+    val totalNoiseSuspects: Int = 0
 )
 
 data class BookExportResult(
@@ -124,6 +149,7 @@ data class BookExportResult(
     val failedChapters: Int,
     val totalDialogues: Int = 0,
     val hardDialogues: Int = 0,
+    val suspectNoiseCount: Int = 0,
     val stoppedEarly: Boolean = false
 )
 
@@ -158,6 +184,9 @@ object BookResourceExporter {
         proxySettings: ProxySettings,
         commonBigrams: Set<String> = emptySet(),
         learningEngine: CorrectionLearningEngine? = null,
+        bookScriptStore: BookScriptStore? = null,
+        customAdRules: List<CustomAdFilterRule> = emptyList(),
+        adWhitelist: List<AdWhitelistEntry> = emptyList(),
         lastScannedIndex: Int = -1,
         isCancelled: () -> Boolean = { false },
         onProgress: (ScanProgress) -> Unit = {}
@@ -265,6 +294,9 @@ object BookResourceExporter {
                 proxySettings = proxySettings,
                 commonBigrams = commonBigrams,
                 learningEngine = learningEngine,
+                bookScriptStore = bookScriptStore,
+                customAdRules = customAdRules,
+                adWhitelist = adWhitelist,
                 baseProgress = 0.04f + fetchWeight,
                 onProgress = onProgress
             )
@@ -286,6 +318,9 @@ object BookResourceExporter {
         proxySettings: ProxySettings,
         commonBigrams: Set<String> = emptySet(),
         learningEngine: CorrectionLearningEngine? = null,
+        bookScriptStore: BookScriptStore? = null,
+        customAdRules: List<CustomAdFilterRule> = emptyList(),
+        adWhitelist: List<AdWhitelistEntry> = emptyList(),
         isCancelled: () -> Boolean = { false },
         onProgress: (ScanProgress) -> Unit = {}
     ): Result<BookExportResult> = withContext(Dispatchers.IO) {
@@ -315,6 +350,9 @@ object BookResourceExporter {
                 proxySettings = proxySettings,
                 commonBigrams = commonBigrams,
                 learningEngine = learningEngine,
+                bookScriptStore = bookScriptStore,
+                customAdRules = customAdRules,
+                adWhitelist = adWhitelist,
                 lastScannedIndex = book.legadoLastChapterIndex,
                 isCancelled = isCancelled,
                 onProgress = onProgress
@@ -426,6 +464,9 @@ object BookResourceExporter {
                     proxySettings = proxySettings,
                     commonBigrams = commonBigrams,
                     learningEngine = learningEngine,
+                    bookScriptStore = bookScriptStore,
+                    customAdRules = customAdRules,
+                    adWhitelist = adWhitelist,
                     baseProgress = 0.40f,
                     onProgress = onProgress
                 )
@@ -450,6 +491,9 @@ object BookResourceExporter {
         proxySettings: ProxySettings,
         commonBigrams: Set<String>,
         learningEngine: CorrectionLearningEngine?,
+        bookScriptStore: BookScriptStore?,
+        customAdRules: List<CustomAdFilterRule>,
+        adWhitelist: List<AdWhitelistEntry>,
         baseProgress: Float,
         onProgress: (ScanProgress) -> Unit
     ): BookExportResult {
@@ -457,37 +501,49 @@ object BookResourceExporter {
         // 输出到 filesDir/exports/ 以严格匹配 res/xml/file_paths.xml 的 FileProvider 路径配置
         val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
         val stamp = SimpleDateFormat("MMdd_HHmm", Locale.getDefault()).format(Date())
+        val chaptersForTextExport = if (options.cleanAdAndTitleNoise) {
+            cleanChaptersForExport(
+                bookTitle = bookTitle,
+                chapters = chapters,
+                proxySettings = proxySettings,
+                bookScriptStore = bookScriptStore,
+                customAdRules = customAdRules,
+                adWhitelist = adWhitelist
+            )
+        } else {
+            chapters
+        }
 
         return when (options.format) {
             BookExportFormat.TXT_ONLY -> {
-                onProgress(ScanProgress("生成纯净 TXT", 0.92f, "正在写出 ${chapters.size} 章 UTF-8 正文..."))
+                onProgress(ScanProgress("生成纯净 TXT", 0.92f, "正在写出 ${chaptersForTextExport.size} 章 UTF-8 正文..."))
                 val fileName = "${safeTitle}.txt"
                 val outFile = File(exportDir, "${safeTitle}_${stamp}.txt")
-                outFile.writeText(buildPlainTxt(bookTitle, author, chapters), StandardCharsets.UTF_8)
-                onProgress(ScanProgress("导出完成", 1f, "已生成 $fileName（${chapters.size} 章）"))
+                outFile.writeText(buildPlainTxt(bookTitle, author, chaptersForTextExport), StandardCharsets.UTF_8)
+                onProgress(ScanProgress("导出完成", 1f, "已生成 $fileName（${chaptersForTextExport.size} 章）"))
                 BookExportResult(
                     outputFile = outFile,
                     suggestedFileName = fileName,
                     mimeType = "text/plain",
                     bookTitle = bookTitle,
-                    exportedChapters = chapters.size,
+                    exportedChapters = chaptersForTextExport.size,
                     failedChapters = failedChapters,
                     stoppedEarly = stoppedEarly
                 )
             }
 
             BookExportFormat.EPUB_ONLY -> {
-                onProgress(ScanProgress("构建标准 EPUB", 0.92f, "正在打包 ${chapters.size} 章目录与 XHTML..."))
+                onProgress(ScanProgress("构建标准 EPUB", 0.92f, "正在打包 ${chaptersForTextExport.size} 章目录与 XHTML..."))
                 val fileName = "${safeTitle}.epub"
                 val outFile = File(exportDir, "${safeTitle}_${stamp}.epub")
-                outFile.writeBytes(buildEpubBytes(bookTitle, author, chapters))
-                onProgress(ScanProgress("导出完成", 1f, "已生成 $fileName（${chapters.size} 章）"))
+                outFile.writeBytes(buildEpubBytes(bookTitle, author, chaptersForTextExport))
+                onProgress(ScanProgress("导出完成", 1f, "已生成 $fileName（${chaptersForTextExport.size} 章）"))
                 BookExportResult(
                     outputFile = outFile,
                     suggestedFileName = fileName,
                     mimeType = "application/epub+zip",
                     bookTitle = bookTitle,
-                    exportedChapters = chapters.size,
+                    exportedChapters = chaptersForTextExport.size,
                     failedChapters = failedChapters,
                     stoppedEarly = stoppedEarly
                 )
@@ -496,9 +552,9 @@ object BookResourceExporter {
             BookExportFormat.PREANNOTATE_BUNDLE -> {
                 onProgress(
                     ScanProgress(
-                        stage = "筛查疑难对话",
+                        stage = "筛查疑难对话与可疑广告",
                         progress = baseProgress,
-                        detail = "正在使用 App 真实切句器与状态机高速定位疑难句..."
+                        detail = "正在使用 App 真实切句器与广告过滤器高速定位疑难句..."
                     )
                 )
                 val analysis = analyzeHardDialogues(
@@ -509,7 +565,11 @@ object BookResourceExporter {
                     proxySettings = proxySettings,
                     commonBigrams = commonBigrams,
                     learningEngine = learningEngine,
-                    filterMode = options.filterMode
+                    filterMode = options.filterMode,
+                    includeNoiseSuspects = options.includeNoiseSuspectsForPreannotate,
+                    bookScriptStore = bookScriptStore,
+                    customAdRules = customAdRules,
+                    adWhitelist = adWhitelist
                 ) { done, total ->
                     if (done % 25 == 0 || done == total) {
                         val ratio = done.toFloat() / total.coerceAtLeast(1)
@@ -517,7 +577,7 @@ object BookResourceExporter {
                             ScanProgress(
                                 stage = "筛查疑难对话 ($done/$total 章)",
                                 progress = (baseProgress + (0.92f - baseProgress) * ratio).coerceAtMost(0.92f),
-                                detail = "正在计算段落/台词双指纹与候选角色..."
+                                detail = "正在计算段落/台词双指纹、候选角色与灰色可疑片段..."
                             )
                         )
                     }
@@ -527,7 +587,7 @@ object BookResourceExporter {
                     ScanProgress(
                         stage = "打包预标注素材包",
                         progress = 0.94f,
-                        detail = "共筛出 ${analysis.totalHardDialogues} / ${analysis.totalDialogues} 条疑难句，正在写入 ZIP..."
+                        detail = "疑难句 ${analysis.totalHardDialogues} 条 · 可疑广告 ${analysis.totalNoiseSuspects} 条，正在写入 ZIP..."
                     )
                 )
 
@@ -541,7 +601,7 @@ object BookResourceExporter {
                     outputFile = outFile,
                     bookTitle = bookTitle,
                     author = author,
-                    chapters = chapters,
+                    chapters = chaptersForTextExport,
                     analysis = analysis,
                     options = options,
                     rolesYaml = rolesYaml
@@ -551,7 +611,7 @@ object BookResourceExporter {
                     ScanProgress(
                         stage = "导出完成",
                         progress = 1f,
-                        detail = "已打包 ${chapters.size} 章 · 疑难句 ${analysis.totalHardDialogues}/${analysis.totalDialogues} 条"
+                        detail = "已打包 ${chapters.size} 章 · 疑难句 ${analysis.totalHardDialogues}/${analysis.totalDialogues} · 可疑广告 ${analysis.totalNoiseSuspects}"
                     )
                 )
                 BookExportResult(
@@ -563,9 +623,41 @@ object BookResourceExporter {
                     failedChapters = failedChapters,
                     totalDialogues = analysis.totalDialogues,
                     hardDialogues = analysis.totalHardDialogues,
+                    suspectNoiseCount = analysis.totalNoiseSuspects,
                     stoppedEarly = stoppedEarly
                 )
             }
+        }
+    }
+
+    /** 导出 TXT / EPUB 前按高置信规则 + 已导入预标注指令同步净化章节标题与正文段落 */
+    internal fun cleanChaptersForExport(
+        bookTitle: String,
+        chapters: List<ExportedChapter>,
+        proxySettings: ProxySettings,
+        bookScriptStore: BookScriptStore? = null,
+        customAdRules: List<CustomAdFilterRule> = emptyList(),
+        adWhitelist: List<AdWhitelistEntry> = emptyList()
+    ): List<ExportedChapter> {
+        val safeBook = BookScriptStore.normalizeBookKey(bookTitle).ifBlank { bookTitle }
+        return chapters.map { ch ->
+            val cleanedTitle = AdAndNoiseFilterEngine.cleanChapterTitle(ch.title, proxySettings)
+            val cleanedParas = ArrayList<String>(ch.paragraphs.size)
+            for (rawPara in ch.paragraphs) {
+                val trimmed = rawPara.trim()
+                if (trimmed.isEmpty()) continue
+                val scriptDir = bookScriptStore?.lookupCleanDirective(safeBook, trimmed)
+                val res = AdAndNoiseFilterEngine.evaluateParagraph(
+                    rawParagraph = trimmed,
+                    settings = proxySettings,
+                    customRules = customAdRules,
+                    whitelist = adWhitelist,
+                    scriptDirective = scriptDir
+                )
+                if (res.action == NoiseAction.SKIP || res.cleanedText.isBlank()) continue
+                cleanedParas.add(res.cleanedText)
+            }
+            ch.copy(title = cleanedTitle, paragraphs = cleanedParas)
         }
     }
 
@@ -582,6 +674,10 @@ object BookResourceExporter {
         commonBigrams: Set<String> = emptySet(),
         learningEngine: CorrectionLearningEngine? = null,
         filterMode: HardDialogueFilterMode = HardDialogueFilterMode.STRICT_SAFE,
+        includeNoiseSuspects: Boolean = true,
+        bookScriptStore: BookScriptStore? = null,
+        customAdRules: List<CustomAdFilterRule> = emptyList(),
+        adWhitelist: List<AdWhitelistEntry> = emptyList(),
         onChapterProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): HardDialogueAnalysisSummary {
         val safeBook = BookScriptStore.normalizeBookKey(bookTitle).ifBlank { bookTitle.ifBlank { "默认小说" } }
@@ -593,20 +689,69 @@ object BookResourceExporter {
         val chapterAnalyses = ArrayList<ChapterHardDialogueAnalysis>(chapters.size)
         var grandTotalDialogues = 0
         var grandTotalHard = 0
+        var grandTotalNoiseSuspects = 0
 
         for ((chIdx, chapter) in chapters.withIndex()) {
             val paras = chapter.paragraphs
             val markedParagraphs = ArrayList<String>(paras.size)
             val hardItems = ArrayList<HardDialogueItem>()
             val itemsByPara = LinkedHashMap<Int, MutableList<HardDialogueItem>>()
+            val noiseSuspects = ArrayList<SuspectNoiseItem>()
+            val noiseByPara = LinkedHashMap<Int, SuspectNoiseItem>()
             var chapTotalDialogues = 0
             var hardSeq = 0
+            var noiseSeq = 0
+            var lastCleanParagraph = ""
 
             for (pIdx in paras.indices) {
-                val para = paras[pIdx].trim()
-                if (para.isEmpty()) {
+                val rawPara = paras[pIdx].trim()
+                if (rawPara.isEmpty()) {
                     markedParagraphs.add("")
                     continue
+                }
+
+                val rawPHash = BookScriptStore.paragraphFingerprint(rawPara)
+                val isBoundary = pIdx <= 1 || pIdx >= paras.lastIndex - 2
+                val existingClean = bookScriptStore?.lookupCleanDirective(safeBook, rawPara)
+                val noiseRes = AdAndNoiseFilterEngine.evaluateParagraph(
+                    rawParagraph = rawPara,
+                    settings = proxySettings,
+                    customRules = customAdRules,
+                    whitelist = adWhitelist,
+                    scriptDirective = existingClean,
+                    isChapterBoundary = isBoundary
+                )
+
+                // 高置信整段广告/作者话术直接本地过滤，不占大模型 Token 也不污染对话状态机
+                if (noiseRes.action == NoiseAction.SKIP || noiseRes.cleanedText.isBlank()) {
+                    markedParagraphs.add("")
+                    continue
+                }
+
+                // 灰色难分清片段：记录独立标记 [#N章.序|p...]，由大模型做三态裁决（KEEP / SKIP / DEL）
+                var noisePrefix = ""
+                if (includeNoiseSuspects && existingClean == null && noiseRes.isSuspectForReview && rawPHash.isNotEmpty()) {
+                    noiseSeq++
+                    val nId = "N${chapter.chapterIndexOneBased}.$noiseSeq"
+                    val nItem = SuspectNoiseItem(
+                        id = nId,
+                        chapterIndexOneBased = chapter.chapterIndexOneBased,
+                        chapterTitle = chapter.title,
+                        paragraphIndexOneBased = pIdx + 1,
+                        paragraphHash = rawPHash,
+                        rawText = rawPara,
+                        suspectReason = noiseRes.suspectReason.ifBlank { "疑似非正文" }
+                    )
+                    noiseSuspects.add(nItem)
+                    noiseByPara[pIdx] = nItem
+                    noisePrefix = "[#$nId|$rawPHash]"
+                }
+
+                val para = noiseRes.cleanedText
+                val prevPHash = if (lastCleanParagraph.isNotEmpty()) {
+                    BookScriptStore.prevParagraphFingerprint(lastCleanParagraph)
+                } else {
+                    ""
                 }
                 val lookahead = paras.getOrNull(pIdx + 1)
                 val rawSegs = TextSegmenter.segmentParagraph(
@@ -619,7 +764,10 @@ object BookResourceExporter {
                     .mapIndexed { i, seg -> seg.copy(indexInParagraph = i) }
 
                 if (rawSegs.isEmpty()) {
-                    markedParagraphs.add(para)
+                    markedParagraphs.add(if (noisePrefix.isNotEmpty()) "$noisePrefix$rawPara" else para)
+                    if (para.isNotBlank() && !com.multitts.assigner.proxy.attribution.AttributionCoordinator.isLikelyChapterHeading(para)) {
+                        lastCleanParagraph = para
+                    }
                     continue
                 }
 
@@ -668,30 +816,38 @@ object BookResourceExporter {
                         smSpeaker = smRes.speakerKey,
                         smConfidence = smRes.confidence,
                         smReason = smRes.reason,
-                        activeCandidates = mergedCands
+                        activeCandidates = mergedCands,
+                        prevParagraphHash = prevPHash
                     )
                     hardItems.add(item)
                     paraHardItems.add(item)
                     markerBySegmentIndex[seg.indexInParagraph] = "[#$id:$typeTag|$pHash|$uHash]"
                 }
 
-                if (paraHardItems.isEmpty()) {
-                    markedParagraphs.add(para)
+                val baseMarked = if (paraHardItems.isEmpty()) {
+                    if (noisePrefix.isNotEmpty()) rawPara else para
                 } else {
                     itemsByPara[pIdx] = paraHardItems
-                    markedParagraphs.add(injectMarkersIntoParagraph(para, rawSegs, markerBySegmentIndex))
+                    injectMarkersIntoParagraph(para, rawSegs, markerBySegmentIndex)
+                }
+                markedParagraphs.add(if (noisePrefix.isNotEmpty()) "$noisePrefix$baseMarked" else baseMarked)
+                if (para.isNotBlank() && !com.multitts.assigner.proxy.attribution.AttributionCoordinator.isLikelyChapterHeading(para)) {
+                    lastCleanParagraph = para
                 }
             }
 
             grandTotalDialogues += chapTotalDialogues
             grandTotalHard += hardItems.size
+            grandTotalNoiseSuspects += noiseSuspects.size
             chapterAnalyses.add(
                 ChapterHardDialogueAnalysis(
                     chapter = chapter,
                     totalDialogues = chapTotalDialogues,
                     hardItems = hardItems,
                     markedParagraphs = markedParagraphs,
-                    itemsByParagraphZeroBased = itemsByPara
+                    itemsByParagraphZeroBased = itemsByPara,
+                    noiseSuspects = noiseSuspects,
+                    noiseSuspectsByParagraphZeroBased = noiseByPara
                 )
             )
             onChapterProgress(chIdx + 1, chapters.size)
@@ -702,7 +858,8 @@ object BookResourceExporter {
             filterMode = filterMode,
             chapters = chapterAnalyses,
             totalDialogues = grandTotalDialogues,
-            totalHardDialogues = grandTotalHard
+            totalHardDialogues = grandTotalHard,
+            totalNoiseSuspects = grandTotalNoiseSuspects
         )
     }
 
@@ -788,32 +945,40 @@ object BookResourceExporter {
         totalChapters: Int,
         totalDialogues: Int,
         totalHardDialogues: Int,
+        totalNoiseSuspects: Int,
         savedPct: Int?
     ): String {
         val skipNote = if (savedPct != null) "（已跳过 $savedPct% 明确显式句）" else ""
+        val noiseNote = if (totalNoiseSuspects > 0) " | 灰色可疑广告/非正文待审 $totalNoiseSuspects 条" else ""
         return """================================================================================
 【给 AI 的直接任务指令（请先通读再开始标注）】
-你正在为听书 App（MultiTTS 听书助手 v8.0.4+）执行小说《$bookTitle》的对白/心理独白说话人归属预标注。
+你正在为听书 App（MultiTTS 听书助手 v8.0.4+）执行小说《$bookTitle》的对白/心理独白归属与可疑广告甄别预标注。
 - 定位文件版本：$layoutLabel | 筛选档位：$filterLabel
-- 统计范围：共 $totalChapters 章 | 总对白/独白 $totalDialogues 条 | 本文件待标 $totalHardDialogues 条$skipNote
+- 统计范围：共 $totalChapters 章 | 总对白/独白 $totalDialogues 条 | 本文件待标 $totalHardDialogues 条$skipNote$noiseNote
 
 【核心标注规则（强约束）】
 1. 严禁调用任何外部 CLI 或本地小模型（如 Ollama / 本地 GGUF）代判说话人；必须由当前对话中的你亲自通读完整上下文直接裁决。Python 仅用于确定性任务（按章切批、零漏标校验、单章断点与原子合并打包）。
-2. 仅需为下方正文里带 `[#章.序:D|p...|u...]`（对白）或 `[#章.序:T|p...|u...]`（心理独白）标记的句子判定说话人；未带标记的段落直接忽略，不要重新切句、不要改动或省略任何一条标记。
+2. 对白/独白标记：仅需为带 `[#章.序:D|p...|u...]`（对白）或 `[#章.序:T|p...|u...]`（心理独白）的句子判定说话人；未带标记的段落直接忽略，不要重新切句、不要改动或省略任何一条标记。
 3. 具名角色优先：若有配套 `roles.yaml`，说话人必须严格使用其 `name` 标准原名，把别名/绰号/职务归并回标准原名，并保持跨章身份一致。
 4. 未具名龙套：按年龄性别映射至通用池（青年男 / 中年男 / 老年男 / 男童 / 青年女 / 中年女 / 老年女 / 女童），禁止自造普通路人姓名。
 5. 论坛/评论/群聊匿名多路发言：按 `网友1`、`网友2`、`网友3`…独立编号，同一发言人保持编号一致。
 6. 纯拟声词/音效/无语义碎片（如“砰”“哐当”“……”）归 `__NARRATOR__`；信件/日记/公告/短信等书面非人声文本使用简洁自定义名（如 `公告`、`短信`），勿用 `__SYSTEM__`。
 7. 心理独白（`:T`）归思考者本人；状态机初猜仅供参考，请结合完整上下文独立裁决。
+8. 灰色可疑广告/非正文标记 `[#N章.序|p...]`（高置信广告已由本地规则自动跳过，这里仅列出难分清是否属原文的灰色片段）：请结合剧情给出三态裁决之一：
+   - `KEEP`：属正常小说剧情/台词/描写（如剧情内角色提到某网站），保留朗读；
+   - `SKIP`：整段均为广告链接、作者感言、求票或感谢打赏，整段跳过；
+   - `DEL:待删原文子串`（多处用 `||` 分隔，必须精确照抄原文连续子串）：仅删去段内夹杂的局部广告/尾巴，保留同段正文。
 
 【两种直接可导入 App 的输出方式（二选一）】
 方式 A · 本地 Agent 推荐（配合素材包内 `pack_v2_script.py`，体积最小、零漏标）：
-  先输出极简清单文本（每行 `章.序<TAB>说话人`，如 `1.3\t杨间`），再运行：
-  `python pack_v2_script.py --index hard_index.json --answers answers.tsv --model AI_MODEL --out ${sanitizeFileName(bookTitle)}_script.json.gz`
-  或直接输出 Schema v2 无缩进 JSON / `.json.gz`：
-  {"v":2,"b":"$bookTitle","m":"AI_MODEL","d":"AI_DIRECT","s":["主角名","配角名","青年男","__NARRATOR__"],"e":{"1":[["p8f3a1c20b4e","u7d219e4a10f",0],["p3c11a8b90de","u4b02f11a9e3",1,1]]}}
+  在同一个 `answers.tsv` 中输出极简清单：
+  - 对白行：`章.序<TAB>说话人`（如 `1.3\t杨间`）
+  - 可疑噪声行：`N章.序<TAB>KEEP` 或 `N章.序<TAB>SKIP` 或 `N章.序<TAB>DEL:要删的广告子串`
+  再运行：`python pack_v2_script.py --index hard_index.json --answers answers.tsv --model AI_MODEL --out ${sanitizeFileName(bookTitle)}_script.json.gz`
+  或直接输出 Schema v2 无缩进 JSON / `.json.gz`（含可选顶层清洗表 `c`）：
+  {"v":2,"b":"$bookTitle","m":"AI_MODEL","d":"AI_DIRECT","s":["主角名","青年男"],"e":{"1":[["p8f3a1c20b4e","u7d219e4a10f",0]]},"c":{"p1a2b3c4d5e6":"S","p2b3c4d5e6f7":["D","请记住本书首发域名：www.xxx.cc。"]}}
 方式 B · 网页聊天框零脚本直导（复制保存为 `.txt` 即可直接导入 App）：
-  首行写 `# book: $bookTitle`，随后每行输出 `章号<TAB>p指纹<TAB>u指纹<TAB>说话人`（心理独白在行尾追加 `<TAB>T`）。
+  首行写 `# book: $bookTitle`，随后每行输出 `章号<TAB>p指纹<TAB>u指纹<TAB>说话人`（心理独白行尾追加 `<TAB>T`），可疑噪声行写 `p指纹<TAB>KEEP|SKIP|DEL:待删子串`。
 - 禁止出现 `"SM_FALLBACK"`；原样复用标记中的 `p...` 和 `u...` 指纹，绝不改动。
 ================================================================================
 
@@ -841,20 +1006,27 @@ object BookResourceExporter {
                 totalChapters = summary.chapters.size,
                 totalDialogues = summary.totalDialogues,
                 totalHardDialogues = summary.totalHardDialogues,
+                totalNoiseSuspects = summary.totalNoiseSuspects,
                 savedPct = savedPct
             )
         )
 
         for (chAna in summary.chapters) {
-            if (chAna.hardItems.isEmpty()) continue
+            if (chAna.hardItems.isEmpty() && chAna.noiseSuspects.isEmpty()) continue
             val ch = chAna.chapter
             sb.append("========== 第").append(ch.chapterIndexOneBased).append("章 ")
                 .append(ch.title).append(" （待标 ").append(chAna.hardItems.size)
-                .append(" / 共 ").append(chAna.totalDialogues).append(" 句） ==========\n")
+                .append(" / 共 ").append(chAna.totalDialogues).append(" 句")
+            if (chAna.noiseSuspects.isNotEmpty()) {
+                sb.append(" | 可疑广告 ").append(chAna.noiseSuspects.size).append(" 条")
+            }
+            sb.append("） ==========\n")
 
-            val hardParaIndices = chAna.itemsByParagraphZeroBased.keys.sorted()
+            val targetParaIndices = (chAna.itemsByParagraphZeroBased.keys + chAna.noiseSuspectsByParagraphZeroBased.keys)
+                .distinct()
+                .sorted()
             val mergedWindows = ArrayList<IntRange>()
-            for (pIdx in hardParaIndices) {
+            for (pIdx in targetParaIndices) {
                 val start = (pIdx - contextBefore).coerceAtLeast(0)
                 val end = (pIdx + contextAfter).coerceAtMost(ch.paragraphs.lastIndex)
                 if (mergedWindows.isNotEmpty() && start <= mergedWindows.last().last + 1) {
@@ -867,12 +1039,14 @@ object BookResourceExporter {
 
             mergedWindows.forEachIndexed { wIdx, win ->
                 val itemsInWin = ArrayList<HardDialogueItem>()
+                val noiseInWin = ArrayList<SuspectNoiseItem>()
                 val candsInWin = LinkedHashSet<String>()
                 for (p in win) {
                     chAna.itemsByParagraphZeroBased[p]?.forEach { item ->
                         itemsInWin.add(item)
                         candsInWin.addAll(item.activeCandidates)
                     }
+                    chAna.noiseSuspectsByParagraphZeroBased[p]?.let { noiseInWin.add(it) }
                 }
                 sb.append("--- [块 ").append(wIdx + 1)
                     .append(" | 坐标: 第").append(ch.chapterIndexOneBased).append("章 P")
@@ -895,6 +1069,15 @@ object BookResourceExporter {
                             val t = if (item.segmentType == "THOUGHT") "T" else "D"
                             val pct = (item.smConfidence * 100).toInt()
                             "#${item.id}($t)=${item.smSpeaker}(${pct}%·${item.smReason.take(18)})"
+                        }
+                    )
+                    sb.append('\n')
+                }
+                if (noiseInWin.isNotEmpty()) {
+                    sb.append("> 可疑非正文待审(KEEP/SKIP/DEL): ")
+                    sb.append(
+                        noiseInWin.joinToString(" ; ") { n ->
+                            "#${n.id}(P${n.paragraphIndexOneBased}·${n.suspectReason})"
                         }
                     )
                     sb.append('\n')
@@ -922,17 +1105,23 @@ object BookResourceExporter {
                 totalChapters = summary.chapters.size,
                 totalDialogues = summary.totalDialogues,
                 totalHardDialogues = summary.totalHardDialogues,
+                totalNoiseSuspects = summary.totalNoiseSuspects,
                 savedPct = savedPct
             )
         )
 
-        sb.append("## 快速定位索引（按章列出全部待标疑难句）\n")
+        sb.append("## 快速定位索引（按章列出全部待标疑难句与灰色可疑片段）\n")
         for (chAna in summary.chapters) {
-            if (chAna.hardItems.isEmpty()) continue
+            if (chAna.hardItems.isEmpty() && chAna.noiseSuspects.isEmpty()) continue
             sb.append("- 第").append(chAna.chapter.chapterIndexOneBased).append("章 ")
-                .append(chAna.chapter.title).append(" (").append(chAna.hardItems.size).append("条): ")
-                .append(chAna.hardItems.joinToString(", ") { "#${it.id}(P${it.paragraphIndexOneBased})" })
-                .append('\n')
+                .append(chAna.chapter.title).append(" (对白").append(chAna.hardItems.size).append("条")
+            if (chAna.noiseSuspects.isNotEmpty()) {
+                sb.append("/可疑").append(chAna.noiseSuspects.size).append("条")
+            }
+            sb.append("): ")
+            val allTags = chAna.hardItems.map { "#${it.id}(P${it.paragraphIndexOneBased})" } +
+                chAna.noiseSuspects.map { "#${it.id}(P${it.paragraphIndexOneBased})" }
+            sb.append(allTags.joinToString(", ")).append('\n')
         }
         sb.append("\n## 全文正文（原位标记）\n\n")
 
@@ -940,7 +1129,11 @@ object BookResourceExporter {
             val ch = chAna.chapter
             sb.append("########## 第").append(ch.chapterIndexOneBased).append("章 ")
                 .append(ch.title).append(" （待标 ").append(chAna.hardItems.size)
-                .append(" / 共 ").append(chAna.totalDialogues).append(" 句） ##########\n")
+                .append(" / 共 ").append(chAna.totalDialogues).append(" 句")
+            if (chAna.noiseSuspects.isNotEmpty()) {
+                sb.append(" | 可疑 ").append(chAna.noiseSuspects.size).append(" 条")
+            }
+            sb.append("） ##########\n")
             for (pIdx in chAna.markedParagraphs.indices) {
                 val line = chAna.markedParagraphs[pIdx]
                 if (line.isBlank()) continue
@@ -959,6 +1152,11 @@ object BookResourceExporter {
                     }
                     sb.append('\n')
                 }
+                val noise = chAna.noiseSuspectsByParagraphZeroBased[pIdx]
+                if (noise != null) {
+                    sb.append("  > 可疑待审: #").append(noise.id).append(" (").append(noise.suspectReason)
+                        .append(") -> 输出 KEEP / SKIP / DEL:待删子串\n")
+                }
             }
             sb.append('\n')
         }
@@ -976,9 +1174,10 @@ object BookResourceExporter {
             put("totalChapters", summary.chapters.size)
             put("totalDialogues", summary.totalDialogues)
             put("totalHardDialogues", summary.totalHardDialogues)
+            put("totalNoiseSuspects", summary.totalNoiseSuspects)
             put("chapters", buildJsonArray {
                 for (chAna in summary.chapters) {
-                    if (chAna.hardItems.isEmpty()) continue
+                    if (chAna.hardItems.isEmpty() && chAna.noiseSuspects.isEmpty()) continue
                     add(buildJsonObject {
                         put("chapterIndex", chAna.chapter.chapterIndexOneBased)
                         put("title", chAna.chapter.title)
@@ -991,9 +1190,24 @@ object BookResourceExporter {
                                     add(JsonPrimitive(if (item.segmentType == "THOUGHT") 1 else 0))
                                     add(JsonPrimitive(item.paragraphIndexOneBased))
                                     add(JsonPrimitive(item.smSpeaker))
+                                    if (item.prevParagraphHash.isNotEmpty()) {
+                                        add(JsonPrimitive(item.prevParagraphHash))
+                                    }
                                 })
                             }
                         })
+                        if (chAna.noiseSuspects.isNotEmpty()) {
+                            put("noiseSuspects", buildJsonArray {
+                                for (n in chAna.noiseSuspects) {
+                                    add(buildJsonArray {
+                                        add(JsonPrimitive(n.id))
+                                        add(JsonPrimitive(n.paragraphHash))
+                                        add(JsonPrimitive(n.paragraphIndexOneBased))
+                                        add(JsonPrimitive(n.suspectReason))
+                                    })
+                                }
+                            })
+                        }
                     })
                 }
             })
@@ -1196,7 +1410,8 @@ $spineItems  </spine>
                         filterMode = analysis.filterMode,
                         chapters = slice,
                         totalDialogues = slice.sumOf { it.totalDialogues },
-                        totalHardDialogues = slice.sumOf { it.hardItems.size }
+                        totalHardDialogues = slice.sumOf { it.hardItems.size },
+                        totalNoiseSuspects = slice.sumOf { it.noiseSuspects.size }
                     )
                     if (includeCompact) {
                         writeZipTextEntry(
@@ -1261,8 +1476,10 @@ $spineItems  </spine>
   python pack_v2_script.py --index hard_index.json --answers answers_dir/ --allow-partial --out partial_script.json.gz
 
 答案文件每行支持以下任意格式（自动跳过空行与 # 注释行）：
-  1) 极简 ID 映射：1.3<TAB>杨间        （也兼容 1#3<TAB>杨间 或 1.3<TAB>杨间<TAB>T）
-  2) 双指纹直写：  p8f3a1c20b4e<TAB>u7d219e4a10f<TAB>杨间[<TAB>T]
+  1) 极简对白 ID 映射：1.3<TAB>杨间        （也兼容 1#3<TAB>杨间 或 1.3<TAB>杨间<TAB>T）
+  2) 对白双指纹直写：  p8f3a1c20b4e<TAB>u7d219e4a10f<TAB>杨间[<TAB>T]
+  3) 可疑广告清洗 ID： N1.1<TAB>KEEP | SKIP | DEL:待删子串1||待删子串2 | SET:保留正文
+  4) 可疑广告指纹直写：p8f3a1c20b4e<TAB>KEEP | SKIP | DEL:待删子串 | SET:保留正文
 '''
 import argparse, glob, gzip, json, os, sys, time
 
@@ -1279,8 +1496,26 @@ def collect_files(inputs):
             out.extend(matched if matched else [p])
     return out
 
+def parse_clean_cmd(cmd_str):
+    t = cmd_str.strip()
+    if not t:
+        return None
+    up = t.upper()
+    if up in ("K", "KEEP"):
+        return "K"
+    if up in ("S", "SKIP"):
+        return "S"
+    if up.startswith("DEL:") or up.startswith("TRIM:"):
+        payload = t.split(":", 1)[1].strip()
+        subs = [s.strip() for s in payload.split("||") if s.strip()]
+        return ["D"] + subs if subs else None
+    if up.startswith("SET:") or up.startswith("REPLACE:"):
+        payload = t.split(":", 1)[1].strip()
+        return ["R", payload] if payload else "S"
+    return None
+
 def main():
-    ap = argparse.ArgumentParser(description="校验并打包 MultiTTS Schema v2 预标注剧本")
+    ap = argparse.ArgumentParser(description="校验并打包 MultiTTS Schema v2 预标注剧本（含可疑广告清洗表 c）")
     ap.add_argument("--index", default="hard_index.json", help="素材包内的 hard_index.json 路径")
     ap.add_argument("--answers", nargs="+", required=True, help="AI 产出的标注文件或目录（支持多个）")
     ap.add_argument("--model", default="EXTERNAL_AI", help="标注模型标识")
@@ -1294,16 +1529,26 @@ def main():
     book_title = idx_doc.get("bookTitle", "").strip()
     by_id = {}
     by_pair = {}
+    noise_by_id = {}
+    noise_by_phash = {}
     for ch in idx_doc.get("chapters", []):
         ci = int(ch["chapterIndex"])
         for row in ch.get("items", []):
             item_id, p_hash, u_hash, seg_type = str(row[0]), str(row[1]).lower(), str(row[2]).lower(), int(row[3])
-            meta = (ci, item_id, p_hash, u_hash, seg_type)
+            q_hash = str(row[6]).lower() if len(row) >= 7 and isinstance(row[6], str) and len(row[6]) == 12 and row[6].lower().startswith("q") else ""
+            meta = (ci, item_id, p_hash, u_hash, seg_type, q_hash)
             by_id[item_id] = meta
             by_id[item_id.replace(".", "#")] = meta
             by_pair[(p_hash, u_hash)] = meta
+        for nrow in ch.get("noiseSuspects", []):
+            n_id, np_hash = str(nrow[0]), str(nrow[1]).lower()
+            noise_by_id[n_id] = (n_id, np_hash)
+            noise_by_id[n_id.upper()] = (n_id, np_hash)
+            noise_by_phash[np_hash] = (n_id, np_hash)
 
     resolved = {}
+    resolved_clean = {}
+    resolved_noise_ids = set()
     duplicates = []
     unknown_keys = []
     files = collect_files(args.answers)
@@ -1316,11 +1561,32 @@ def main():
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
-                cols = [c.strip() for c in line.split("\t") if c.strip()]
-                if len(cols) < 2:
-                    cols = [c.strip() for c in line.split() if c.strip()]
+                if "\t" in line:
+                    cols = [c.strip() for c in line.split("\t") if c.strip()]
+                else:
+                    cols = [c.strip() for c in line.split(None, 2) if c.strip()]
                 if len(cols) < 2:
                     continue
+
+                k0 = cols[0].lstrip("#")
+                # 1. 可疑广告/非正文清洗裁决（按 N章.序 或 pHash）
+                if k0.upper() in noise_by_id:
+                    n_id, np_hash = noise_by_id[k0.upper()]
+                    cmd_val = parse_clean_cmd(" ".join(cols[1:]))
+                    if cmd_val is None:
+                        sys.exit(f"错误：{fp}:{lineno} 无效清洗指令 `{cols[1:]}`（须为 KEEP / SKIP / DEL:子串 / SET:正文）")
+                    resolved_clean[np_hash] = cmd_val
+                    resolved_noise_ids.add(n_id)
+                    continue
+                if len(k0) == 12 and k0.lower().startswith("p") and not (len(cols[1]) == 12 and cols[1].lower().startswith("u")):
+                    cmd_val = parse_clean_cmd(" ".join(cols[1:]))
+                    if cmd_val is not None:
+                        np_hash = k0.lower()
+                        resolved_clean[np_hash] = cmd_val
+                        if np_hash in noise_by_phash:
+                            resolved_noise_ids.add(noise_by_phash[np_hash][0])
+                        continue
+
                 meta = None
                 speaker = ""
                 type_override = None
@@ -1330,8 +1596,7 @@ def main():
                     if len(cols) >= 4:
                         type_override = 1 if cols[3].upper() in ("1", "T", "THOUGHT") else 0
                 else:
-                    key = cols[0].lstrip("#")
-                    meta = by_id.get(key)
+                    meta = by_id.get(k0)
                     speaker = cols[1]
                     if len(cols) >= 3:
                         type_override = 1 if cols[2].upper() in ("1", "T", "THOUGHT") else 0
@@ -1340,11 +1605,11 @@ def main():
                     continue
                 if not speaker or speaker == "SM_FALLBACK":
                     sys.exit(f"错误：{fp}:{lineno} 非法说话人 `{speaker}`")
-                ci, item_id, p_hash, u_hash, seg_type = meta
+                ci, item_id, p_hash, u_hash, seg_type, q_hash = meta
                 final_type = seg_type if type_override is None else type_override
                 if item_id in resolved:
                     duplicates.append(item_id)
-                resolved[item_id] = (ci, p_hash, u_hash, speaker, final_type)
+                resolved[item_id] = (ci, p_hash, u_hash, speaker, final_type, q_hash)
 
     if unknown_keys:
         print(f"警告：存在 {len(unknown_keys)} 条清单外键（前 5 条）：{unknown_keys[:5]}", file=sys.stderr)
@@ -1353,19 +1618,28 @@ def main():
 
     all_canonical_ids = {str(row[0]) for ch in idx_doc.get("chapters", []) for row in ch.get("items", [])}
     missing = sorted(all_canonical_ids - set(resolved.keys()))
-    if missing and not args.allow_partial:
-        sys.exit(f"校验失败：漏标 {len(missing)} 条（前 10 条：{missing[:10]}）。如需先打包部分章节请加 --allow-partial")
+    all_noise_ids = {str(nrow[0]) for ch in idx_doc.get("chapters", []) for nrow in ch.get("noiseSuspects", [])}
+    missing_noise = sorted(all_noise_ids - resolved_noise_ids)
+    if (missing or missing_noise) and not args.allow_partial:
+        sys.exit(f"校验失败：漏标对白 {len(missing)} 条（{missing[:6]}）、漏标可疑广告 {len(missing_noise)} 条（{missing_noise[:6]}）。如需部分打包请加 --allow-partial")
+
+    pair_counts = {}
+    for _, p_hash, u_hash, _, _, _ in resolved.values():
+        pair_counts[(p_hash, u_hash)] = pair_counts.get((p_hash, u_hash), 0) + 1
 
     speakers = []
     spk_to_idx = {}
     by_chap = {}
     for item_id in sorted(resolved.keys(), key=lambda x: tuple(int(p) for p in x.split(".") if p.isdigit())):
-        ci, p_hash, u_hash, speaker, seg_type = resolved[item_id]
+        ci, p_hash, u_hash, speaker, seg_type, q_hash = resolved[item_id]
         if speaker not in spk_to_idx:
             spk_to_idx[speaker] = len(speakers)
             speakers.append(speaker)
         s_idx = spk_to_idx[speaker]
         row = [p_hash, u_hash, s_idx, 1] if seg_type == 1 else [p_hash, u_hash, s_idx]
+        is_standalone = len(p_hash) == 12 and len(u_hash) == 12 and p_hash[1:] == u_hash[1:]
+        if q_hash and (is_standalone or pair_counts.get((p_hash, u_hash), 0) > 1):
+            row.append(q_hash)
         by_chap.setdefault(str(ci), []).append(row)
 
     out_doc = {
@@ -1377,6 +1651,8 @@ def main():
         "s": speakers,
         "e": by_chap,
     }
+    if resolved_clean:
+        out_doc["c"] = resolved_clean
     payload = json.dumps(out_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     tmp_path = args.out + ".tmp"
     if args.out.lower().endswith(".gz"):
@@ -1387,7 +1663,7 @@ def main():
             f.write(payload)
     os.replace(tmp_path, args.out)
     size_kb = os.path.getsize(args.out) / 1024.0
-    print(f"打包完成：{args.out} ({size_kb:.1f} KB) | 章节 {len(by_chap)} | 条目 {len(resolved)} | 角色 {len(speakers)}")
+    print(f"打包完成：{args.out} ({size_kb:.1f} KB) | 章节 {len(by_chap)} | 对白 {len(resolved)} | 清洗 {len(resolved_clean)} | 角色 {len(speakers)}")
 
 if __name__ == "__main__":
     main()
@@ -1408,9 +1684,9 @@ if __name__ == "__main__":
 ## 本包内文件说明
 - 净化正文：与「阅读」实际听书 100% 同源的章节正文（TXT/EPUB）。
 - 疑难对话定位文件：$layoutHint。
-  - 筛选档位：${analysis.filterMode.label}（共 ${analysis.chapters.size} 章，总对白/独白 ${analysis.totalDialogues} 条，待标疑难 **${analysis.totalHardDialogues}** 条）。
-  - 所有标记均由 App 真实切句器生成，格式为 `[#章.序:D|p...|u...]`（对白）或 `[#章.序:T|p...|u...]`（心理独白）。
-- `hard_index.json`：全部待标条目的轻量机器索引（`[id, pHash, uHash, type(0=D,1=T), paraIdx, smGuess]`），便于 Python 校验零漏标与一键打包。
+  - 筛选档位：${analysis.filterMode.label}（共 ${analysis.chapters.size} 章，总对白/独白 ${analysis.totalDialogues} 条，待标疑难 **${analysis.totalHardDialogues}** 条，灰色可疑广告/非正文 **${analysis.totalNoiseSuspects}** 条）。
+  - 对白标记格式为 `[#章.序:D|p...|u...]`（对白）或 `[#章.序:T|p...|u...]`（心理独白）；灰色可疑广告/作者感言标记为 `[#N章.序|p...]`。
+- `hard_index.json`：全部待标对白与可疑广告的轻量机器索引，便于 Python 校验零漏标与一键打包。
 - `roles.yaml`（若已导出）：本书当前角色标准名与别名对照表。
 
 ---
@@ -1431,6 +1707,11 @@ if __name__ == "__main__":
       ["p8f3a1c20b4e", "u7d219e4a10f", 0],
       ["p3c11a8b90de", "u4b02f11a9e3", 1, 1]
     ]
+  },
+  "c": {
+    "p1a2b3c4d5e6": "S",
+    "p2b3c4d5e6f7": "K",
+    "p3c4d5e6f7a8": ["D", "请记住本书首发域名：www.rulianshi.cc。"]
   }
 }
 ```
@@ -1439,7 +1720,11 @@ if __name__ == "__main__":
 - `v`: 固定 `2`；`b`: 书名；`m`: 模型名；`d`: 默认来源标签（禁止填 `"SM_FALLBACK"`）。
 - `s`: 说话人标准名去重字典；条目中用 0-based 整数下标引用（大幅减体积）。
 - `e`: 按章号分组的二维数组，每条直接复用定位文件中的指纹：`[pHash, uHash, speakerIdx]`（对白省略第 4 位；心理独白第 4 位填 `1`）。
-  - 无需抄写中文台词原文！App 听书时通过 `pHash + uHash` 双指纹精确锁定，单字“嗯/好”跨段绝不串角。
+- `c`（可选）：按原始段落指纹 `pHash` 索引的灰色可疑广告/非正文三态清洗表：
+  - `"K"`：确认属于正文（白名单保护，不被误删）；
+  - `"S"`：整段跳过不朗读；
+  - `["D", "待删子串1", ...]`：仅剥离段内夹杂的局部广告/尾巴；
+  - `["R", "删减后完整正文"]`：直接替换为删减后的干净正文。
   - 推荐最后用 `gzip.open("书名_script.json.gz", "wt", encoding="utf-8")` + `separators=(',', ':')` 写出。
 
 ---
@@ -1447,7 +1732,7 @@ if __name__ == "__main__":
 ## 直接发给大模型的提示词模板
 
 ```text
-请根据素材包中的疑难对话定位文件与 roles.yaml，为全部带 `[#章.序:D|p...|u...]` 或 `[#章.序:T|p...|u...]` 标记的句子判定说话人，并输出符合 MultiTTS Schema v2 规范的紧凑预标注脚本（建议 .json.gz）。
+请根据素材包中的疑难对话定位文件与 roles.yaml，为全部带 `[#章.序:D|p...|u...]` / `[#章.序:T|p...|u...]` 的句子判定说话人，并为带 `[#N章.序|p...]` 的灰色可疑广告/作者话术给出三态裁决，最后输出符合 MultiTTS Schema v2 规范的紧凑预标注脚本（建议 .json.gz）。
 
 判定准则：
 1. 具名角色严格使用 roles.yaml 中的标准原名（name），把别名/称呼/职务归并到标准原名。
@@ -1455,7 +1740,8 @@ if __name__ == "__main__":
 3. 论坛/群聊匿名多路发言按 网友1、网友2... 编号并保持同人一致。
 4. 纯拟声词/无语义声音（砰、哐当、……）归 __NARRATOR__；信件/公告/短信等非人声书面内容用简洁自定义名而非 __SYSTEM__。
 5. 标记为 :T 的心理独白归思考者本人，在 v2 条目第 4 位填 1；普通对白 :D 省略第 4 位。
-6. 严格核对 hard_index.json 做到零漏标、零重复，且原样复用 p... 与 u... 指纹，绝不改动。
+6. 标记为 `[#N章.序|p...]` 的灰色可疑片段：正常剧情输出 `KEEP`（对应 `c` 中 `"K"`），整段广告/感言输出 `SKIP`（`"S"`），正文中夹杂局部广告输出 `DEL:待删连续子串`（`["D", "..."]`）。
+7. 严格核对 hard_index.json 做到零漏标、零重复，且原样复用 p... 与 u... 指纹，绝不改动。
 ```
 """
     }

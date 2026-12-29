@@ -111,6 +111,9 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val soundTriggerRules: StateFlow<List<EditableSoundTriggerRule>> = app.soundAndRuleRepository.soundTriggerRules
     val userSoundEffects: StateFlow<List<UserSoundEffectItem>> = app.soundAndRuleRepository.userSoundEffects
     val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = app.soundAndRuleRepository.packAudioAssets
+    val adCustomRules: StateFlow<List<com.multitts.assigner.proxy.rules.CustomAdFilterRule>> = app.adFilterRepository.customRules
+    val adWhitelist: StateFlow<List<com.multitts.assigner.proxy.rules.AdWhitelistEntry>> = app.adFilterRepository.whitelist
+    val adRecentLogs: StateFlow<List<com.multitts.assigner.proxy.rules.AdFilterLogEntry>> = app.adFilterRepository.recentLogs
 
     private val _rulePreview = MutableStateFlow<TextPipelinePreview?>(null)
     val rulePreview: StateFlow<TextPipelinePreview?> = _rulePreview.asStateFlow()
@@ -1297,11 +1300,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 newVoiceName = resolvedVoiceName,
                 newVoiceId = resolvedVoiceId
             )
+            val anchoredChapter = app.coordinator.getAnchoredScriptChapter(logItem.bookName) ?: -1
             app.bookScriptStore.updateSingleEntry(
                 bookTitle = logItem.bookName,
                 utteranceText = logItem.utteranceText,
                 newSpeaker = targetSpeakerName,
-                segmentType = if (logItem.segmentType == com.multitts.assigner.proxy.compat.SegmentType.THOUGHT) "THOUGHT" else "DIALOGUE"
+                chapterIndexHint = anchoredChapter,
+                segmentType = if (logItem.segmentType == com.multitts.assigner.proxy.compat.SegmentType.THOUGHT) "THOUGHT" else "DIALOGUE",
+                paragraphText = logItem.contextSnippet
             )
             // 纠错即联动失效后续预加载缓存，防止一步错引起后续连续串音
             app.chapterPreloader.clearCache()
@@ -1803,6 +1809,117 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 longSentenceSubChunks = longSubChunks
             )
         }
+    }
+
+    fun updateAdFilterSettings(transform: (ProxySettings) -> ProxySettings) {
+        updateSettings(transform)
+        app.coordinator.clearLocalLlmNoiseCache()
+        app.chapterAudioPreloader.invalidateCache()
+    }
+
+    fun addCustomAdRule(name: String, pattern: String, isRegex: Boolean, wholeParagraph: Boolean) {
+        viewModelScope.launch {
+            runCatching {
+                app.adFilterRepository.addCustomRule(name, pattern, isRegex, wholeParagraph)
+            }.onSuccess {
+                app.coordinator.clearLocalLlmNoiseCache()
+                app.chapterAudioPreloader.invalidateCache()
+                postNotice("已添加自定义屏蔽规则：${it.name}")
+            }.onFailure { e ->
+                postNotice("添加失败：${errMsg(e)}")
+            }
+        }
+    }
+
+    fun updateCustomAdRule(rule: com.multitts.assigner.proxy.rules.CustomAdFilterRule) {
+        viewModelScope.launch {
+            runCatching {
+                app.adFilterRepository.updateCustomRule(rule)
+            }.onSuccess {
+                app.coordinator.clearLocalLlmNoiseCache()
+                app.chapterAudioPreloader.invalidateCache()
+                postNotice("已更新屏蔽规则：${rule.name}")
+            }.onFailure { e ->
+                postNotice("更新失败：${errMsg(e)}")
+            }
+        }
+    }
+
+    fun toggleCustomAdRule(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            app.adFilterRepository.toggleCustomRule(id, enabled)
+            app.coordinator.clearLocalLlmNoiseCache()
+            app.chapterAudioPreloader.invalidateCache()
+        }
+    }
+
+    fun deleteCustomAdRule(id: String) {
+        viewModelScope.launch {
+            app.adFilterRepository.deleteCustomRule(id)
+            app.coordinator.clearLocalLlmNoiseCache()
+            app.chapterAudioPreloader.invalidateCache()
+            postNotice("已删除自定义屏蔽规则")
+        }
+    }
+
+    fun addAdWhitelist(phrase: String, isRegex: Boolean = false) {
+        viewModelScope.launch {
+            runCatching {
+                app.adFilterRepository.addWhitelistEntry(phrase, isRegex)
+            }.onSuccess {
+                app.coordinator.clearLocalLlmNoiseCache()
+                app.chapterAudioPreloader.invalidateCache()
+                postNotice("已加入防误杀白名单：${it.phrase.take(18)}")
+            }.onFailure { e ->
+                postNotice("添加白名单失败：${errMsg(e)}")
+            }
+        }
+    }
+
+    fun toggleAdWhitelist(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            app.adFilterRepository.toggleWhitelistEntry(id, enabled)
+            app.coordinator.clearLocalLlmNoiseCache()
+            app.chapterAudioPreloader.invalidateCache()
+        }
+    }
+
+    fun deleteAdWhitelist(id: String) {
+        viewModelScope.launch {
+            app.adFilterRepository.deleteWhitelistEntry(id)
+            app.coordinator.clearLocalLlmNoiseCache()
+            app.chapterAudioPreloader.invalidateCache()
+            postNotice("已移出白名单")
+        }
+    }
+
+    fun clearAdFilterLogs() {
+        app.adFilterRepository.clearRecentLogs()
+    }
+
+    fun previewAdFilterLines(
+        rawMultiLine: String,
+        treatAsChapterBoundary: Boolean
+    ): List<com.multitts.assigner.proxy.rules.NoiseFilterResult> {
+        val st = settings.value
+        val activeBook = st.activeBookTitle.ifBlank { "默认小说" }
+        val custom = app.adFilterRepository.currentCustomRules()
+        val white = app.adFilterRepository.currentWhitelist()
+        return rawMultiLine.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { line ->
+                val scriptDir = app.bookScriptStore.lookupCleanDirective(activeBook, line)
+                com.multitts.assigner.proxy.rules.AdAndNoiseFilterEngine.evaluateParagraph(
+                    rawParagraph = line,
+                    settings = st,
+                    customRules = custom,
+                    whitelist = white,
+                    scriptDirective = scriptDir,
+                    isChapterBoundary = treatAsChapterBoundary
+                )
+            }
+            .toList()
     }
 
     fun refreshRolesSnapshot() {
