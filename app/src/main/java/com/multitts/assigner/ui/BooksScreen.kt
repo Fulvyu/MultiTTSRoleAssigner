@@ -17,25 +17,33 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,7 +54,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.BookshelfLayoutMode
 import com.multitts.assigner.data.model.LegadoBookInfo
 import com.multitts.assigner.data.model.LegadoBridgeState
 import com.multitts.assigner.data.model.LegadoConnectionMode
@@ -63,9 +71,11 @@ import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.ui.components.BentoCard
-import com.multitts.assigner.ui.components.BentoNestedTile
+import com.multitts.assigner.ui.components.BentoSearchField
 import com.multitts.assigner.ui.components.BentoSegmentedBar
 import com.multitts.assigner.ui.components.BentoStatusHeroCard
+import com.multitts.assigner.ui.components.BookCoverImage
+import com.multitts.assigner.ui.components.GridBookTile
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import java.text.SimpleDateFormat
@@ -82,12 +92,10 @@ fun BooksScreen(
     onImportBook: () -> Unit,
     onImportScriptToShelf: () -> Unit = {},
     onOpenBook: (Long) -> Unit,
-    onExportBookZip: (Long) -> Unit,
-    onShareBookZip: (Long) -> Unit,
-    onDeleteBook: (Long) -> Unit,
     unreadableLocalBookIds: Set<Long> = emptySet(),
-    onRelinkBookSource: (Long) -> Unit = {},
-    // 合并「阅读」书架联动
+    layoutMode: BookshelfLayoutMode = BookshelfLayoutMode.LIST,
+    onToggleLayoutMode: () -> Unit = {},
+    // 阅读书架联动
     legadoState: LegadoBridgeState = LegadoBridgeState(),
     appSettings: AppSettings = AppSettings(),
     onRefreshLegado: () -> Unit = {},
@@ -100,8 +108,11 @@ fun BooksScreen(
     onStopBackgroundScan: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
-    var pendingDeleteBook by remember { mutableStateOf<BookProjectEntity?>(null) }
     var booksSubTab by remember { mutableStateOf(0) } // 0 = 我的书库, 1 = 阅读书架
+    var searchExpanded by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showLegadoConnectionDialog by remember { mutableStateOf(false) }
 
     androidx.compose.runtime.LaunchedEffect(booksSubTab) {
         if (booksSubTab == 1 &&
@@ -123,27 +134,174 @@ fun BooksScreen(
     val totalAssigned = remember(books) { books.sumOf { it.assignedCount } }
     val assignedRatio = if (totalRoles > 0) (totalAssigned.toFloat() / totalRoles).coerceIn(0f, 1f) else 0f
 
+    val filteredBooks = remember(books, searchQuery) {
+        if (searchQuery.isBlank()) {
+            books
+        } else {
+            books.filter { b ->
+                b.title.contains(searchQuery, ignoreCase = true) ||
+                    b.author.contains(searchQuery, ignoreCase = true) ||
+                    b.fileName.contains(searchQuery, ignoreCase = true)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.canvas)
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = "书库",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
-
             Spacer(modifier = Modifier.height(10.dp))
+
+            // 顶栏：左侧书库标题，右侧布局切换 / 搜索 / 更多菜单
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "书库",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onToggleLayoutMode) {
+                        Icon(
+                            imageVector = if (layoutMode == BookshelfLayoutMode.GRID) {
+                                Icons.AutoMirrored.Filled.ViewList
+                            } else {
+                                Icons.Default.GridView
+                            },
+                            contentDescription = if (layoutMode == BookshelfLayoutMode.GRID) {
+                                "切换为列表视图"
+                            } else {
+                                "切换为宫格视图"
+                            },
+                            tint = palette.textPrimary
+                        )
+                    }
+                    IconButton(onClick = {
+                        if (searchExpanded) {
+                            searchExpanded = false
+                            searchQuery = ""
+                        } else {
+                            searchExpanded = true
+                        }
+                    }) {
+                        Icon(
+                            imageVector = if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
+                            contentDescription = if (searchExpanded) "关闭搜索" else "搜索书库",
+                            tint = if (searchExpanded) palette.accent else palette.textPrimary
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "更多操作",
+                                tint = palette.textPrimary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            containerColor = palette.card
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("导入本地小说 (TXT/EPUB)", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Add, contentDescription = null, tint = palette.accent)
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onImportBook()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导入外部预标注剧本", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent)
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onImportScriptToShelf()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("刷新阅读书架", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = palette.textSecondary)
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onRefreshLegado()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("阅读连接设置", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Link, contentDescription = null, tint = palette.textSecondary)
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showLegadoConnectionDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (layoutMode == BookshelfLayoutMode.GRID) "切换为列表视图" else "切换为宫格视图",
+                                        color = palette.textPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (layoutMode == BookshelfLayoutMode.GRID) {
+                                            Icons.AutoMirrored.Filled.ViewList
+                                        } else {
+                                            Icons.Default.GridView
+                                        },
+                                        contentDescription = null,
+                                        tint = palette.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onToggleLayoutMode()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
             BentoSegmentedBar(
                 items = listOf(0, 1),
                 selected = booksSubTab,
-                labelProvider = { idx -> if (idx == 0) "我的书库 (${books.size})" else "阅读书架" },
+                labelProvider = { idx ->
+                    if (idx == 0) {
+                        "我的书库 (${books.size})"
+                    } else if (legadoState.books.isNotEmpty()) {
+                        "阅读书架 (${legadoState.books.size})"
+                    } else {
+                        "阅读书架"
+                    }
+                },
                 onSelect = { booksSubTab = it }
             )
+
+            if (searchExpanded) {
+                Spacer(modifier = Modifier.height(10.dp))
+                BentoSearchField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = if (booksSubTab == 0) "搜索书名、作者或文件名..." else "搜索阅读书架的书名、作者或书源..."
+                )
+            }
 
             backgroundScanProgress?.let { prog ->
                 Spacer(modifier = Modifier.height(10.dp))
@@ -203,6 +361,8 @@ fun BooksScreen(
                     localProjects = books,
                     settings = appSettings,
                     activeBookId = activeBookId,
+                    layoutMode = layoutMode,
+                    externalSearchQuery = searchQuery,
                     onSetActiveBook = onSetActiveBook,
                     onRefresh = onRefreshLegado,
                     onUpdateConnection = onUpdateLegadoConnection,
@@ -211,231 +371,278 @@ fun BooksScreen(
                     onOpenLinkedProject = onOpenBook
                 )
             }
+        } else if (layoutMode == BookshelfLayoutMode.GRID) {
+            // 3×3 宫格视图：精简纯净的封面书架
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 16.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (filteredBooks.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        EmptyBooksPlaceholderCard(
+                            isFilteredEmpty = books.isNotEmpty() && searchQuery.isNotBlank(),
+                            onImportBook = onImportBook
+                        )
+                    }
+                } else {
+                    items(filteredBooks, key = { it.id }) { book ->
+                        GridBookTile(
+                            title = book.title,
+                            author = book.author,
+                            localCoverPath = book.localCoverPath,
+                            coverUrl = book.coverUrl,
+                            isActiveListening = (book.id == activeBookId),
+                            onClick = { onOpenBook(book.id) }
+                        )
+                    }
+                }
+            }
         } else {
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // 1. 顶部 Bento 状态主卡 + 外部预标注剧本直导快捷入口
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BentoStatusHeroCard(
-                        availableVoiceCount = availableVoiceCount,
-                        enabledEngineCount = enabledEngineCodes.size,
-                        totalEngineCount = engines.size.coerceAtLeast(1),
-                        onImportClick = onImportBook
-                    )
-                    OutlinedButton(
-                        onClick = onImportScriptToShelf,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = null,
-                            tint = palette.accent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "导入外部 AI 预标注剧本（自动建书并补录角色配音）",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.accent
-                        )
-                    }
-                }
-            }
-
-            // 2. 双栏统计指标卡片（书库数量 + 累计配角进度）
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    BentoCard(
-                        modifier = Modifier.weight(1f),
-                        cornerRadius = 20.dp,
-                        contentPadding = PaddingValues(14.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                contentDescription = null,
-                                tint = palette.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "独立书库",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.textSecondary
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                text = "${books.size}",
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = palette.textPrimary
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "本小说",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary,
-                                modifier = Modifier.padding(bottom = 4.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "一书一档互不串音",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary
-                        )
-                    }
-
-                    BentoCard(
-                        modifier = Modifier.weight(1f),
-                        cornerRadius = 20.dp,
-                        contentPadding = PaddingValues(14.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.People,
-                                contentDescription = null,
-                                tint = palette.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "累计配角",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.textSecondary
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                text = "$totalAssigned",
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = palette.textPrimary
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "/ $totalRoles",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary,
-                                modifier = Modifier.padding(bottom = 4.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(palette.nestedTile)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(assignedRatio)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(palette.accent)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. 书籍列表或空态提示卡
-            if (books.isEmpty()) {
+            // 列表视图：保留统计卡片与简洁带封面的书籍列表
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 16.dp),
+                contentPadding = PaddingValues(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 item {
-                    BentoCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 22.dp,
-                        contentPadding = PaddingValues(vertical = 32.dp, horizontal = 20.dp)
-                    ) {
-                        Column(
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BentoStatusHeroCard(
+                            availableVoiceCount = availableVoiceCount,
+                            enabledEngineCount = enabledEngineCodes.size,
+                            totalEngineCount = engines.size.coerceAtLeast(1),
+                            onImportClick = onImportBook
+                        )
+                        OutlinedButton(
+                            onClick = onImportScriptToShelf,
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.accentSoft),
-                                contentAlignment = Alignment.Center
-                            ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "导入外部 AI 预标注剧本（自动建书并补录角色配音）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        BentoCard(
+                            modifier = Modifier.weight(1f),
+                            cornerRadius = 20.dp,
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.MenuBook,
                                     contentDescription = null,
                                     tint = palette.accent,
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "独立书库",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textSecondary
                                 )
                             }
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = "还没有导入任何小说",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary
-                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                Text(
+                                    text = "${books.size}",
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = palette.textPrimary
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "本小说",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "点击上方蓝色「导入小说」按钮选择 TXT 或 EPUB\n12 层本地中文 NER 将自动识别人物并匹配音色",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "一书一档互不串音",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = palette.textSecondary
                             )
                         }
+
+                        BentoCard(
+                            modifier = Modifier.weight(1f),
+                            cornerRadius = 20.dp,
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.People,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "累计配角",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                Text(
+                                    text = "$totalAssigned",
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = palette.textPrimary
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "/ $totalRoles",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(palette.nestedTile)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(assignedRatio)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(palette.accent)
+                                )
+                            }
+                        }
                     }
                 }
-            } else {
-                items(books, key = { it.id }) { book ->
-                    BentoBookCard(
-                        book = book,
-                        isActiveListening = (book.id == activeBookId),
-                        isSourceMissing = book.id in unreadableLocalBookIds,
-                        onSetActiveBook = { onSetActiveBook(book.id) },
-                        onRelinkSource = { onRelinkBookSource(book.id) },
-                        onClick = { onOpenBook(book.id) },
-                        onExport = { onExportBookZip(book.id) },
-                        onShare = { onShareBookZip(book.id) },
-                        onDelete = { pendingDeleteBook = book }
-                    )
+
+                if (filteredBooks.isEmpty()) {
+                    item {
+                        EmptyBooksPlaceholderCard(
+                            isFilteredEmpty = books.isNotEmpty() && searchQuery.isNotBlank(),
+                            onImportBook = onImportBook
+                        )
+                    }
+                } else {
+                    items(filteredBooks, key = { it.id }) { book ->
+                        BentoBookCard(
+                            book = book,
+                            isActiveListening = (book.id == activeBookId),
+                            isSourceMissing = book.id in unreadableLocalBookIds,
+                            onClick = { onOpenBook(book.id) }
+                        )
+                    }
                 }
             }
-        }
         }
     }
 
-    pendingDeleteBook?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteBook = null },
-            title = { Text("确认删除") },
-            text = { Text("确定要删除《${target.title}》及其全部角色配置吗？此操作不可撤销。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onDeleteBook(target.id)
-                    pendingDeleteBook = null
-                }) {
-                    Text("删除", color = palette.danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteBook = null }) {
-                    Text("取消")
-                }
+    if (showLegadoConnectionDialog) {
+        LegadoConnectionDialog(
+            settings = appSettings,
+            onDismiss = { showLegadoConnectionDialog = false },
+            onSaveAndReconnect = { mode, customPkg, httpUrl ->
+                showLegadoConnectionDialog = false
+                onUpdateLegadoConnection(mode, customPkg, httpUrl)
             }
         )
+    }
+}
+
+@Composable
+private fun EmptyBooksPlaceholderCard(
+    isFilteredEmpty: Boolean,
+    onImportBook: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 22.dp,
+        contentPadding = PaddingValues(vertical = 32.dp, horizontal = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(palette.accentSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = if (isFilteredEmpty) "未找到匹配的书籍" else "还没有导入任何小说",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (isFilteredEmpty) {
+                    "请尝试更换书名或作者关键词"
+                } else {
+                    "点击右上角菜单或导入按钮选择 TXT / EPUB\n12 层本地中文 NER 将自动识别人物并匹配音色"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary
+            )
+            if (!isFilteredEmpty) {
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onImportBook,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("导入本地小说", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 
@@ -444,43 +651,41 @@ private fun BentoBookCard(
     book: BookProjectEntity,
     isActiveListening: Boolean,
     isSourceMissing: Boolean = false,
-    onSetActiveBook: () -> Unit,
-    onRelinkSource: () -> Unit = {},
-    onClick: () -> Unit,
-    onExport: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit
+    onClick: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+    val isOnlineLegado = book.legadoBookUrl.isNotBlank() ||
+        book.format.equals("LEGADO", ignoreCase = true) ||
+        book.format.startsWith("阅读")
+    val scannedCount = book.effectiveScannedChapters()
 
     BentoCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 22.dp,
-        borderColor = if (isActiveListening) palette.statusGreen else null,
+        cornerRadius = 20.dp,
         onClick = onClick,
-        contentPadding = PaddingValues(15.dp)
+        contentPadding = PaddingValues(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
+            BookCoverImage(
+                title = book.title,
+                author = book.author,
+                localCoverPath = book.localCoverPath,
+                coverUrl = book.coverUrl,
+                cornerRadius = 8.dp,
+                compactText = true,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isActiveListening) palette.statusGreenBg else palette.accentSoft),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isActiveListening) Icons.Default.Headphones else Icons.AutoMirrored.Filled.MenuBook,
-                    contentDescription = null,
-                    tint = if (isActiveListening) palette.statusGreen else palette.accent,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
+                    .width(54.dp)
+                    .height(74.dp)
+            )
             Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -494,142 +699,54 @@ private fun BentoBookCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    val isOnlineLegado = book.legadoBookUrl.isNotBlank() ||
-                        book.format.equals("LEGADO", ignoreCase = true) ||
-                        book.format.startsWith("阅读")
                     StatusTagChip(
                         text = if (isOnlineLegado) "阅读" else "离线",
                         containerColor = if (isOnlineLegado) palette.accentSoft else palette.nestedTile,
                         textColor = if (isOnlineLegado) palette.accent else palette.textSecondary
                     )
+                }
+
+                val metaSummary = buildList {
+                    if (book.author.isNotBlank()) add(book.author)
+                    if (scannedCount > 0 && book.totalChapters > 0) {
+                        add("已扫 $scannedCount/${book.totalChapters}章")
+                    } else if (scannedCount > 0) {
+                        add("已扫 ${scannedCount}章")
+                    }
+                    if (book.totalChars > 0L) add(formatCharCount(book.totalChars))
+                    add(dateFmt.format(Date(book.updatedAt)))
+                }.joinToString(" · ")
+
+                Text(
+                    text = metaSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusTagChip(
+                        text = "已配 ${book.assignedCount} / ${book.roleCount} 角",
+                        containerColor = palette.accentSoft,
+                        textColor = palette.accent
+                    )
+                    if (isActiveListening) {
+                        StatusTagChip(
+                            text = "🎧 听书中",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                    }
                     if (!isOnlineLegado && isSourceMissing) {
                         StatusTagChip(
                             text = "原文待关联",
                             containerColor = palette.amberSoft,
                             textColor = palette.amber
                         )
-                    }
-                    if (isActiveListening) {
-                        StatusTagChip(
-                            text = "听书中",
-                            containerColor = palette.statusGreenBg,
-                            textColor = palette.statusGreen
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${book.format} · ${formatCharCount(book.totalChars)} · ${dateFmt.format(Date(book.updatedAt))}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (!isActiveListening) {
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onSetActiveBook),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.accentSoft
-                ) {
-                    Text(
-                        text = "设为听书",
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.accent
-                    )
-                }
-                Spacer(modifier = Modifier.width(2.dp))
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Default.DeleteOutline,
-                    contentDescription = "删除",
-                    tint = palette.textSecondary
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        if (isSourceMissing && book.legadoBookUrl.isBlank() && !book.format.startsWith("阅读")) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.amberSoft)
-                    .clickable(onClick = onRelinkSource)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "本地原书权限已失效，点此关联原 TXT/EPUB",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.amber,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "关联原文",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.accent
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-
-        BentoNestedTile(
-            modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 14.dp
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                StatusTagChip(
-                    text = "已配 ${book.assignedCount} / ${book.roleCount} 角",
-                    containerColor = palette.accentSoft,
-                    textColor = palette.accent
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onExport,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, palette.border),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = palette.textPrimary
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("保存Zip", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
-                    }
-                    Button(
-                        onClick = onShare,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accent,
-                            contentColor = Color.White
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("分享", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -718,7 +835,7 @@ fun ScanProgressDialog(
     )
 }
 
-private fun formatCharCount(chars: Long): String {
+internal fun formatCharCount(chars: Long): String {
     return if (chars >= 10000) {
         String.format(Locale.US, "%.1f万字", chars / 10000.0)
     } else {

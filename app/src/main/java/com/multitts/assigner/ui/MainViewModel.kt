@@ -11,6 +11,7 @@ import com.multitts.assigner.data.db.BookProjectEntity
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
+import com.multitts.assigner.data.model.BookshelfLayoutMode
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.LegadoBookInfo
 import com.multitts.assigner.data.model.LegadoBridgeState
@@ -155,6 +156,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _completedBookExport = MutableStateFlow<BookExportResult?>(null)
     val completedBookExport: StateFlow<BookExportResult?> = _completedBookExport.asStateFlow()
 
+    private val _pendingSmallModelVerifyPrompt =
+        MutableStateFlow<com.multitts.assigner.proxy.bridge.BackgroundTaskCoordinator.SmallModelVerifyPrompt?>(null)
+    val pendingSmallModelVerifyPrompt: StateFlow<com.multitts.assigner.proxy.bridge.BackgroundTaskCoordinator.SmallModelVerifyPrompt?> =
+        _pendingSmallModelVerifyPrompt.asStateFlow()
+
     private var lastLegadoAuthority: String? = null
 
     init {
@@ -190,6 +196,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             taskCoordinator.exportReadyEvents.collect { result ->
                 _completedBookExport.value = result
             }
+        }
+        viewModelScope.launch {
+            taskCoordinator.smallModelVerifyPromptEvents.collect { prompt ->
+                _pendingSmallModelVerifyPrompt.value = prompt
+            }
+        }
+    }
+
+    fun dismissSmallModelVerifyPrompt() {
+        _pendingSmallModelVerifyPrompt.value = null
+    }
+
+    fun confirmSmallModelVerifyPrompt() {
+        val prompt = _pendingSmallModelVerifyPrompt.value ?: return
+        _pendingSmallModelVerifyPrompt.value = null
+        taskCoordinator.startSmallModelVerify(
+            bookId = prompt.bookId,
+            bookTitle = prompt.bookTitle,
+            options = com.multitts.assigner.engine.SmallModelVerifyOptions()
+        )
+    }
+
+    fun setBookshelfLayoutMode(mode: BookshelfLayoutMode) {
+        settingsStore.update { it.copy(bookshelfLayoutMode = mode) }
+    }
+
+    fun toggleBookshelfLayoutMode() {
+        val next = if (settings.value.bookshelfLayoutMode == BookshelfLayoutMode.GRID) {
+            BookshelfLayoutMode.LIST
+        } else {
+            BookshelfLayoutMode.GRID
+        }
+        settingsStore.update { it.copy(bookshelfLayoutMode = next) }
+    }
+
+    fun updateBookMetadata(bookId: Long, title: String, author: String) {
+        viewModelScope.launch {
+            repo.updateBookMetadata(bookId, title, author)
+            _toastEvent.tryEmit("书籍详情已更新")
+        }
+    }
+
+    fun updateBookCoverFromUri(bookId: Long, imageUri: Uri) {
+        viewModelScope.launch {
+            repo.updateBookCustomCover(bookId, imageUri)
+                .onSuccess { _toastEvent.tryEmit("书籍封面已更新") }
+                .onFailure { err -> _toastEvent.tryEmit(err.message ?: "更新封面失败") }
+        }
+    }
+
+    fun clearBookCustomCover(bookId: Long) {
+        viewModelScope.launch {
+            repo.clearBookCustomCover(bookId)
+            _toastEvent.tryEmit("已恢复默认封面")
         }
     }
 
@@ -1272,6 +1332,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     errorMessage = null,
                     books = resp.books
                 )
+                viewModelScope.launch {
+                    runCatching { repo.syncLegadoMetadataForLinkedBooks(resp.books) }
+                }
             }.onFailure { err ->
                 _legadoState.value = _legadoState.value.copy(
                     isLoading = false,

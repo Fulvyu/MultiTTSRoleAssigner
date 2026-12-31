@@ -35,8 +35,23 @@ data class BookProjectEntity(
     val legadoBookUrl: String = "",
     val legadoLastChapterIndex: Int = -1,
     val legadoScannedChapters: Int = 0,
-    val sourceUri: String = ""
-)
+    val sourceUri: String = "",
+    val author: String = "",
+    val totalChapters: Int = 0,
+    val scannedChapters: Int = 0,
+    val coverUrl: String = "",
+    val localCoverPath: String = ""
+) {
+    /** 获取有效的已扫描章数（兼容旧版 Legado 记录） */
+    fun effectiveScannedChapters(): Int {
+        return when {
+            scannedChapters > 0 -> scannedChapters
+            legadoScannedChapters > 0 -> legadoScannedChapters
+            legadoLastChapterIndex >= 0 -> legadoLastChapterIndex + 1
+            else -> 0
+        }
+    }
+}
 
 @Entity(
     tableName = "roles",

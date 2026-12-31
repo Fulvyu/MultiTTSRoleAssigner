@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
                 val currentBookScriptStats by viewModel.currentBookScriptStats.collectAsState()
                 val scriptMissingRolesPrompt by viewModel.scriptMissingRolesPrompt.collectAsState()
                 val completedBookExport by viewModel.completedBookExport.collectAsState()
+                val pendingSmallModelVerifyPrompt by viewModel.pendingSmallModelVerifyPrompt.collectAsState()
                 val pendingNewVoiceCount = remember(voices) { voices.count { it.isPendingReview } }
 
                 val activeBookId = remember(books, proxySettings.activeBookId) {
@@ -211,6 +212,18 @@ class MainActivity : ComponentActivity() {
                             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         viewModel.updateBookSourceUri(targetId, uri)
+                    }
+                }
+
+                // 从相册选择自定义书籍封面
+                var pendingCoverBookId by remember { mutableStateOf<Long?>(null) }
+                val pickBookCoverLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    val targetId = pendingCoverBookId
+                    pendingCoverBookId = null
+                    if (uri != null && targetId != null) {
+                        viewModel.updateBookCoverFromUri(targetId, uri)
                     }
                 }
 
@@ -527,6 +540,20 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onExportBookResource = { options ->
                                     viewModel.exportFromLocalBook(activeBook.id, options)
+                                },
+                                onUpdateBookMetadata = { title, author ->
+                                    viewModel.updateBookMetadata(activeBook.id, title, author)
+                                },
+                                onPickBookCover = {
+                                    pendingCoverBookId = activeBook.id
+                                    pickBookCoverLauncher.launch(arrayOf("image/*"))
+                                },
+                                onClearBookCover = {
+                                    viewModel.clearBookCustomCover(activeBook.id)
+                                },
+                                onDeleteBook = {
+                                    proxyViewModel.stopAudition()
+                                    viewModel.deleteBook(activeBook.id)
                                 }
                             )
                         }
@@ -646,16 +673,9 @@ class MainActivity : ComponentActivity() {
                                             )
                                         },
                                         onOpenBook = { id -> viewModel.selectBook(id) },
-                                        onExportBookZip = { id -> launchExportZip(id) },
-                                        onShareBookZip = { id -> launchShareZip(id) },
-                                        onDeleteBook = { id -> viewModel.deleteBook(id) },
                                         unreadableLocalBookIds = unreadableLocalBookIds,
-                                        onRelinkBookSource = { id ->
-                                            pendingRelinkBookId = id
-                                            relinkBookSourceLauncher.launch(
-                                                arrayOf("text/plain", "application/epub+zip", "application/octet-stream", "*/*")
-                                            )
-                                        },
+                                        layoutMode = settings.bookshelfLayoutMode,
+                                        onToggleLayoutMode = { viewModel.toggleBookshelfLayoutMode() },
                                         legadoState = legadoState,
                                         appSettings = settings,
                                         onRefreshLegado = { viewModel.refreshLegadoBookshelf() },
@@ -839,6 +859,39 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                // 扫描完成后（仅在已安装端侧小模型时弹出）询问是否执行小模型章节复核
+                pendingSmallModelVerifyPrompt?.let { prompt ->
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissSmallModelVerifyPrompt() },
+                        containerColor = palette.card,
+                        shape = RoundedCornerShape(24.dp),
+                        title = {
+                            Text(
+                                text = "使用端侧小模型复核？",
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = "《${prompt.bookTitle}》人物扫描已完成。检测到本机已安装端侧小模型，是否立即对疑似吞字、称谓别名与角色性别年龄进行章节复核？",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textSecondary
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { viewModel.confirmSmallModelVerifyPrompt() }) {
+                                Text("立即复核", color = palette.accent, fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { viewModel.dismissSmallModelVerifyPrompt() }) {
+                                Text("暂不复核", color = palette.textSecondary)
+                            }
+                        }
+                    )
                 }
 
                 // 全局扫描进度弹窗（支持点击“后台运行”切入通知栏继续扫描）

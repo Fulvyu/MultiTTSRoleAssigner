@@ -2,6 +2,7 @@ package com.multitts.assigner.data.repo
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.multitts.assigner.data.model.BookshelfLayoutMode
 import com.multitts.assigner.data.model.LegadoConnectionMode
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.ThemeMode
@@ -32,7 +33,8 @@ data class AppSettings(
     val multiTtsDirUri: String = "",
     val multiTtsDirName: String = "",
     val lastMultiTtsSyncMs: Long = 0L,
-    val scanThreadCount: Int = 1
+    val scanThreadCount: Int = 1,
+    val bookshelfLayoutMode: BookshelfLayoutMode = BookshelfLayoutMode.LIST
 )
 
 /**
@@ -59,6 +61,10 @@ class SettingsStore(context: Context) {
             ?: VoiceSourceScope.ALL.name
         val sourceScope = runCatching { VoiceSourceScope.valueOf(scopeStr) }
             .getOrDefault(VoiceSourceScope.ALL)
+        val layoutStr = prefs.getString("bookshelfLayoutMode", BookshelfLayoutMode.LIST.name)
+            ?: BookshelfLayoutMode.LIST.name
+        val layoutMode = runCatching { BookshelfLayoutMode.valueOf(layoutStr) }
+            .getOrDefault(BookshelfLayoutMode.LIST)
         val cutoffs = TierCutoffs(
             sPercent = prefs.getInt("tierSPercent", 10),
             aPercent = prefs.getInt("tierAPercent", 30),
@@ -85,7 +91,8 @@ class SettingsStore(context: Context) {
             multiTtsDirUri = prefs.getString("multiTtsDirUri", "") ?: "",
             multiTtsDirName = prefs.getString("multiTtsDirName", "") ?: "",
             lastMultiTtsSyncMs = prefs.getLong("lastMultiTtsSyncMs", 0L),
-            scanThreadCount = prefs.getInt("scanThreadCount", 1).coerceIn(1, 4)
+            scanThreadCount = prefs.getInt("scanThreadCount", 1).coerceIn(1, 4),
+            bookshelfLayoutMode = layoutMode
         )
     }
 
@@ -127,6 +134,7 @@ class SettingsStore(context: Context) {
             .putString("multiTtsDirName", next.multiTtsDirName)
             .putLong("lastMultiTtsSyncMs", next.lastMultiTtsSyncMs)
             .putInt("scanThreadCount", next.scanThreadCount)
+            .putString("bookshelfLayoutMode", next.bookshelfLayoutMode.name)
             .apply()
         _settings.value = next
     }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,9 +46,11 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -55,6 +58,8 @@ import androidx.compose.material.icons.filled.Update
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,6 +67,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -75,6 +81,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -112,11 +119,15 @@ import com.multitts.assigner.ui.components.BentoExpressiveSlider
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSearchField
 import com.multitts.assigner.ui.components.BentoSegmentedBar
+import com.multitts.assigner.ui.components.BookCoverImage
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.components.UnifiedVoicePickerDialog
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 import com.multitts.assigner.ui.theme.tierContainerColor
 import com.multitts.assigner.ui.theme.tierTextColor
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class RoleFilterTab(val label: String) {
@@ -198,11 +209,17 @@ fun RolesScreen(
     onExportBookScript: (useGzip: Boolean) -> Unit = {},
     onImportBookScript: () -> Unit = {},
     onClearBookScript: () -> Unit = {},
-    onExportBookResource: (com.multitts.assigner.engine.BookExportOptions) -> Unit = {}
+    onExportBookResource: (com.multitts.assigner.engine.BookExportOptions) -> Unit = {},
+    onUpdateBookMetadata: (title: String, author: String) -> Unit = { _, _ -> },
+    onPickBookCover: () -> Unit = {},
+    onClearBookCover: () -> Unit = {},
+    onDeleteBook: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
     var filterTab by remember { mutableStateOf(RoleFilterTab.ALL) }
     var searchQuery by remember { mutableStateOf("") }
+    var showBookDetailSheet by remember { mutableStateOf(false) }
+    var showDeleteBookConfirm by remember { mutableStateOf(false) }
     var editingBookTitle by remember { mutableStateOf(false) }
     var editingProfileRole by remember { mutableStateOf<RoleItem?>(null) }
     var pickingVoiceRole by remember { mutableStateOf<RoleItem?>(null) }
@@ -299,38 +316,31 @@ fun RolesScreen(
                 actions = {
                     Surface(
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable(onClick = onExportZip),
-                        shape = CircleShape,
+                            .padding(end = 10.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showBookDetailSheet = true },
+                        shape = RoundedCornerShape(12.dp),
                         color = palette.card,
                         border = BorderStroke(1.dp, palette.border)
                     ) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = "保存Zip",
-                            tint = palette.textPrimary,
-                            modifier = Modifier
-                                .padding(8.dp)
-                                .size(19.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Surface(
-                        modifier = Modifier
-                            .padding(end = 10.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onShareZip),
-                        shape = CircleShape,
-                        color = palette.accent
-                    ) {
-                        Icon(
-                            Icons.Default.Share,
-                            contentDescription = "分享给MultiTTS",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .padding(8.dp)
-                                .size(19.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "书籍详情",
+                                tint = palette.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "详情",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                        }
                     }
                 }
             )
@@ -797,30 +807,407 @@ fun RolesScreen(
         }
     }
 
-    // 修改 MultiTTS group 分组名弹窗
+    // 修改书名与作者弹窗
     if (editingBookTitle) {
         var draftTitle by remember(book.title) { mutableStateOf(book.title) }
+        var draftAuthor by remember(book.author) { mutableStateOf(book.author) }
         AlertDialog(
             onDismissRequest = { editingBookTitle = false },
             containerColor = palette.card,
             shape = RoundedCornerShape(22.dp),
-            title = { Text("修改书名（MultiTTS group 名）", fontWeight = FontWeight.Bold) },
+            title = { Text("编辑书籍信息", fontWeight = FontWeight.Bold) },
             text = {
-                OutlinedTextField(
-                    value = draftTitle,
-                    onValueChange = { draftTitle = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = draftTitle,
+                        onValueChange = { draftTitle = it },
+                        label = { Text("书名（MultiTTS group 名）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = draftAuthor,
+                        onValueChange = { draftAuthor = it },
+                        label = { Text("作者（可选）") },
+                        placeholder = { Text("例如：佛前献花") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    onUpdateBookOptions(draftTitle, null, null, null)
-                    editingBookTitle = false
-                }) { Text("保存", color = palette.accent, fontWeight = FontWeight.Bold) }
+                TextButton(
+                    enabled = draftTitle.trim().isNotEmpty(),
+                    onClick = {
+                        onUpdateBookMetadata(draftTitle.trim(), draftAuthor.trim())
+                        editingBookTitle = false
+                    }
+                ) { Text("保存", color = palette.accent, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { editingBookTitle = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // 书籍详情与操作底部抽屉
+    if (showBookDetailSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+        val isOnlineLegado = book.legadoBookUrl.isNotBlank() ||
+            book.format.equals("LEGADO", ignoreCase = true) ||
+            book.format.startsWith("阅读")
+        val scannedChapters = book.effectiveScannedChapters()
+        val chapterText = when {
+            scannedChapters > 0 && book.totalChapters > 0 -> "$scannedChapters / ${book.totalChapters} 章"
+            scannedChapters > 0 -> "$scannedChapters 章"
+            book.totalChapters > 0 -> "共 ${book.totalChapters} 章"
+            else -> "未分章 / 待统计"
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { showBookDetailSheet = false },
+            sheetState = sheetState,
+            containerColor = palette.card,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // 封面 + 基本信息头区
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .width(84.dp)
+                                .height(116.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onPickBookCover() }
+                        ) {
+                            BookCoverImage(
+                                title = book.title,
+                                author = book.author,
+                                localCoverPath = book.localCoverPath,
+                                coverUrl = book.coverUrl,
+                                cornerRadius = 10.dp,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(5.dp),
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.62f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoCamera,
+                                    contentDescription = "更换封面",
+                                    tint = Color.White,
+                                    modifier = Modifier
+                                        .padding(5.dp)
+                                        .size(13.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        if (book.localCoverPath.isNotBlank()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "换图",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.accent,
+                                    modifier = Modifier.clickable { onPickBookCover() }
+                                )
+                                Text(
+                                    text = "恢复默认",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier.clickable { onClearBookCover() }
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "点击换封面",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accent,
+                                modifier = Modifier.clickable { onPickBookCover() }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = book.title,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = {
+                                    showBookDetailSheet = false
+                                    editingBookTitle = true
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "编辑书名与作者",
+                                    tint = palette.textSecondary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "作者：${book.author.ifBlank { "未知作者（点右上角编辑）" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StatusTagChip(
+                                text = book.format.ifBlank { if (isOnlineLegado) "阅读" else "本地" },
+                                containerColor = if (isOnlineLegado) palette.accentSoft else palette.nestedTile,
+                                textColor = if (isOnlineLegado) palette.accent else palette.textSecondary
+                            )
+                            if (isActiveListening) {
+                                StatusTagChip(
+                                    text = "🎧 听书中",
+                                    containerColor = palette.statusGreenBg,
+                                    textColor = palette.statusGreen
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "更新于 ${dateFmt.format(Date(book.updatedAt))}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+
+                // 2×2 核心信息网格
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        BookDetailMetricTile(
+                            label = "本书作者",
+                            value = book.author.ifBlank { "未填写" },
+                            modifier = Modifier.weight(1f)
+                        )
+                        BookDetailMetricTile(
+                            label = "已扫描章数",
+                            value = chapterText,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        BookDetailMetricTile(
+                            label = "角色配音进度",
+                            value = "已配 ${book.assignedCount} / ${book.roleCount} 角",
+                            modifier = Modifier.weight(1f)
+                        )
+                        BookDetailMetricTile(
+                            label = "扫描字数",
+                            value = if (book.totalChars > 0L) formatCharCount(book.totalChars) else "待统计",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                if (!isOnlineLegado && !isLocalSourceReadable) {
+                    BentoNestedTile(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 14.dp,
+                        onClick = {
+                            showBookDetailSheet = false
+                            onRelinkBookSource()
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "本地原书权限已失效，关联后可查看原文章节",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.amber,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "关联原文",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accent
+                            )
+                        }
+                    }
+                }
+
+                // 书级操作按钮组
+                Button(
+                    onClick = {
+                        onSetActiveBook()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isActiveListening) palette.statusGreen else palette.accent,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isActiveListening) "当前听书中" else "设为当前听书",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showBookDetailSheet = false
+                            onExportZip()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        contentPadding = PaddingValues(vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Default.Download,
+                            contentDescription = null,
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("保存 Zip", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Button(
+                        onClick = {
+                            showBookDetailSheet = false
+                            onShareZip()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accentSoft,
+                            contentColor = palette.accent
+                        ),
+                        contentPadding = PaddingValues(vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("分享 MultiTTS", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        showBookDetailSheet = false
+                        showBookExportDialog = true
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        Icons.Default.Description,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("导出正文 / 预标注定位包", color = palette.textPrimary, fontWeight = FontWeight.SemiBold)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        showBookDetailSheet = false
+                        showDeleteBookConfirm = true
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.45f)),
+                    contentPadding = PaddingValues(vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = palette.danger,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("删除本书", color = palette.danger, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    if (showDeleteBookConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteBookConfirm = false },
+            containerColor = palette.card,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("确认删除本书", fontWeight = FontWeight.Bold) },
+            text = { Text("确定要删除《${book.title}》及其全部角色配音配置吗？此操作不可撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteBookConfirm = false
+                    onDeleteBook()
+                }) {
+                    Text("删除", color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteBookConfirm = false }) {
+                    Text("取消")
+                }
             }
         )
     }
@@ -1800,6 +2187,40 @@ fun RolesScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun BookDetailMetricTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalBentoPalette.current
+    BentoNestedTile(
+        modifier = modifier,
+        cornerRadius = 14.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textSecondary
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

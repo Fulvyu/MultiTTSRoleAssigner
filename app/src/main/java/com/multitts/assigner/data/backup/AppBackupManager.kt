@@ -202,6 +202,10 @@ data class BackupBookEntry(
     val legadoLastChapterIndex: Int = -1,
     val legadoScannedChapters: Int = 0,
     val sourceUri: String = "",
+    val author: String = "",
+    val totalChapters: Int = 0,
+    val scannedChapters: Int = 0,
+    val coverUrl: String = "",
     val roles: List<BackupRoleEntry> = emptyList()
 )
 
@@ -236,7 +240,7 @@ data class BackupProxyVoicePrefs(
 data class AppBackupPayload(
     val schemaVersion: Int = 1,
     val exportedAtMs: Long = System.currentTimeMillis(),
-    val appVersion: String = "8.0.1",
+    val appVersion: String = "8.10.0",
     val voices: List<BackupVoiceEntry> = emptyList(),
     val engines: List<BackupEngineEntry> = emptyList(),
     val onlineEngines: OnlineEngineRegistrySnapshot = OnlineEngineRegistrySnapshot(),
@@ -376,6 +380,10 @@ object AppBackupManager {
                 legadoLastChapterIndex = b.legadoLastChapterIndex,
                 legadoScannedChapters = b.legadoScannedChapters,
                 sourceUri = b.sourceUri,
+                author = b.author,
+                totalChapters = b.totalChapters,
+                scannedChapters = b.scannedChapters,
+                coverUrl = b.coverUrl,
                 roles = roles
             )
         }
@@ -587,7 +595,11 @@ object AppBackupManager {
                         legadoBookUrl = resolvedLegadoUrl,
                         legadoLastChapterIndex = backupBook.legadoLastChapterIndex,
                         legadoScannedChapters = backupBook.legadoScannedChapters,
-                        sourceUri = resolvedSourceUri
+                        sourceUri = resolvedSourceUri,
+                        author = backupBook.author.ifBlank { matchedExisting.author },
+                        totalChapters = maxOf(backupBook.totalChapters, matchedExisting.totalChapters),
+                        scannedChapters = maxOf(backupBook.scannedChapters, matchedExisting.scannedChapters),
+                        coverUrl = backupBook.coverUrl.ifBlank { matchedExisting.coverUrl }
                     )
                     db.bookDao().update(updated)
                     existingBooks.removeAll { it.id == matchedExisting.id }
@@ -613,7 +625,11 @@ object AppBackupManager {
                         legadoBookUrl = resolvedLegadoUrl,
                         legadoLastChapterIndex = backupBook.legadoLastChapterIndex,
                         legadoScannedChapters = backupBook.legadoScannedChapters,
-                        sourceUri = resolvedSourceUri
+                        sourceUri = resolvedSourceUri,
+                        author = backupBook.author,
+                        totalChapters = backupBook.totalChapters,
+                        scannedChapters = backupBook.scannedChapters,
+                        coverUrl = backupBook.coverUrl
                     )
                     val newId = db.bookDao().insert(insertedEntity)
                     existingBooks.add(insertedEntity.copy(id = newId))

@@ -222,7 +222,9 @@ object LegadoClient {
                     durChapterTitle = obj.str("durChapterTitle"),
                     durChapterTime = obj.longVal("durChapterTime"),
                     latestChapterTitle = obj.str("latestChapterTitle"),
-                    type = obj.intVal("type")
+                    type = obj.intVal("type"),
+                    coverUrl = obj.str("coverUrl"),
+                    customCoverUrl = obj.str("customCoverUrl")
                 )
             }.sortedByDescending { it.durChapterTime }
         }

@@ -52,8 +52,16 @@ class BackgroundTaskCoordinator(
     private val _scriptStatsRefreshEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val scriptStatsRefreshEvents: SharedFlow<String> = _scriptStatsRefreshEvents.asSharedFlow()
 
+    data class SmallModelVerifyPrompt(
+        val bookId: Long,
+        val bookTitle: String
+    )
+
     private val _exportReadyEvents = MutableSharedFlow<BookExportResult>(extraBufferCapacity = 4)
     val exportReadyEvents: SharedFlow<BookExportResult> = _exportReadyEvents.asSharedFlow()
+
+    private val _smallModelVerifyPromptEvents = MutableSharedFlow<SmallModelVerifyPrompt>(extraBufferCapacity = 4)
+    val smallModelVerifyPromptEvents: SharedFlow<SmallModelVerifyPrompt> = _smallModelVerifyPromptEvents.asSharedFlow()
 
     private val cancelFlag = AtomicBoolean(false)
     private val isTaskRunning = AtomicBoolean(false)
@@ -232,6 +240,11 @@ class BackgroundTaskCoordinator(
                     else -> "小说解析与自动配音完成"
                 }
                 _toastEvents.tryEmit(msg)
+                if (app.repository.hasInstalledLocalSmallModel()) {
+                    val savedTitle = runCatching { app.database.bookDao().getById(bookId)?.title }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: notifTitle
+                    _smallModelVerifyPromptEvents.tryEmit(SmallModelVerifyPrompt(bookId, savedTitle))
+                }
             }.onFailure { err ->
                 _toastEvents.tryEmit("导入失败：${err.message ?: "未知错误"}")
             }
@@ -277,6 +290,9 @@ class BackgroundTaskCoordinator(
                 val msg = if (wasStopped) "已保留中断前识别出的角色并完成配音"
                 else "《${legadoBook.name}》提取与配音完成"
                 _toastEvents.tryEmit(msg)
+                if (app.repository.hasInstalledLocalSmallModel()) {
+                    _smallModelVerifyPromptEvents.tryEmit(SmallModelVerifyPrompt(bookId, legadoBook.name))
+                }
             }.onFailure { err ->
                 _toastEvents.tryEmit("阅读联动提取失败：${err.message ?: "未知错误"}")
             }

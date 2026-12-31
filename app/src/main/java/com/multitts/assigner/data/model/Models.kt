@@ -240,6 +240,15 @@ enum class ThemeMode(val label: String) {
 }
 
 /**
+ * 书库首页视图模式枚举。
+ */
+@Serializable
+enum class BookshelfLayoutMode(val label: String) {
+    LIST("列表视图"),
+    GRID("宫格视图")
+}
+
+/**
  * 带有效得分和用户状态的音色视图对象。
  */
 data class RankedVoice(
@@ -361,11 +370,16 @@ data class LegadoBookInfo(
     val durChapterTitle: String = "",
     val durChapterTime: Long = 0L,
     val latestChapterTitle: String = "",
-    val type: Int = 0
+    val type: Int = 0,
+    val coverUrl: String = "",
+    val customCoverUrl: String = ""
 ) {
     /** 本地导入书籍在 Legado 中的 origin 固定为 loc_book（或以 ::loc_book 标识） */
     val isLocal: Boolean
         get() = origin == "loc_book" || origin.startsWith("loc_book")
+
+    /** 解析优先显示的封面地址（优先自定义封面，其次书源封面） */
+    fun resolvedCoverUrl(): String = customCoverUrl.trim().ifBlank { coverUrl.trim() }
 }
 
 /**

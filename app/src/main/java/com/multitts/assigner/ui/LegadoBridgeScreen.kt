@@ -1,7 +1,6 @@
 package com.multitts.assigner.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,10 +14,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,15 +33,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -45,6 +53,7 @@ import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,12 +63,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.model.BookshelfLayoutMode
 import com.multitts.assigner.data.model.LegadoBookInfo
 import com.multitts.assigner.data.model.LegadoBridgeState
 import com.multitts.assigner.data.model.LegadoConnectionMode
@@ -73,18 +82,23 @@ import com.multitts.assigner.ui.components.BentoCard
 import com.multitts.assigner.ui.components.BentoNestedTile
 import com.multitts.assigner.ui.components.BentoSearchField
 import com.multitts.assigner.ui.components.BentoSegmentedBar
+import com.multitts.assigner.ui.components.BookCoverImage
+import com.multitts.assigner.ui.components.GridBookTile
 import com.multitts.assigner.ui.components.StatusTagChip
 import com.multitts.assigner.ui.theme.LocalBentoPalette
 
 /**
- * 阅读软件联动独立页：直连 Legado 书架、置顶正在阅读书籍、选择章节范围一键提取并自动分配音色。
+ * 阅读书架联动页：支持列表视图与 3×3 宫格视图；点击书籍打开阅读书籍详情底部抽屉完成提取、追更、查看角色、设为听书与资源导出。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LegadoBridgeScreen(
     state: LegadoBridgeState,
     localProjects: List<BookProjectEntity>,
     settings: AppSettings,
     activeBookId: Long? = null,
+    layoutMode: BookshelfLayoutMode = BookshelfLayoutMode.LIST,
+    externalSearchQuery: String = "",
     onSetActiveBook: (Long) -> Unit = {},
     onRefresh: () -> Unit,
     onUpdateConnection: (mode: LegadoConnectionMode, customPackage: String, httpBaseUrl: String) -> Unit,
@@ -100,10 +114,13 @@ fun LegadoBridgeScreen(
     onOpenLinkedProject: (Long) -> Unit
 ) {
     val palette = LocalBentoPalette.current
-    var searchQuery by remember { mutableStateOf("") }
+    var localSearchQuery by remember { mutableStateOf("") }
+    var inspectingBook by remember { mutableStateOf<LegadoBookInfo?>(null) }
     var pendingExtractBook by remember { mutableStateOf<LegadoBookInfo?>(null) }
     var pendingExportBook by remember { mutableStateOf<LegadoBookInfo?>(null) }
     var showConnectionDialog by remember { mutableStateOf(false) }
+
+    val effectiveQuery = externalSearchQuery.ifBlank { localSearchQuery }
 
     val projectByLegadoUrl = remember(localProjects) {
         localProjects.filter { it.legadoBookUrl.isNotBlank() }
@@ -111,15 +128,22 @@ fun LegadoBridgeScreen(
     }
 
     val currentReadingBook = state.books.firstOrNull()
-    val filteredShelfBooks = remember(state.books, searchQuery) {
-        if (searchQuery.isBlank()) {
-            state.books.drop(1)
+    val filteredAllBooks = remember(state.books, effectiveQuery) {
+        if (effectiveQuery.isBlank()) {
+            state.books
         } else {
             state.books.filter { b ->
-                b.name.contains(searchQuery, ignoreCase = true) ||
-                    b.author.contains(searchQuery, ignoreCase = true) ||
-                    b.originName.contains(searchQuery, ignoreCase = true)
+                b.name.contains(effectiveQuery, ignoreCase = true) ||
+                    b.author.contains(effectiveQuery, ignoreCase = true) ||
+                    b.originName.contains(effectiveQuery, ignoreCase = true)
             }
+        }
+    }
+    val filteredListRestBooks = remember(state.books, effectiveQuery) {
+        if (effectiveQuery.isBlank()) {
+            state.books.drop(1)
+        } else {
+            filteredAllBooks
         }
     }
 
@@ -129,232 +153,247 @@ fun LegadoBridgeScreen(
             .background(palette.canvas)
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(14.dp))
-
-        // 顶部单行标题 + 等高双胶囊操作按钮
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "阅读联动",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
+        if (layoutMode == BookshelfLayoutMode.LIST) {
+            Spacer(modifier = Modifier.height(6.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { showConnectionDialog = true },
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.card,
-                    border = BorderStroke(1.dp, palette.border)
+                Text(
+                    text = "阅读联动",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Surface(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showConnectionDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.card,
+                        border = BorderStroke(1.dp, palette.border)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Link,
-                            contentDescription = "连接设置",
-                            tint = palette.accent,
-                            modifier = Modifier.size(15.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Link,
+                                contentDescription = "连接设置",
+                                tint = palette.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "连接",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !state.isLoading, onClick = onRefresh),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.accent
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (state.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "刷新书架",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                            Text(
+                                text = "刷新",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            ConnectionStatusPill(
+                state = state,
+                mode = settings.legadoMode,
+                onOpenConnectionSettings = { showConnectionDialog = true }
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+
+        if (layoutMode == BookshelfLayoutMode.GRID) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (state.isLoading && state.books.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        LegadoLoadingCard()
+                    }
+                } else if (state.errorMessage != null && state.books.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ErrorGuideCard(
+                            message = state.errorMessage,
+                            onRetry = onRefresh,
+                            onOpenSettings = { showConnectionDialog = true }
                         )
-                        Text(
-                            text = "连接",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
+                    }
+                } else if (filteredAllBooks.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        LegadoEmptyShelfCard(isFiltered = state.books.isNotEmpty() && effectiveQuery.isNotBlank())
+                    }
+                } else {
+                    items(filteredAllBooks, key = { it.bookUrl }) { item ->
+                        val linked = projectByLegadoUrl[item.bookUrl]
+                        val coverUrl = item.resolvedCoverUrl().ifBlank { linked?.coverUrl.orEmpty() }
+                        GridBookTile(
+                            title = item.name,
+                            author = item.author,
+                            localCoverPath = linked?.localCoverPath.orEmpty(),
+                            coverUrl = coverUrl,
+                            isActiveListening = (linked != null && linked.id == activeBookId),
+                            onClick = { inspectingBook = item }
                         )
                     }
                 }
-
-                Surface(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(enabled = !state.isLoading, onClick = onRefresh),
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.accent
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (state.isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "刷新书架",
-                                tint = Color.White,
-                                modifier = Modifier.size(15.dp)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (state.isLoading && state.books.isEmpty()) {
+                    item { LegadoLoadingCard() }
+                } else if (state.errorMessage != null && state.books.isEmpty()) {
+                    item {
+                        ErrorGuideCard(
+                            message = state.errorMessage,
+                            onRetry = onRefresh,
+                            onOpenSettings = { showConnectionDialog = true }
+                        )
+                    }
+                } else if (state.books.isEmpty()) {
+                    item { LegadoEmptyShelfCard(isFiltered = false) }
+                } else {
+                    // 正在阅读主卡（搜索留空时展示，卡片简洁无按钮，点击打开详情抽屉）
+                    if (effectiveQuery.isBlank() && currentReadingBook != null) {
+                        item(key = "hero_${currentReadingBook.bookUrl}") {
+                            val linked = projectByLegadoUrl[currentReadingBook.bookUrl]
+                            CurrentReadingHeroCard(
+                                book = currentReadingBook,
+                                linkedProject = linked,
+                                isActiveListening = (linked != null && linked.id == activeBookId),
+                                onClick = { inspectingBook = currentReadingBook }
                             )
                         }
-                        Text(
-                            text = "刷新",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                    }
+
+                    if (state.books.size > 1) {
+                        item(key = "search_bar") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "全部阅读书架 (${state.books.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textSecondary
+                                )
+                                if (externalSearchQuery.isBlank()) {
+                                    BentoSearchField(
+                                        value = localSearchQuery,
+                                        onValueChange = { localSearchQuery = it },
+                                        placeholder = "搜索阅读书架的书名、作者或书源..."
+                                    )
+                                }
+                            }
+                        }
+
+                        if (filteredListRestBooks.isEmpty()) {
+                            item { LegadoEmptyShelfCard(isFiltered = true) }
+                        } else {
+                            items(filteredListRestBooks, key = { it.bookUrl }) { item ->
+                                val linked = projectByLegadoUrl[item.bookUrl]
+                                LegadoShelfBookCard(
+                                    book = item,
+                                    linkedProject = linked,
+                                    isActiveListening = (linked != null && linked.id == activeBookId),
+                                    onClick = { inspectingBook = item }
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // 连接通道状态条
-        ConnectionStatusPill(
-            state = state,
-            mode = settings.legadoMode,
-            onOpenConnectionSettings = { showConnectionDialog = true }
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+    // 阅读书籍详情底部抽屉
+    inspectingBook?.let { targetBook ->
+        val linked = projectByLegadoUrl[targetBook.bookUrl]
+        val isActiveListening = linked != null && linked.id == activeBookId
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { inspectingBook = null },
+            sheetState = sheetState,
+            containerColor = palette.card,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
         ) {
-            if (state.isLoading && state.books.isEmpty()) {
-                item {
-                    BentoCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 22.dp,
-                        contentPadding = PaddingValues(vertical = 32.dp, horizontal = 20.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CircularProgressIndicator(color = palette.accent, modifier = Modifier.size(28.dp))
-                            Text(
-                                text = "正在读取阅读书架与进度...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.textSecondary
-                            )
-                        }
-                    }
+            LegadoBookDetailSheetContent(
+                book = targetBook,
+                linkedProject = linked,
+                isActiveListening = isActiveListening,
+                onExtractClick = {
+                    inspectingBook = null
+                    pendingExtractBook = targetBook
+                },
+                onOpenLinked = { projId ->
+                    inspectingBook = null
+                    onOpenLinkedProject(projId)
+                },
+                onSetActiveBook = {
+                    linked?.let { onSetActiveBook(it.id) }
+                },
+                onExportClick = {
+                    inspectingBook = null
+                    pendingExportBook = targetBook
                 }
-            } else if (state.errorMessage != null && state.books.isEmpty()) {
-                item {
-                    ErrorGuideCard(
-                        message = state.errorMessage,
-                        onRetry = onRefresh,
-                        onOpenSettings = { showConnectionDialog = true }
-                    )
-                }
-            } else if (state.books.isEmpty()) {
-                item {
-                    BentoCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 22.dp,
-                        contentPadding = PaddingValues(vertical = 30.dp, horizontal = 20.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.accentSoft),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                    contentDescription = null,
-                                    tint = palette.accent,
-                                    modifier = Modifier.size(26.dp)
-                                )
-                            }
-                            Text(
-                                text = "阅读书架暂时为空",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.textPrimary
-                            )
-                            Text(
-                                text = "先在阅读软件中添加本地小说或网文书架书籍，然后点击右上角「刷新」即可同步读取。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary
-                            )
-                        }
-                    }
-                }
-            } else {
-                // 置顶高亮「正在阅读」主卡（搜索框留空时展示）
-                if (searchQuery.isBlank() && currentReadingBook != null) {
-                    item(key = "hero_${currentReadingBook.bookUrl}") {
-                        val linked = projectByLegadoUrl[currentReadingBook.bookUrl]
-                        CurrentReadingHeroCard(
-                            book = currentReadingBook,
-                            linkedProject = linked,
-                            isActiveListening = (linked != null && linked.id == activeBookId),
-                            onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
-                            onExtractClick = { pendingExtractBook = currentReadingBook },
-                            onExportClick = { pendingExportBook = currentReadingBook },
-                            onOpenLinked = { projId -> onOpenLinkedProject(projId) }
-                        )
-                    }
-                }
-
-                if (state.books.size > 1) {
-                    item(key = "search_bar") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "全部阅读书架 (${state.books.size})",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.textSecondary
-                            )
-                            BentoSearchField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = "搜索阅读书架的书名、作者或书源..."
-                            )
-                        }
-                    }
-
-                    items(filteredShelfBooks, key = { it.bookUrl }) { item ->
-                        val linked = projectByLegadoUrl[item.bookUrl]
-                        LegadoShelfBookCard(
-                            book = item,
-                            linkedProject = linked,
-                            isActiveListening = (linked != null && linked.id == activeBookId),
-                            onSetActiveBook = { linked?.let { onSetActiveBook(it.id) } },
-                            onExtractClick = { pendingExtractBook = item },
-                            onExportClick = { pendingExportBook = item },
-                            onOpenLinked = { projId -> onOpenLinkedProject(projId) }
-                        )
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -394,6 +433,311 @@ fun LegadoBridgeScreen(
                 onUpdateConnection(mode, customPkg, httpUrl)
             }
         )
+    }
+}
+
+@Composable
+private fun LegadoLoadingCard() {
+    val palette = LocalBentoPalette.current
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 22.dp,
+        contentPadding = PaddingValues(vertical = 32.dp, horizontal = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CircularProgressIndicator(color = palette.accent, modifier = Modifier.size(28.dp))
+            Text(
+                text = "正在读取阅读书架与进度...",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun LegadoEmptyShelfCard(isFiltered: Boolean) {
+    val palette = LocalBentoPalette.current
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 22.dp,
+        contentPadding = PaddingValues(vertical = 30.dp, horizontal = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(palette.accentSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            Text(
+                text = if (isFiltered) "未找到匹配的阅读书籍" else "阅读书架暂时为空",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary
+            )
+            Text(
+                text = if (isFiltered) {
+                    "请尝试更换书名、作者或书源关键词"
+                } else {
+                    "先在阅读软件中添加本地小说或网文书架书籍，然后刷新即可同步读取。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun LegadoBookDetailSheetContent(
+    book: LegadoBookInfo,
+    linkedProject: BookProjectEntity?,
+    isActiveListening: Boolean,
+    onExtractClick: () -> Unit,
+    onOpenLinked: (Long) -> Unit,
+    onSetActiveBook: () -> Unit,
+    onExportClick: () -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    val totalSafe = book.totalChapterNum.coerceAtLeast(1)
+    val curChapNum = (book.durChapterIndex + 1).coerceIn(1, totalSafe)
+    val progress = (curChapNum.toFloat() / totalSafe).coerceIn(0f, 1f)
+    val coverUrl = book.resolvedCoverUrl().ifBlank { linkedProject?.coverUrl.orEmpty() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 顶部封面与元数据
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top
+        ) {
+            BookCoverImage(
+                title = book.name,
+                author = book.author,
+                localCoverPath = linkedProject?.localCoverPath.orEmpty(),
+                coverUrl = coverUrl,
+                cornerRadius = 10.dp,
+                modifier = Modifier
+                    .width(82.dp)
+                    .height(114.dp)
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = book.name,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "作者：${book.author.ifBlank { "未知作者" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusTagChip(
+                        text = if (book.isLocal) "本地书籍" else book.originName.ifBlank { "网文书源" },
+                        containerColor = palette.nestedTile,
+                        textColor = palette.textSecondary
+                    )
+                    if (isActiveListening) {
+                        StatusTagChip(
+                            text = "🎧 听书中",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                    }
+                }
+                if (linkedProject != null) {
+                    val scanned = linkedProject.effectiveScannedChapters()
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusTagChip(
+                            text = if (scanned > 0) "已扫 $scanned 章" else "已联动",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                        StatusTagChip(
+                            text = "已配 ${linkedProject.assignedCount}/${linkedProject.roleCount} 角",
+                            containerColor = palette.accentSoft,
+                            textColor = palette.accent
+                        )
+                    }
+                }
+            }
+        }
+
+        // 当前阅读进度卡片
+        BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = book.durChapterTitle.ifBlank { "第 $curChapNum 章" },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "$curChapNum / $totalSafe 章",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.accent
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(palette.card)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.accent)
+                    )
+                }
+                if (book.latestChapterTitle.isNotBlank()) {
+                    Text(
+                        text = "最新：${book.latestChapterTitle}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // 操作按钮区
+        Button(
+            onClick = onExtractClick,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = palette.accent,
+                contentColor = Color.White
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (linkedProject != null) "追更 / 提取角色" else "提取并自动配音",
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        if (linkedProject != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onOpenLinked(linkedProject.id) },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.People,
+                        contentDescription = null,
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "查看角色",
+                        color = palette.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                OutlinedButton(
+                    onClick = onSetActiveBook,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Headphones,
+                        contentDescription = null,
+                        tint = if (isActiveListening) palette.statusGreen else palette.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isActiveListening) "当前听书中" else "设为当前听书",
+                        color = if (isActiveListening) palette.statusGreen else palette.accent,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        OutlinedButton(
+            onClick = onExportClick,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "导出 TXT / EPUB 或疑难预标注素材包",
+                color = palette.accent,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -512,151 +856,85 @@ private fun CurrentReadingHeroCard(
     book: LegadoBookInfo,
     linkedProject: BookProjectEntity?,
     isActiveListening: Boolean,
-    onSetActiveBook: () -> Unit,
-    onExtractClick: () -> Unit,
-    onExportClick: () -> Unit,
-    onOpenLinked: (Long) -> Unit
+    onClick: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
-    val shape = RoundedCornerShape(24.dp)
     val totalSafe = book.totalChapterNum.coerceAtLeast(1)
     val curChapNum = (book.durChapterIndex + 1).coerceIn(1, totalSafe)
     val progress = (curChapNum.toFloat() / totalSafe).coerceIn(0f, 1f)
+    val coverUrl = book.resolvedCoverUrl().ifBlank { linkedProject?.coverUrl.orEmpty() }
 
-    Surface(
+    BentoCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = shape,
-        color = palette.card,
-        border = BorderStroke(1.5.dp, palette.accent.copy(alpha = 0.45f)),
-        shadowElevation = if (palette.isDark) 0.dp else 2.dp
+        cornerRadius = 22.dp,
+        onClick = onClick,
+        contentPadding = PaddingValues(14.dp)
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            Canvas(
-                modifier = Modifier
-                    .matchParentSize()
-                    .clip(shape)
-            ) {
-                val w = size.width
-                val h = size.height
-                val path = Path().apply {
-                    moveTo(w * 0.60f, 0f)
-                    cubicTo(w * 0.50f, h * 0.35f, w * 0.66f, h * 0.65f, w * 0.48f, h)
-                    lineTo(w, h)
-                    lineTo(w, 0f)
-                    close()
-                }
-                drawPath(path = path, color = palette.accentSoft.copy(alpha = 0.62f))
-            }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusTagChip(
+                text = "正在阅读",
+                containerColor = palette.statusGreenBg,
+                textColor = palette.statusGreen
+            )
+            StatusTagChip(
+                text = if (book.isLocal) "本地书籍" else book.originName.ifBlank { "网文书源" },
+                containerColor = palette.nestedTile,
+                textColor = palette.textSecondary
+            )
+        }
 
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BookCoverImage(
+                title = book.name,
+                author = book.author,
+                localCoverPath = linkedProject?.localCoverPath.orEmpty(),
+                coverUrl = coverUrl,
+                cornerRadius = 9.dp,
+                compactText = true,
+                modifier = Modifier
+                    .width(64.dp)
+                    .height(88.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(shape = RoundedCornerShape(10.dp), color = palette.statusGreenBg) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.statusGreen)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "正在阅读",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.statusGreen
-                            )
-                        }
-                    }
-
-                    StatusTagChip(
-                        text = if (book.isLocal) "本地书籍" else book.originName.ifBlank { "网文书源" },
-                        containerColor = palette.nestedTile,
-                        textColor = palette.textSecondary
-                    )
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = book.name,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (book.author.isNotBlank()) {
                     Text(
-                        text = book.name,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = palette.textPrimary,
+                        text = "作者：${book.author}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (book.author.isNotBlank()) {
-                        Text(
-                            text = "作者：${book.author}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textSecondary
-                        )
-                    }
                 }
-
-                BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = book.durChapterTitle.ifBlank { "第 $curChapNum 章" },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "$curChapNum / $totalSafe 章",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.accent
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(palette.card)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(progress)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(palette.accent)
-                            )
-                        }
-                    }
-                }
-
-                if (linkedProject != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (isActiveListening) {
                         StatusTagChip(
-                            text = "已联动 · 已扫至第 ${linkedProject.legadoLastChapterIndex + 1} 章",
+                            text = "🎧 听书中",
                             containerColor = palette.statusGreenBg,
                             textColor = palette.statusGreen
                         )
+                    }
+                    if (linkedProject != null) {
                         StatusTagChip(
                             text = "已配 ${linkedProject.assignedCount}/${linkedProject.roleCount} 角",
                             containerColor = palette.accentSoft,
@@ -664,84 +942,51 @@ private fun CurrentReadingHeroCard(
                         )
                     }
                 }
+            }
+        }
 
-                if (linkedProject != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { onOpenLinked(linkedProject.id) },
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, palette.border),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(
-                                text = "查看角色",
-                                color = palette.textPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onSetActiveBook,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, if (isActiveListening) palette.statusGreen else palette.border),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(
-                                text = if (isActiveListening) "听书中" else "设为听书",
-                                color = if (isActiveListening) palette.statusGreen else palette.accent,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
+        Spacer(modifier = Modifier.height(10.dp))
 
-                Button(
-                    onClick = onExtractClick,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
-                    modifier = Modifier.fillMaxWidth()
+        BentoNestedTile(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (linkedProject != null) "追更 / 提取角色" else "提取并自动配音",
-                        fontWeight = FontWeight.Bold,
+                        text = book.durChapterTitle.ifBlank { "第 $curChapNum 章" },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
                         maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "$curChapNum / $totalSafe 章",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.accent
                     )
                 }
-
-                OutlinedButton(
-                    onClick = onExportClick,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(palette.card)
                 ) {
-                    Icon(Icons.Default.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "导出 TXT / EPUB 或疑难预标注素材包",
-                        color = palette.accent,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.accent)
                     )
                 }
             }
@@ -754,27 +999,39 @@ private fun LegadoShelfBookCard(
     book: LegadoBookInfo,
     linkedProject: BookProjectEntity?,
     isActiveListening: Boolean,
-    onSetActiveBook: () -> Unit,
-    onExtractClick: () -> Unit,
-    onExportClick: () -> Unit,
-    onOpenLinked: (Long) -> Unit
+    onClick: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val totalSafe = book.totalChapterNum.coerceAtLeast(1)
     val curChapNum = (book.durChapterIndex + 1).coerceIn(1, totalSafe)
+    val coverUrl = book.resolvedCoverUrl().ifBlank { linkedProject?.coverUrl.orEmpty() }
 
     BentoCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
-        contentPadding = PaddingValues(14.dp),
-        onClick = onExtractClick
+        contentPadding = PaddingValues(12.dp),
+        onClick = onClick
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BookCoverImage(
+                title = book.name,
+                author = book.author,
+                localCoverPath = linkedProject?.localCoverPath.orEmpty(),
+                coverUrl = coverUrl,
+                cornerRadius = 8.dp,
+                compactText = true,
+                modifier = Modifier
+                    .width(54.dp)
+                    .height(74.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
                     text = book.name,
                     style = MaterialTheme.typography.titleMedium,
@@ -794,103 +1051,33 @@ private fun LegadoShelfBookCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
-            if (linkedProject != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                StatusTagChip(
-                    text = "已配 ${linkedProject.assignedCount} 角",
-                    containerColor = palette.statusGreenBg,
-                    textColor = palette.statusGreen
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = book.durChapterTitle.ifBlank { "第 $curChapNum 章" },
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (linkedProject != null) {
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onSetActiveBook),
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isActiveListening) palette.statusGreenBg else palette.nestedTile
-                    ) {
-                        Text(
-                            text = if (isActiveListening) "听书中" else "设为听书",
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isActiveListening) palette.statusGreen else palette.accent,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onOpenLinked(linkedProject.id) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = palette.nestedTile
-                    ) {
-                        Text(
-                            text = "角色",
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onExportClick),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.nestedTile
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "导出资源",
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accent,
-                        fontWeight = FontWeight.SemiBold,
+                        text = book.durChapterTitle.ifBlank { "第 $curChapNum 章" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary,
                         maxLines = 1,
-                        softWrap = false
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                }
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onExtractClick),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.accentSoft
-                ) {
-                    Text(
-                        text = if (linkedProject != null) "追更" else "提取配音",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accent,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                    if (isActiveListening) {
+                        StatusTagChip(
+                            text = "🎧 听书中",
+                            containerColor = palette.statusGreenBg,
+                            textColor = palette.statusGreen
+                        )
+                    }
+                    if (linkedProject != null) {
+                        StatusTagChip(
+                            text = "已配 ${linkedProject.assignedCount} 角",
+                            containerColor = palette.accentSoft,
+                            textColor = palette.accent
+                        )
+                    }
                 }
             }
         }
@@ -1123,7 +1310,7 @@ private fun LegadoExtractRangeDialog(
 }
 
 @Composable
-private fun LegadoConnectionDialog(
+internal fun LegadoConnectionDialog(
     settings: AppSettings,
     onDismiss: () -> Unit,
     onSaveAndReconnect: (mode: LegadoConnectionMode, customPackage: String, httpBaseUrl: String) -> Unit

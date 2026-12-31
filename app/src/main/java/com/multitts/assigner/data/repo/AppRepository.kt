@@ -172,15 +172,34 @@ class AppRepository(
             val tmpFile = File.createTempFile("scan_para_", ".txt", context.cacheDir)
             try {
                 var paragraphCount = 0
-                val (totalChars, formatLabel) = context.contentResolver.openInputStream(uri)?.use { stream ->
+                var detectedChapters = 0
+                var sampleChapters = 0
+                var runningChars = 0L
+                val extractRes = context.contentResolver.openInputStream(uri)?.use { stream ->
                     tmpFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
-                        TextExtractor.extract(fileName, stream) { para ->
+                        TextExtractor.extractWithMetadata(fileName, stream) { para ->
                             writer.write(para)
                             writer.newLine()
                             paragraphCount++
+                            if (com.multitts.assigner.engine.BookChapterLocator.isChapterHeading(para)) {
+                                detectedChapters++
+                                if (runningChars <= 150_000L) {
+                                    sampleChapters++
+                                }
+                            }
+                            runningChars += para.length
                         }
                     }
                 } ?: throw IllegalStateException("无法打开所选文件")
+
+                val totalChars = extractRes.totalChars
+                val formatLabel = extractRes.detectedFormat
+                val extractedMeta = extractRes.metadata
+                val resolvedTotalChapters = if (detectedChapters > 0) detectedChapters else extractedMeta.spineChapterCount
+                val resolvedScannedChapters = when {
+                    scanMode == ScanMode.FAST_SAMPLE && sampleChapters > 0 -> sampleChapters
+                    else -> resolvedTotalChapters
+                }
 
                 if (totalChars == 0L || paragraphCount == 0) {
                     throw IllegalStateException("文件中未提取到有效正文内容")
@@ -279,7 +298,10 @@ class AppRepository(
                             roleCount = finalRoles.count { !it.isHidden },
                             assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
                             updatedAt = now,
-                            sourceUri = uri.toString()
+                            sourceUri = uri.toString(),
+                            author = existingBook.author.ifBlank { extractedMeta.author },
+                            totalChapters = maxOf(existingBook.totalChapters, resolvedTotalChapters),
+                            scannedChapters = maxOf(existingBook.scannedChapters, resolvedScannedChapters)
                         )
                     )
                     existingBook.id
@@ -298,26 +320,31 @@ class AppRepository(
                             assignedCount = finalRoles.count { !it.isHidden && !it.speakerId.isNullOrBlank() },
                             createdAt = now,
                             updatedAt = now,
-                            sourceUri = uri.toString()
+                            sourceUri = uri.toString(),
+                            author = extractedMeta.author,
+                            totalChapters = resolvedTotalChapters,
+                            scannedChapters = resolvedScannedChapters
                         )
                     )
+                }
+
+                // 若从 EPUB 提取到内嵌封面且当前尚未设置本地封面，则持久化保存
+                val epubCoverBytes = extractedMeta.coverBytes
+                if (epubCoverBytes != null && epubCoverBytes.isNotEmpty()) {
+                    val savedBook = db.bookDao().getById(bookId)
+                    if (savedBook != null && savedBook.localCoverPath.isBlank()) {
+                        val coverPath = com.multitts.assigner.engine.BookCoverStore.saveBookCoverBytes(
+                            context, bookId, epubCoverBytes
+                        )
+                        if (!coverPath.isNullOrBlank()) {
+                            db.bookDao().update(savedBook.copy(localCoverPath = coverPath))
+                        }
+                    }
                 }
 
                 val entities = finalRoles.map { CharacterRoleEntity.fromDomain(bookId, it) }
                 db.roleDao().replaceBookRoles(bookId, entities)
                 onBookRolesChanged?.invoke(bookId)
-
-                // 若本地已部署且运行了端侧小模型(GGUF/llama-server)，扫描结束后自动执行疑似人名二次复核（未配置则跳过）
-                runCatching {
-                    verifyBookRolesWithSmallModel(
-                        bookId = bookId,
-                        autoModeOnlyIfModelReady = true,
-                        preExtractedParagraphFile = tmpFile,
-                        isCancelled = isCancelled
-                    ) { p ->
-                        onProgress(ScanProgress("小模型章节复核", 0.96f, p.detail, canStopEarly = true))
-                    }
-                }
 
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${db.roleDao().getByBook(bookId).count { !it.isHidden }} 个角色"))
                 bookId
@@ -590,6 +617,8 @@ class AppRepository(
                     fetchedChapters
                 }
 
+                val resolvedCover = legadoBook.resolvedCoverUrl()
+                val resolvedAuthor = legadoBook.author.trim()
                 val bookId = if (existingBook != null) {
                     db.bookDao().update(
                         existingBook.copy(
@@ -601,7 +630,11 @@ class AppRepository(
                             updatedAt = now,
                             legadoBookUrl = legadoBook.bookUrl,
                             legadoLastChapterIndex = finalLastIdx,
-                            legadoScannedChapters = finalScannedCount
+                            legadoScannedChapters = finalScannedCount,
+                            author = resolvedAuthor.ifBlank { existingBook.author },
+                            totalChapters = maxOf(effectiveTotal, existingBook.totalChapters),
+                            scannedChapters = finalScannedCount,
+                            coverUrl = resolvedCover.ifBlank { existingBook.coverUrl }
                         )
                     )
                     existingBook.id
@@ -622,7 +655,11 @@ class AppRepository(
                             updatedAt = now,
                             legadoBookUrl = legadoBook.bookUrl,
                             legadoLastChapterIndex = finalLastIdx,
-                            legadoScannedChapters = finalScannedCount
+                            legadoScannedChapters = finalScannedCount,
+                            author = resolvedAuthor,
+                            totalChapters = effectiveTotal,
+                            scannedChapters = finalScannedCount,
+                            coverUrl = resolvedCover
                         )
                     )
                 }
@@ -639,18 +676,6 @@ class AppRepository(
                     }
                 }
                 onBookRolesChanged?.invoke(bookId)
-
-                // 若本地已部署且运行了端侧小模型(GGUF/llama-server)，扫描结束后自动执行疑似人名二次复核（未配置则跳过）
-                runCatching {
-                    verifyBookRolesWithSmallModel(
-                        bookId = bookId,
-                        autoModeOnlyIfModelReady = true,
-                        preExtractedParagraphFile = tmpFile,
-                        isCancelled = isCancelled
-                    ) { p ->
-                        onProgress(ScanProgress("小模型章节复核", 0.98f, p.detail, canStopEarly = true))
-                    }
-                }
 
                 onProgress(ScanProgress("完成", 1.0f, "已处理 ${finalRoles.size} 个角色（读取 $fetchedChapters 章）"))
                 bookId
@@ -1123,10 +1148,19 @@ class AppRepository(
     ): BookProjectEntity = withContext(Dispatchers.IO) {
         val existing = db.bookDao().getByLegadoUrl(legadoBook.bookUrl)
             ?: com.multitts.assigner.proxy.ProxyBridgeSync.findMatchingBook(legadoBook.name, db.bookDao().getAll())
+        val resolvedCover = legadoBook.resolvedCoverUrl()
+        val resolvedAuthor = legadoBook.author.trim()
         if (existing != null) {
-            if (existing.legadoBookUrl.isBlank()) {
+            val needMetaUpdate = existing.legadoBookUrl.isBlank() ||
+                (existing.author.isBlank() && resolvedAuthor.isNotBlank()) ||
+                (existing.coverUrl.isBlank() && resolvedCover.isNotBlank()) ||
+                (legadoBook.totalChapterNum > existing.totalChapters)
+            if (needMetaUpdate) {
                 val linked = existing.copy(
-                    legadoBookUrl = legadoBook.bookUrl,
+                    legadoBookUrl = existing.legadoBookUrl.ifBlank { legadoBook.bookUrl },
+                    author = existing.author.ifBlank { resolvedAuthor },
+                    coverUrl = existing.coverUrl.ifBlank { resolvedCover },
+                    totalChapters = maxOf(existing.totalChapters, legadoBook.totalChapterNum),
                     updatedAt = System.currentTimeMillis()
                 )
                 db.bookDao().update(linked)
@@ -1152,7 +1186,11 @@ class AppRepository(
             updatedAt = now,
             legadoBookUrl = legadoBook.bookUrl,
             legadoLastChapterIndex = legadoBook.durChapterIndex.coerceAtLeast(-1),
-            legadoScannedChapters = exportedChaptersCount
+            legadoScannedChapters = exportedChaptersCount,
+            author = resolvedAuthor,
+            totalChapters = legadoBook.totalChapterNum.coerceAtLeast(0),
+            scannedChapters = exportedChaptersCount,
+            coverUrl = resolvedCover
         )
         val id = db.bookDao().insert(created)
         val saved = created.copy(id = id)
@@ -1275,8 +1313,112 @@ class AppRepository(
         )
     }
 
+    /**
+     * 检测本机是否已真实安装端侧小模型（GGUF 文件有效存在）。
+     */
+    fun hasInstalledLocalSmallModel(): Boolean {
+        val proxySettings = proxySettingsProvider?.invoke() ?: ProxySettings()
+        return modelLifecycleManager.hasInstalledLocalLlm(proxySettings)
+    }
+
+    /**
+     * 刷新阅读书架后，静默为本地书库中已关联的书籍补全作者、总章数与封面地址。
+     */
+    suspend fun syncLegadoMetadataForLinkedBooks(legadoBooks: List<LegadoBookInfo>) = withContext(Dispatchers.IO) {
+        if (legadoBooks.isEmpty()) return@withContext
+        val localBooks = db.bookDao().getAll()
+        if (localBooks.isEmpty()) return@withContext
+        val byUrl = legadoBooks.associateBy { it.bookUrl }
+        val byNormTitle = legadoBooks.associateBy {
+            com.multitts.assigner.proxy.ProxyBridgeSync.normalizeBookTitle(it.name)
+        }
+        for (local in localBooks) {
+            val matched = local.legadoBookUrl.takeIf { it.isNotBlank() }?.let { byUrl[it] }
+                ?: byNormTitle[com.multitts.assigner.proxy.ProxyBridgeSync.normalizeBookTitle(local.title)]
+                ?: continue
+            val newAuthor = local.author.ifBlank { matched.author.trim() }
+            val newCover = matched.resolvedCoverUrl().ifBlank { local.coverUrl }
+            val newTotalChapters = maxOf(local.totalChapters, matched.totalChapterNum)
+            if (newAuthor != local.author ||
+                newCover != local.coverUrl ||
+                newTotalChapters != local.totalChapters
+            ) {
+                db.bookDao().update(
+                    local.copy(
+                        author = newAuthor,
+                        coverUrl = newCover,
+                        totalChapters = newTotalChapters
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * 更新书籍基本信息（书名与作者）。
+     */
+    suspend fun updateBookMetadata(
+        bookId: Long,
+        title: String?,
+        author: String?
+    ) = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: return@withContext
+        val updated = book.copy(
+            title = title?.trim()?.ifEmpty { book.title } ?: book.title,
+            author = author?.trim() ?: book.author,
+            updatedAt = System.currentTimeMillis()
+        )
+        db.bookDao().update(updated)
+        onBookRolesChanged?.invoke(bookId)
+    }
+
+    /**
+     * 从相册/文件选择器导入并保存自定义书籍封面。
+     */
+    suspend fun updateBookCustomCover(bookId: Long, imageUri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = db.bookDao().getById(bookId)
+                ?: throw IllegalArgumentException("未找到对应书籍")
+            val savedPath = com.multitts.assigner.engine.BookCoverStore.importBookCoverFromUri(
+                context = context,
+                bookId = bookId,
+                uri = imageUri
+            ) ?: throw IllegalStateException("无法读取所选图片，请更换常见 JPG/PNG/WEBP 图片")
+            if (book.localCoverPath.isNotBlank() && book.localCoverPath != savedPath) {
+                com.multitts.assigner.engine.BookCoverStore.deleteLocalCover(book.localCoverPath)
+            }
+            db.bookDao().update(
+                book.copy(
+                    localCoverPath = savedPath,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            savedPath
+        }
+    }
+
+    /**
+     * 清除本地自定义封面，恢复使用书源封面或默认文字封面。
+     */
+    suspend fun clearBookCustomCover(bookId: Long) = withContext(Dispatchers.IO) {
+        val book = db.bookDao().getById(bookId) ?: return@withContext
+        if (book.localCoverPath.isNotBlank()) {
+            com.multitts.assigner.engine.BookCoverStore.deleteLocalCover(book.localCoverPath)
+            db.bookDao().update(
+                book.copy(
+                    localCoverPath = "",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
-        val oldTitle = db.bookDao().getById(bookId)?.title
+        val existing = db.bookDao().getById(bookId)
+        val oldTitle = existing?.title
+        if (existing != null && existing.localCoverPath.isNotBlank()) {
+            com.multitts.assigner.engine.BookCoverStore.deleteLocalCover(existing.localCoverPath)
+        }
         db.bookDao().deleteById(bookId)
         if (!oldTitle.isNullOrBlank()) {
             onBookDeleted?.invoke(oldTitle)
@@ -1285,7 +1427,34 @@ class AppRepository(
 
     suspend fun updateBookSourceUri(bookId: Long, sourceUri: String) = withContext(Dispatchers.IO) {
         val book = db.bookDao().getById(bookId) ?: return@withContext
-        db.bookDao().update(book.copy(sourceUri = sourceUri, updatedAt = System.currentTimeMillis()))
+        var nextAuthor = book.author
+        var nextCoverPath = book.localCoverPath
+        runCatching {
+            val uri = Uri.parse(sourceUri)
+            val displayName = resolveDisplayName(uri).ifBlank { book.fileName }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val meta = TextExtractor.extractMetadataOnly(displayName, stream)
+                if (nextAuthor.isBlank() && meta.author.isNotBlank()) {
+                    nextAuthor = meta.author
+                }
+                if (nextCoverPath.isBlank() && meta.coverBytes != null && meta.coverBytes.isNotEmpty()) {
+                    val saved = com.multitts.assigner.engine.BookCoverStore.saveBookCoverBytes(
+                        context, bookId, meta.coverBytes
+                    )
+                    if (!saved.isNullOrBlank()) {
+                        nextCoverPath = saved
+                    }
+                }
+            }
+        }
+        db.bookDao().update(
+            book.copy(
+                sourceUri = sourceUri,
+                author = nextAuthor,
+                localCoverPath = nextCoverPath,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
         clearBookParagraphCache(bookId)
     }
 
@@ -1809,10 +1978,16 @@ class AppRepository(
                 return@runCatching SmallModelVerifyResult(0, 0, 0, 0, false, 0, false)
             }
 
-            onProgress?.invoke(ScanProgress("小模型章节复核", 0.03f, "正在检测并加载端侧小模型...", canStopEarly = true))
             val proxySettings = proxySettingsProvider?.invoke() ?: ProxySettings()
-            val hasSmallModelConfig = proxySettings.ggufModelPath.isNotBlank() ||
-                proxySettings.localLlmEndpoint.isNotBlank()
+            val hasInstalledGguf = modelLifecycleManager.hasInstalledLocalLlm(proxySettings)
+            if (autoModeOnlyIfModelReady && !hasInstalledGguf) {
+                return@runCatching SmallModelVerifyResult(0, 0, 0, 0, false, activeRoles.size, false)
+            }
+
+            if (!autoModeOnlyIfModelReady) {
+                onProgress?.invoke(ScanProgress("小模型章节复核", 0.03f, "正在检测并加载端侧小模型...", canStopEarly = true))
+            }
+            val hasSmallModelConfig = hasInstalledGguf || proxySettings.localLlmEndpoint.isNotBlank()
             val llmBackend = if (hasSmallModelConfig) {
                 runCatching { modelLifecycleManager.acquireLocalLlmOrNull(proxySettings) }.getOrNull()
             } else null
@@ -1822,6 +1997,9 @@ class AppRepository(
 
             if (autoModeOnlyIfModelReady && !smallModelReady) {
                 return@runCatching SmallModelVerifyResult(0, 0, 0, 0, false, activeRoles.size, false)
+            }
+            if (autoModeOnlyIfModelReady) {
+                onProgress?.invoke(ScanProgress("小模型章节复核", 0.03f, "端侧小模型就绪，开始复核...", canStopEarly = true))
             }
 
             val nerModel = getNerModel()
