@@ -96,6 +96,7 @@ fun SoundEffectsAndRulesScreen(
     val settings by viewModel.settings.collectAsState()
     val stats by viewModel.soundRuleStats.collectAsState()
     val allRules by viewModel.readingRules.collectAsState()
+    val misplacedCount by viewModel.misplacedReadingRuleCount.collectAsState()
     val preview by viewModel.rulePreview.collectAsState()
     val importing by viewModel.importingRules.collectAsState()
     val isAuditioning by viewModel.isAuditioning.collectAsState()
@@ -117,7 +118,7 @@ fun SoundEffectsAndRulesScreen(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.importSoundOrRuleUris(uris)
+            viewModel.importReadingRuleUris(uris)
         }
     }
 
@@ -171,7 +172,7 @@ fun SoundEffectsAndRulesScreen(
                         },
                         checked = settings.enableReadingRules,
                         onCheckedChange = { enabled ->
-                            viewModel.updateSettings { it.copy(enableReadingRules = enabled) }
+                            viewModel.setReadingRulesEnabled(enabled)
                         }
                     )
                     Spacer(Modifier.height(10.dp))
@@ -204,7 +205,7 @@ fun SoundEffectsAndRulesScreen(
                             Spacer(Modifier.width(4.dp))
                             Text("新增规则", maxLines = 1)
                         }
-                        if (allRules.isNotEmpty()) {
+                        if (allRules.isNotEmpty() || stats.polyphoneSource != "未导入" || stats.datetimeSource != "未导入") {
                             OutlinedButton(
                                 onClick = { showClearConfirm = true },
                                 shape = RoundedCornerShape(12.dp),
@@ -223,9 +224,50 @@ fun SoundEffectsAndRulesScreen(
                         subtitle = "关闭可避免部分 TTS 引擎将拼音字母逐个拼读",
                         checked = settings.allowLatinPinyinRules,
                         onCheckedChange = { enabled ->
-                            viewModel.updateSettings { it.copy(allowLatinPinyinRules = enabled) }
+                            viewModel.setAllowLatinPinyinRules(enabled)
                         }
                     )
+                }
+            }
+
+            // 历史中招自救横幅：若检测到旧版本将多音字替换规则误归入音效触发规则，支持一键迁回或直接清空
+            if (misplacedCount > 0) {
+                item {
+                    BentoCard(borderColor = palette.amber) {
+                        Text(
+                            text = "检测到 $misplacedCount 条疑似被旧版误归入「音效触发规则」的文本替换规则",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.amber
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "这些规则此前因文件内含“音效)”字样被错放进音效库导致本页显示为空且受音效开关控制。可一键迁回本页多音词列表统一管理，或直接清空。",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { viewModel.migrateMisplacedReadingRulesFromSoundTriggers() },
+                                enabled = !importing,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("一键迁回多音词", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.clearMisplacedSoundTriggerRules() },
+                                enabled = !importing,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("直接清空", color = palette.danger, maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
 

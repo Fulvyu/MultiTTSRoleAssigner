@@ -60,6 +60,9 @@ data class BatchDialogueQuery(
  * 增强档端侧小参数 LLM 封闭单选后端接口。
  */
 interface LocalLlmBackend {
+    /** 动态热更新实时与离线/后台推理超时（毫秒），不重载已驻留内存的模型 */
+    fun updateTimeouts(realtimeTimeoutMs: Long, offlineTimeoutMs: Long) {}
+
     /**
      * 基于近期上下文与编号候选池，从候选角色中选择最可能说出 targetUtterance 的人物。
      * @return Pair(选中的角色名, 依据简述)；不可用或超时返回 null 交由状态机安全降级。
@@ -225,10 +228,16 @@ class LocalLlamaServerBackend(
     private val endpointBaseUrl: String,
     private val ggufModelPath: String = "",
     timeoutMs: Long = 1000L,
+    offlineTimeoutMs: Long = 30_000L,
     private val onActivityPulse: (() -> Unit)? = null
 ) : LocalLlmBackend {
 
-    private val requestTimeoutMs = timeoutMs.coerceIn(300L, 5000L)
+    @Volatile
+    private var realtimeTimeoutMs: Long = timeoutMs.coerceIn(MIN_REALTIME_TIMEOUT_MS, MAX_REALTIME_TIMEOUT_MS)
+
+    @Volatile
+    private var offlineTimeoutMs: Long = offlineTimeoutMs.coerceIn(MIN_OFFLINE_TIMEOUT_MS, MAX_OFFLINE_TIMEOUT_MS)
+
     private val inferenceMutex = Mutex()
     @Volatile
     private var embeddedModel: LlamaModel? = null
@@ -246,12 +255,21 @@ class LocalLlamaServerBackend(
     private var lastCompatPatchNotice: String = ""
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(350, TimeUnit.MILLISECONDS)
-        .readTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
-        .writeTimeout(500, TimeUnit.MILLISECONDS)
+        .connectTimeout(500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .writeTimeout(1000, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    override fun updateTimeouts(realtimeTimeoutMs: Long, offlineTimeoutMs: Long) {
+        this.realtimeTimeoutMs = realtimeTimeoutMs.coerceIn(MIN_REALTIME_TIMEOUT_MS, MAX_REALTIME_TIMEOUT_MS)
+        this.offlineTimeoutMs = offlineTimeoutMs.coerceIn(MIN_OFFLINE_TIMEOUT_MS, MAX_OFFLINE_TIMEOUT_MS)
+    }
+
+    internal fun currentRealtimeTimeoutMs(): Long = realtimeTimeoutMs
+
+    internal fun currentOfflineTimeoutMs(): Long = offlineTimeoutMs
 
     override fun isModelLoadedInMemory(): Boolean = embeddedModel?.isLoaded == true
 
@@ -388,7 +406,7 @@ class LocalLlamaServerBackend(
                 systemPrompt = DIALOGUE_SYSTEM_PROMPT,
                 userPrompt = adaptedPrompt,
                 maxTokens = maxTok,
-                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 30_000L) else maxOf(requestTimeoutMs, 2200L),
+                callTimeoutMs = if (allowBlockForLock) offlineTimeoutMs else realtimeTimeoutMs,
                 allowBlockForLock = allowBlockForLock
             )
             val parsed = parseChoiceIndex(stripThinkingContent(out), candidates)
@@ -415,8 +433,12 @@ class LocalLlamaServerBackend(
             .post(bodyObj.toString().toRequestBody(mediaType))
             .build()
 
+        val httpTimeoutMs = if (allowBlockForLock) offlineTimeoutMs else realtimeTimeoutMs
         val rawText = runCatching {
-            client.newCall(req).execute().use { resp ->
+            val callClient = client.newBuilder()
+                .readTimeout(httpTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            callClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val respStr = resp.body?.string().orEmpty()
                 val obj = json.parseToJsonElement(respStr).jsonObject
@@ -444,7 +466,7 @@ class LocalLlamaServerBackend(
                 systemPrompt = "你是中文小说人名校对器，只输出 KEEP、DROP 或 FIX:真实人名，不要解释。",
                 userPrompt = prompt,
                 maxTokens = 16,
-                callTimeoutMs = 15_000L
+                callTimeoutMs = offlineTimeoutMs
             )
             val parsed = parseNameVerificationReply(out, cleanName)
             if (parsed != null) return@withContext parsed
@@ -467,7 +489,10 @@ class LocalLlamaServerBackend(
             .build()
 
         val rawText = runCatching {
-            client.newCall(req).execute().use { resp ->
+            val callClient = client.newBuilder()
+                .readTimeout(offlineTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            callClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val respStr = resp.body?.string().orEmpty()
                 val obj = json.parseToJsonElement(respStr).jsonObject
@@ -495,7 +520,7 @@ class LocalLlamaServerBackend(
                 systemPrompt = "你是中文小说人物同指判定助手，只输出匹配的候选人名、编号或 NONE，不要解释。",
                 userPrompt = prompt,
                 maxTokens = 16,
-                callTimeoutMs = 15_000L
+                callTimeoutMs = offlineTimeoutMs
             )
             val parsed = parseTitleAliasMatchReply(out, candidateNames)
             if (parsed != null) return@withContext parsed.takeIf { it != "NONE" }
@@ -518,7 +543,10 @@ class LocalLlamaServerBackend(
             .build()
 
         val rawText = runCatching {
-            client.newCall(req).execute().use { resp ->
+            val callClient = client.newBuilder()
+                .readTimeout(offlineTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            callClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val respStr = resp.body?.string().orEmpty()
                 val obj = json.parseToJsonElement(respStr).jsonObject
@@ -554,7 +582,7 @@ class LocalLlamaServerBackend(
                     systemPrompt = "你是中文小说人物线索提取器，用一句话总结该段中关于目标人物的真名、称谓、性别与年龄线索，无则输出NONE。",
                     userPrompt = cluePrompt,
                     maxTokens = 48,
-                    callTimeoutMs = 20_000L
+                    callTimeoutMs = offlineTimeoutMs
                 )?.trim()
                 if (!note.isNullOrBlank() && !note.uppercase().startsWith("NONE")) {
                     clueNotes.add("第${idx + 1}段线索：${note.take(80)}")
@@ -580,7 +608,7 @@ class LocalLlamaServerBackend(
                 systemPrompt = "你是中文小说配音人物校对助手。严格按要求的键值行输出，不要多余解释。",
                 userPrompt = prompt,
                 maxTokens = 56,
-                callTimeoutMs = 25_000L
+                callTimeoutMs = offlineTimeoutMs
             ) ?: return null
             return parseChapterRoleAuditReply(
                 raw = raw,
@@ -609,7 +637,7 @@ class LocalLlamaServerBackend(
             systemPrompt = "你是中文小说配音人物校对助手。严格按要求的键值行输出，不要多余解释。",
             userPrompt = prompt,
             maxTokens = 56,
-            callTimeoutMs = 25_000L
+            callTimeoutMs = offlineTimeoutMs
         ) ?: return@withContext null
 
         val firstVerdict = parseChapterRoleAuditReply(
@@ -641,13 +669,15 @@ class LocalLlamaServerBackend(
         val prompt = buildNoiseJudgePrompt(target, suspectReason, contextBefore, contextAfter)
         val sysPrompt = "你是中文网文听书清洗裁判，只输出一行结果：KEEP、SKIP 或 DEL:待删子串（多处用||分隔），禁止解释。"
 
+        val effectiveTimeoutMs = timeoutMs.coerceIn(MIN_REALTIME_TIMEOUT_MS, MAX_OFFLINE_TIMEOUT_MS)
+
         // 1. 优先内置 llama.cpp 进程内推理
         if (ggufModelPath.isNotBlank() && File(ggufModelPath).exists()) {
             val out = completeEmbedded(
                 systemPrompt = sysPrompt,
                 userPrompt = prompt,
                 maxTokens = 64,
-                callTimeoutMs = timeoutMs,
+                callTimeoutMs = effectiveTimeoutMs,
                 allowBlockForLock = allowBlockForLock,
                 lowPriority = lowPriority
             )
@@ -673,7 +703,7 @@ class LocalLlamaServerBackend(
             .build()
         val raw = runCatching {
             val extendedClient = client.newBuilder()
-                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
                 .build()
             extendedClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
@@ -788,7 +818,7 @@ class LocalLlamaServerBackend(
                     systemPrompt = DIALOGUE_SYSTEM_PROMPT,
                     userPrompt = prompt,
                     maxTokens = 4,
-                    callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 30_000L) else maxOf(requestTimeoutMs, 2200L),
+                    callTimeoutMs = if (allowBlockForLock) offlineTimeoutMs else realtimeTimeoutMs,
                     allowBlockForLock = allowBlockForLock,
                     lowPriority = lowPriority
                 )
@@ -823,7 +853,7 @@ class LocalLlamaServerBackend(
                 systemPrompt = BATCH_DIALOGUE_SYSTEM_PROMPT,
                 userPrompt = batchPrompt,
                 maxTokens = if (mayThink) 220 else (items.size * 10 + 16).coerceIn(32, 96),
-                callTimeoutMs = if (allowBlockForLock) maxOf(requestTimeoutMs, 90_000L) else maxOf(requestTimeoutMs, 4000L),
+                callTimeoutMs = if (allowBlockForLock) offlineTimeoutMs else realtimeTimeoutMs,
                 allowBlockForLock = allowBlockForLock,
                 lowPriority = lowPriority
             )
@@ -834,7 +864,7 @@ class LocalLlamaServerBackend(
                     systemPrompt = BATCH_DIALOGUE_SYSTEM_PROMPT,
                     userPrompt = batchPrompt,
                     maxTokens = (items.size * 10 + 24).coerceIn(48, 128),
-                    callTimeoutMs = 30_000L
+                    callTimeoutMs = if (allowBlockForLock) offlineTimeoutMs else realtimeTimeoutMs
                 )
             } else null
         }
@@ -1501,6 +1531,11 @@ class LocalLlamaServerBackend(
                 else -> null
             }
         }
+
+        const val MIN_REALTIME_TIMEOUT_MS = 300L
+        const val MAX_REALTIME_TIMEOUT_MS = 120_000L
+        const val MIN_OFFLINE_TIMEOUT_MS = 5_000L
+        const val MAX_OFFLINE_TIMEOUT_MS = 600_000L
 
         private fun isLoopbackUrl(url: String): Boolean {
             return url.startsWith("http://127.0.0.1") ||

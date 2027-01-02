@@ -6,6 +6,7 @@ import com.multitts.assigner.data.backup.BackupCorrectionEntry
 import com.multitts.assigner.data.backup.BackupEngineEntry
 import com.multitts.assigner.data.backup.BackupProxyVoicePrefs
 import com.multitts.assigner.data.backup.BackupRoleEntry
+import com.multitts.assigner.data.backup.BackupVoiceDisplayPrefs
 import com.multitts.assigner.data.backup.BackupVoiceEntry
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
@@ -13,6 +14,7 @@ import com.multitts.assigner.data.model.AssignOptions
 import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoicePoolCustomConfig
 import com.multitts.assigner.data.model.VoiceTier
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.engine.VoiceTierResolver
@@ -187,5 +189,85 @@ class AppBackupAndMissingVoiceTest {
         assertEquals(VoiceTier.S.name, recoveredEntity.tier)
         assertEquals(1.2f, recoveredEntity.speed, 0.001f)
         assertTrue(recoveredEntity.isPinned)
+    }
+
+    @Test
+    fun `backup preserves voice customName and display pool prefs while staying compatible with legacy json`() {
+        val voice = BackupVoiceEntry(
+            id = "bdetts_qingyan",
+            engineCode = "bdetts",
+            engineName = "BDeTTS",
+            speakerCode = "qingyan",
+            displayName = "💕◉⦿清妍",
+            speakerName = "BDeTTS•💕◉⦿清妍",
+            customName = "温柔女主音",
+            gender = Gender.FEMALE.name,
+            pool = VoicePool.MATURE_FEMALE.name,
+            tier = VoiceTier.S.name
+        )
+        val payload = AppBackupPayload(
+            schemaVersion = 1,
+            appVersion = "8.10.2",
+            voices = listOf(voice),
+            voiceDisplayPrefs = BackupVoiceDisplayPrefs(
+                showVoiceDecorativeSymbols = true,
+                showVoiceSource = true,
+                voicePoolConfigs = mapOf(
+                    VoicePool.MATURE_FEMALE.name to VoicePoolCustomConfig(
+                        customLabel = "方言/特色",
+                        autoAssignEnabled = false
+                    )
+                )
+            )
+        )
+        val decoded = json.decodeFromString<AppBackupPayload>(json.encodeToString(payload))
+        assertEquals("温柔女主音", decoded.voices.first().customName)
+        assertEquals(true, decoded.voiceDisplayPrefs?.showVoiceDecorativeSymbols)
+        assertEquals(true, decoded.voiceDisplayPrefs?.showVoiceSource)
+        val matureCfg = decoded.voiceDisplayPrefs?.voicePoolConfigs?.get(VoicePool.MATURE_FEMALE.name)
+        assertEquals("方言/特色", matureCfg?.customLabel)
+        assertEquals(false, matureCfg?.autoAssignEnabled)
+
+        // 目录刷新合并时应无损保留用户自定义音色名称
+        val existingEntity = voice.toEntity()
+        val refreshed = VoiceProfileEntity.fromProfile(
+            profile = existingEntity.toProfile().copy(displayName = "💕◉⦿清妍", customName = ""),
+            existing = existingEntity
+        )
+        assertEquals("温柔女主音", refreshed.customName)
+
+        // 旧版不含 voiceDisplayPrefs 和 customName 的 JSON 备份反序列化完全兼容
+        val legacyJson = """{"schemaVersion":1,"appVersion":"8.10.1","voices":[{"id":"v1","engineCode":"e","engineName":"E","speakerCode":"s","displayName":"原名","speakerName":"E•原名"}]}"""
+        val legacyDecoded = json.decodeFromString<AppBackupPayload>(legacyJson)
+        assertEquals("", legacyDecoded.voices.first().customName)
+        assertEquals(null, legacyDecoded.voiceDisplayPrefs)
+        assertEquals(null, legacyDecoded.proxyVoicePrefs.localLlmTimeoutMs)
+        assertEquals(null, legacyDecoded.proxyVoicePrefs.localLlmOfflineTimeoutMs)
+        assertTrue(legacyDecoded.customReadingRules.isEmpty())
+
+        // 新版全量备份保留双端侧超时与用户自定义朗读规则
+        val v8102Payload = AppBackupPayload(
+            schemaVersion = 1,
+            appVersion = "8.10.2",
+            proxyVoicePrefs = BackupProxyVoicePrefs(
+                localLlmTimeoutMs = 8_500L,
+                localLlmOfflineTimeoutMs = 120_000L
+            ),
+            customReadingRules = listOf(
+                com.multitts.assigner.proxy.rules.CustomReadingRule(
+                    id = "c1",
+                    name = "自定义多音",
+                    source = "重来",
+                    target = "崇来",
+                    isRegex = false,
+                    enabled = true
+                )
+            )
+        )
+        val v8102Decoded = json.decodeFromString<AppBackupPayload>(json.encodeToString(v8102Payload))
+        assertEquals(8_500L, v8102Decoded.proxyVoicePrefs.localLlmTimeoutMs)
+        assertEquals(120_000L, v8102Decoded.proxyVoicePrefs.localLlmOfflineTimeoutMs)
+        assertEquals(1, v8102Decoded.customReadingRules.size)
+        assertEquals("崇来", v8102Decoded.customReadingRules.first().target)
     }
 }

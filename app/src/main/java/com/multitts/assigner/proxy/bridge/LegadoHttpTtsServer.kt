@@ -88,7 +88,8 @@ class LegadoHttpTtsServer(
     private suspend fun handleConnection(socket: Socket) {
         socket.use { sock ->
             try {
-                sock.soTimeout = 30000
+                val realtimeLlmMs = settingsProvider().localLlmTimeoutMs.coerceIn(300L, 120_000L).toInt()
+                sock.soTimeout = maxOf(30_000, realtimeLlmMs + 15_000)
                 val input = BufferedInputStream(sock.getInputStream())
                 val req = readHttpRequest(input) ?: return
                 val originHeader = req.headers["origin"]

@@ -2,6 +2,7 @@ package com.multitts.assigner.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -54,6 +57,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,12 +74,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.proxy.compat.DownstreamMode
 import com.multitts.assigner.proxy.inference.ModelHealthState
@@ -824,16 +830,51 @@ fun LocalLlmSubScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = settings.localLlmTimeoutMs.toString(),
-                    onValueChange = { v ->
-                        val ms = v.toLongOrNull() ?: return@OutlinedTextField
-                        viewModel.updateSettings { it.copy(localLlmTimeoutMs = ms.coerceIn(300L, 4000L)) }
-                    },
-                    label = { Text("防卡音超时限制 (毫秒)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = palette.border)
+                Spacer(Modifier.height(10.dp))
+
+                // 实时听书推理超时（秒，0.3 ~ 120s，热生效不重载模型）
+                LocalLlmTimeoutEditorBlock(
+                    title = "实时听书推理超时（秒）",
+                    subtitle = "覆盖智能协同与纯端侧实时对白归属、噪音复核（0.3 ~ 120 秒）；调大时自动放宽本地代理连接等待",
+                    currentMs = settings.localLlmTimeoutMs,
+                    minSec = 0.3,
+                    maxSec = 120.0,
+                    allowDecimal = true,
+                    presetsSec = listOf(1.0, 2.0, 5.0, 15.0, 30.0),
+                    onCommitMs = { newRealtimeMs ->
+                        viewModel.updateLocalLlmTimeouts(
+                            realtimeMs = newRealtimeMs,
+                            offlineMs = settings.localLlmOfflineTimeoutMs
+                        )
+                    }
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                // 离线与后台任务单次推理超时（秒，5 ~ 600s，热生效不重载模型）
+                LocalLlmTimeoutEditorBlock(
+                    title = "离线与后台推理超时（秒）",
+                    subtitle = "覆盖章节后台预读、全书剧本预标注、人物复核与一键实测（5 ~ 600 秒）",
+                    currentMs = settings.localLlmOfflineTimeoutMs,
+                    minSec = 5.0,
+                    maxSec = 600.0,
+                    allowDecimal = false,
+                    presetsSec = listOf(15.0, 30.0, 60.0, 120.0, 300.0),
+                    onCommitMs = { newOfflineMs ->
+                        viewModel.updateLocalLlmTimeouts(
+                            realtimeMs = settings.localLlmTimeoutMs,
+                            offlineMs = newOfflineMs
+                        )
+                    }
+                )
+
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "提示：修改超时即时热生效，不会重新加载已驻留内存的 GGUF 模型。",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
                 )
             }
 
@@ -877,6 +918,115 @@ fun LocalLlmSubScreen(
                 TextButton(onClick = { showRemoveConfirm = false }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun LocalLlmTimeoutEditorBlock(
+    title: String,
+    subtitle: String,
+    currentMs: Long,
+    minSec: Double,
+    maxSec: Double,
+    allowDecimal: Boolean,
+    presetsSec: List<Double>,
+    onCommitMs: (Long) -> Unit
+) {
+    val palette = LocalBentoPalette.current
+    fun formatSec(ms: Long): String {
+        val sec = ms / 1000.0
+        return if (kotlin.math.abs(sec - kotlin.math.round(sec)) < 0.005) {
+            kotlin.math.round(sec).toLong().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", sec)
+        }
+    }
+
+    var draftText by remember(currentMs) { mutableStateOf(formatSec(currentMs)) }
+    val parsedSec = draftText.trim().toDoubleOrNull()
+    val isValidDraft = parsedSec != null && parsedSec in minSec..maxSec
+    val currentDisplay = formatSec(currentMs)
+    val isDirty = draftText.trim() != currentDisplay
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            BentoMiniTag("当前 ${currentDisplay}s", palette.accentSoft, palette.accent)
+        }
+        Text(subtitle, fontSize = 11.5.sp, color = palette.textSecondary)
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(presetsSec) { sec ->
+                val targetMs = kotlin.math.round(sec * 1000.0).toLong()
+                val selected = kotlin.math.abs(currentMs - targetMs) <= 50L
+                val label = if (kotlin.math.abs(sec - kotlin.math.round(sec)) < 0.01) {
+                    "${sec.toInt()}秒"
+                } else {
+                    "${sec}秒"
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            draftText = formatSec(targetMs)
+                            onCommitMs(targetMs)
+                        },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) palette.accent else palette.nestedTile,
+                    border = if (selected) null else BorderStroke(1.dp, palette.border)
+                ) {
+                    Text(
+                        text = label,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) Color.White else palette.textSecondary
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = draftText,
+                onValueChange = { raw ->
+                    val filtered = raw.filter { ch -> ch.isDigit() || (allowDecimal && ch == '.') }
+                    if (filtered.count { it == '.' } <= 1 && filtered.length <= 7) {
+                        draftText = filtered
+                    }
+                },
+                label = {
+                    val minStr = if (allowDecimal) "$minSec" else "${minSec.toInt()}"
+                    Text("自定义秒数 ($minStr ~ ${maxSec.toInt()})")
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (allowDecimal) KeyboardType.Decimal else KeyboardType.Number
+                ),
+                isError = draftText.isNotBlank() && !isValidDraft,
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(
+                enabled = isValidDraft && isDirty,
+                onClick = {
+                    val v = parsedSec ?: return@FilledTonalButton
+                    val clampedMs = kotlin.math.round(v.coerceIn(minSec, maxSec) * 1000.0).toLong()
+                    draftText = formatSec(clampedMs)
+                    onCommitMs(clampedMs)
+                },
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("应用", fontSize = 13.sp)
+            }
+        }
     }
 }
 
@@ -1018,6 +1168,8 @@ fun AdvancedSubScreen(
     val context = LocalContext.current
     val palette = LocalBentoPalette.current
     val settings by viewModel.settings.collectAsState()
+    val appSettings by viewModel.appSettings.collectAsState()
+    val voiceDisplayOptions = appSettings.voiceDisplayOptions
     val voices by viewModel.voices.collectAsState()
     val probe by viewModel.probeResult.collectAsState()
     val diagnostics by viewModel.diagnostics.collectAsState()
@@ -1055,11 +1207,20 @@ fun AdvancedSubScreen(
                     onCheckedChange = { v -> viewModel.setNarratorFollowsMultiTts(v) }
                 )
                 Spacer(Modifier.height(6.dp))
+                val narratorLabel = currentNarrator?.let {
+                    VoiceProfile.formatSingleLineLabel(
+                        rawDisplayName = it.displayName,
+                        speakerCode = it.speakerCode,
+                        customName = it.customName,
+                        engineName = it.engineName,
+                        options = voiceDisplayOptions
+                    )
+                } ?: settings.narratorSpeakerId
                 Text(
                     text = if (settings.narratorFollowsMultiTtsDefault) {
                         "当前旁白：跟随 MultiTTS 主发音人 · 统一音色库共 ${voices.size} 个"
                     } else {
-                        "当前指定旁白：${currentNarrator?.speakerName ?: settings.narratorSpeakerId} · 共 ${voices.size} 个音色"
+                        "当前指定旁白：$narratorLabel · 共 ${voices.size} 个音色"
                     },
                     fontSize = 12.sp,
                     color = palette.textSecondary
@@ -1260,8 +1421,20 @@ fun AdvancedSubScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(v.displayName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                                Text(v.speakerName, fontSize = 11.sp, color = palette.textSecondary)
+                                val title = VoiceProfile.formatDisplayTitle(
+                                    rawDisplayName = v.displayName,
+                                    speakerCode = v.speakerCode,
+                                    customName = v.customName,
+                                    showSymbols = voiceDisplayOptions.showDecorativeSymbols
+                                )
+                                val sub = buildList {
+                                    if (voiceDisplayOptions.showVoiceSource && v.engineName.isNotBlank()) add(v.engineName)
+                                    add(voiceDisplayOptions.labelFor(v.pool))
+                                }.joinToString(" · ")
+                                Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                if (sub.isNotBlank()) {
+                                    Text(sub, fontSize = 11.sp, color = palette.textSecondary)
+                                }
                             }
                             Text(if (v.gender == Gender.FEMALE) "女" else "男", fontSize = 11.sp, color = palette.accent)
                         }

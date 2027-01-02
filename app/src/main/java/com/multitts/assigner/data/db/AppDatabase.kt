@@ -108,6 +108,9 @@ interface VoiceDao {
     @Query("UPDATE voices SET pool = :pool, gender = :gender, isNarrator = :isNarrator, isUserRegrouped = 1, isPendingReview = 0 WHERE id = :id")
     suspend fun updateVoiceGrouping(id: String, pool: String, gender: String, isNarrator: Boolean)
 
+    @Query("UPDATE voices SET customName = :customName WHERE id = :id")
+    suspend fun updateVoiceCustomName(id: String, customName: String)
+
     @Query("UPDATE voices SET speed = :speed, pitch = :pitch, volume = :volume WHERE id = :id")
     suspend fun updateVoiceAudioParams(id: String, speed: Float, pitch: Float, volume: Float)
 
@@ -283,7 +286,7 @@ interface DecisionHistoryDao {
         ListeningSessionEntity::class,
         DialogueDecisionLogEntity::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -437,6 +440,12 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE books ADD COLUMN scannedChapters INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE books ADD COLUMN coverUrl TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE books ADD COLUMN localCoverPath TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voices ADD COLUMN customName TEXT NOT NULL DEFAULT ''")
             }
         }
     }

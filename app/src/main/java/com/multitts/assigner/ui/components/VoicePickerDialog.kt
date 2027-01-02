@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AgeGroup
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.VoiceDisplayOptions
 import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceTier
@@ -80,22 +81,32 @@ object VoicePickerHelper {
         }
     }
 
-    fun matchesQuery(v: VoiceProfileEntity, query: String): Boolean {
+    fun matchesQuery(
+        v: VoiceProfileEntity,
+        query: String,
+        displayOptions: VoiceDisplayOptions = VoiceDisplayOptions()
+    ): Boolean {
         val q = query.trim()
         if (q.isEmpty()) return true
-        val poolLabel = runCatching { VoicePool.valueOf(v.pool).label }.getOrDefault("")
-        return VoiceProfile.cleanShortName(v.displayName, v.speakerCode).contains(q, ignoreCase = true) ||
+        val parsedPool = runCatching { VoicePool.valueOf(v.pool) }.getOrNull()
+        val defaultPoolLabel = parsedPool?.label.orEmpty()
+        val customPoolLabel = parsedPool?.let { displayOptions.labelFor(it) }.orEmpty()
+        return v.customName.contains(q, ignoreCase = true) ||
+            VoiceProfile.formatDisplayTitle(v.displayName, v.speakerCode, v.customName, displayOptions.showDecorativeSymbols)
+                .contains(q, ignoreCase = true) ||
+            VoiceProfile.cleanShortName(v.displayName, v.speakerCode).contains(q, ignoreCase = true) ||
             v.speakerName.contains(q, ignoreCase = true) ||
             v.displayName.contains(q, ignoreCase = true) ||
             v.desc.contains(q, ignoreCase = true) ||
             v.engineName.contains(q, ignoreCase = true) ||
             v.speakerCode.contains(q, ignoreCase = true) ||
             v.id.contains(q, ignoreCase = true) ||
-            poolLabel.contains(q, ignoreCase = true)
+            defaultPoolLabel.contains(q, ignoreCase = true) ||
+            customPoolLabel.contains(q, ignoreCase = true)
     }
 
     /**
-     * 严格按 S → A → B → C → D 排序；同等级内依次按「匹配池优先 → 同性别优先 → 置顶优先 → 纯净短名 → id」排列。
+     * 严格按 S → A → B → C → D 排序；同等级内依次按「匹配池优先 → 同性别优先 → 置顶优先 → 展示短名 → id」排列。
      */
     fun comparator(
         preferredPool: VoicePool?,
@@ -107,7 +118,9 @@ object VoicePickerHelper {
                 if (preferredGender != null && preferredGender != Gender.UNKNOWN && it.gender == preferredGender.name) 0 else 1
             }
             .thenByDescending { it.isPinned }
-            .thenBy { VoiceProfile.cleanShortName(it.displayName, it.speakerCode) }
+            .thenBy {
+                VoiceProfile.formatDisplayTitle(it.displayName, it.speakerCode, it.customName, showSymbols = false)
+            }
             .thenBy { it.id }
 
     /**
@@ -120,11 +133,12 @@ object VoicePickerHelper {
         selectedPool: VoicePool? = null,
         selectedTier: VoiceTier? = null,
         preferredPool: VoicePool? = null,
-        preferredGender: Gender? = null
+        preferredGender: Gender? = null,
+        displayOptions: VoiceDisplayOptions = VoiceDisplayOptions()
     ): List<VoiceProfileEntity> {
         return filterEligible(voices, enabledEngines)
             .filter { v ->
-                matchesQuery(v, query) &&
+                matchesQuery(v, query, displayOptions) &&
                     (selectedPool == null || v.pool == selectedPool.name) &&
                     (selectedTier == null || VoiceTierResolver.resolveEntityTier(v) == selectedTier)
             }
@@ -150,6 +164,7 @@ fun UnifiedVoicePickerDialog(
     selectedVoiceId: String? = null,
     speakerUsageCounts: Map<String, Int> = emptyMap(),
     auditioningVoiceId: String? = null,
+    displayOptions: VoiceDisplayOptions = VoiceDisplayOptions(),
     onAuditionVoice: (VoiceProfile) -> Unit,
     onStopAudition: () -> Unit,
     onReassignRole: (() -> Unit)? = null,
@@ -190,8 +205,8 @@ fun UnifiedVoicePickerDialog(
         VoicePickerHelper.filterEligible(voices, enabledEngines)
     }
 
-    val queryMatchedVoices = remember(eligibleVoices, query) {
-        eligibleVoices.filter { VoicePickerHelper.matchesQuery(it, query) }
+    val queryMatchedVoices = remember(eligibleVoices, query, displayOptions) {
+        eligibleVoices.filter { VoicePickerHelper.matchesQuery(it, query, displayOptions) }
     }
 
     val poolCounts = remember(queryMatchedVoices) {
@@ -319,6 +334,8 @@ fun UnifiedVoicePickerDialog(
                     items(VoicePool.entries.toTypedArray()) { pool ->
                         val cnt = poolCounts[pool] ?: 0
                         val isSelected = selectedPool == pool
+                        val poolTitle = displayOptions.labelFor(pool)
+                        val manualOnly = !displayOptions.isAutoAssignEnabled(pool)
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
@@ -328,7 +345,7 @@ fun UnifiedVoicePickerDialog(
                             border = if (isSelected) null else BorderStroke(1.dp, palette.border)
                         ) {
                             Text(
-                                text = "${pool.label}($cnt)",
+                                text = if (manualOnly) "$poolTitle($cnt)·手" else "$poolTitle($cnt)",
                                 modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
@@ -437,6 +454,7 @@ fun UnifiedVoicePickerDialog(
                                 isCurrent = isCurrent,
                                 otherUsageCount = otherUsageCount,
                                 isAuditioningThis = isAuditioningThis,
+                                displayOptions = displayOptions,
                                 onSelect = {
                                     stopIfPlaying()
                                     onSelect(vp)
@@ -479,17 +497,23 @@ private fun VoicePickerRow(
     isCurrent: Boolean,
     otherUsageCount: Int,
     isAuditioningThis: Boolean,
+    displayOptions: VoiceDisplayOptions,
     onSelect: () -> Unit,
     onToggleAudition: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
     val shape = RoundedCornerShape(14.dp)
-    val shortTitle = profile.shortName
+    val shownTitle = VoiceProfile.formatDisplayTitle(
+        rawDisplayName = voice.displayName,
+        speakerCode = voice.speakerCode,
+        customName = voice.customName,
+        showSymbols = displayOptions.showDecorativeSymbols
+    )
+    val showSourceBadge = displayOptions.showVoiceSource && voice.engineName.isNotBlank()
     val subtitle = buildList {
         if (voice.isPinned) add("置顶")
         if (isOnline) add("在线")
-        if (showPoolInSubtitle) add(profile.pool.label)
-        if (voice.engineName.isNotBlank()) add(voice.engineName)
+        if (showPoolInSubtitle) add(displayOptions.labelFor(profile.pool))
         if (abs(voice.speed - 1.0f) > 0.01f) add("速${String.format("%.2f", voice.speed)}x")
         if (voice.desc.isNotBlank()) add(voice.desc)
     }.joinToString(" · ")
@@ -525,14 +549,14 @@ private fun VoicePickerRow(
 
             Spacer(modifier = Modifier.width(10.dp))
 
-            // 中间纯净音色名 + 当前/已用人数标签 + 单行副标题
+            // 中间音色名 + 当前/已用人数标签 + 来源标签与单行副标题
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
-                        text = shortTitle,
+                        text = shownTitle,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isCurrent) palette.accent else palette.textPrimary,
@@ -555,14 +579,28 @@ private fun VoicePickerRow(
                         )
                     }
                 }
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                if (showSourceBadge || subtitle.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (showSourceBadge) {
+                            StatusTagChip(
+                                text = voice.engineName,
+                                containerColor = palette.accentSoft,
+                                textColor = palette.accent
+                            )
+                        }
+                        if (subtitle.isNotBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 

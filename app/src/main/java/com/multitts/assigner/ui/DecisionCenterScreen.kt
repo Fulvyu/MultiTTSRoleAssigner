@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import com.multitts.assigner.data.db.ListeningSessionEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.Gender
+import com.multitts.assigner.data.model.VoiceDisplayOptions
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.engine.VoiceTierResolver
 import com.multitts.assigner.proxy.compat.AttributionLogItem
@@ -110,6 +111,8 @@ fun DecisionCenterScreen(
     val roles by viewModel.roles.collectAsState()
     val voices by viewModel.voices.collectAsState()
     val voiceEntities by viewModel.voiceEntities.collectAsState()
+    val appSettings by viewModel.appSettings.collectAsState()
+    val voiceDisplayOptions = appSettings.voiceDisplayOptions
     val enabledEnginesFilter by viewModel.enabledEnginesFilter.collectAsState()
     val onlineVoiceIds by viewModel.onlineVoiceIds.collectAsState()
     val auditioningVoiceId by viewModel.auditioningVoiceId.collectAsState()
@@ -273,7 +276,7 @@ fun DecisionCenterScreen(
                 // 二级菜单：该次听书的全部对话判定记录（默认展示全部，含 xxx道）
                 val difficultCount = remember(sessionLogs) { sessionLogs.count { it.isDifficultCase } }
                 val correctedCount = remember(sessionLogs) { sessionLogs.count { it.isManuallyCorrected } }
-                val displayLogs = remember(sessionLogs, logFilter, searchQuery) {
+                val displayLogs = remember(sessionLogs, logFilter, searchQuery, voiceEntityById, voiceEntityByCode, voiceDisplayOptions) {
                     val q = searchQuery.trim()
                     sessionLogs.filter { item ->
                         val passFilter = when (logFilter) {
@@ -281,11 +284,23 @@ fun DecisionCenterScreen(
                             SessionLogFilter.DIFFICULT -> item.isDifficultCase
                             SessionLogFilter.CORRECTED -> item.isManuallyCorrected
                         }
+                        val matchedEnt = voiceEntityById[item.assignedVoiceId] ?: voiceEntityByCode[item.assignedVoiceId]
+                        val liveVoiceLabel = matchedEnt?.let {
+                            VoiceProfile.formatSingleLineLabel(
+                                rawDisplayName = it.displayName,
+                                speakerCode = it.speakerCode,
+                                customName = it.customName,
+                                engineName = it.engineName,
+                                options = voiceDisplayOptions
+                            )
+                        }
                         val passQuery = q.isEmpty() ||
                             item.utteranceText.contains(q, ignoreCase = true) ||
                             item.speakerName.contains(q, ignoreCase = true) ||
                             item.reason.contains(q, ignoreCase = true) ||
-                            item.assignedVoiceName.contains(q, ignoreCase = true)
+                            item.assignedVoiceName.contains(q, ignoreCase = true) ||
+                            (matchedEnt?.customName?.contains(q, ignoreCase = true) == true) ||
+                            (liveVoiceLabel?.contains(q, ignoreCase = true) == true)
                         passFilter && passQuery
                     }
                 }
@@ -386,8 +401,25 @@ fun DecisionCenterScreen(
                         contentPadding = PaddingValues(bottom = 16.dp)
                     ) {
                         items(displayLogs, key = { it.id }) { item ->
+                            val matchedEnt = voiceEntityById[item.assignedVoiceId] ?: voiceEntityByCode[item.assignedVoiceId]
+                            val formattedVoiceName = when {
+                                matchedEnt != null -> VoiceProfile.formatSingleLineLabel(
+                                    rawDisplayName = matchedEnt.displayName,
+                                    speakerCode = matchedEnt.speakerCode,
+                                    customName = matchedEnt.customName,
+                                    engineName = matchedEnt.engineName,
+                                    options = voiceDisplayOptions
+                                )
+                                item.assignedVoiceName.isNotBlank() -> VoiceProfile.formatFallbackSpeakerLabel(
+                                    storedSpeakerName = item.assignedVoiceName,
+                                    speakerIdFallback = item.assignedVoiceId,
+                                    options = voiceDisplayOptions
+                                )
+                                else -> ""
+                            }
                             DialogueDecisionLogCard(
                                 item = item,
+                                displayVoiceName = formattedVoiceName,
                                 onClick = { editingLog = item }
                             )
                         }
@@ -479,8 +511,29 @@ fun DecisionCenterScreen(
                                                     )
                                                 }
                                             }
+                                            val formattedRoleVoice = when {
+                                                matchedEntity != null -> VoiceProfile.formatSingleLineLabel(
+                                                    rawDisplayName = matchedEntity.displayName,
+                                                    speakerCode = matchedEntity.speakerCode,
+                                                    customName = matchedEntity.customName,
+                                                    engineName = matchedEntity.engineName,
+                                                    options = voiceDisplayOptions
+                                                )
+                                                matchedVoice != null -> VoiceProfile.formatSingleLineLabel(
+                                                    rawDisplayName = matchedVoice.displayName,
+                                                    speakerCode = matchedVoice.speakerCode,
+                                                    customName = matchedVoice.customName,
+                                                    engineName = matchedVoice.engineName,
+                                                    options = voiceDisplayOptions
+                                                )
+                                                else -> VoiceProfile.formatFallbackSpeakerLabel(
+                                                    storedSpeakerName = role.speakerName,
+                                                    speakerIdFallback = role.speakerId,
+                                                    options = voiceDisplayOptions
+                                                )
+                                            }
                                             Text(
-                                                text = "${role.group} · 音色：${role.speakerName.ifBlank { role.speakerId }}",
+                                                text = "${role.group} · 音色：$formattedRoleVoice",
                                                 fontSize = 12.sp,
                                                 color = palette.textSecondary,
                                                 maxLines = 1,
@@ -619,6 +672,7 @@ fun DecisionCenterScreen(
             onlineVoiceIds = onlineVoiceIds,
             speakerUsageCounts = logGroupUsage,
             auditioningVoiceId = auditioningVoiceId,
+            voiceDisplayOptions = voiceDisplayOptions,
             onAuditionVoice = { viewModel.auditionSingleVoice(it) },
             onStopAudition = { viewModel.stopAudition() },
             onDismiss = { editingLog = null },
@@ -651,6 +705,7 @@ fun DecisionCenterScreen(
             selectedVoiceId = latestRole.speakerId.ifBlank { null },
             speakerUsageCounts = groupUsageCounts,
             auditioningVoiceId = auditioningVoiceId,
+            displayOptions = voiceDisplayOptions,
             onAuditionVoice = { vp -> viewModel.auditionSingleVoice(vp) },
             onStopAudition = { viewModel.stopAudition() },
             onReassignRole = {
@@ -756,6 +811,7 @@ private fun ListeningSessionCard(
 @Composable
 private fun DialogueDecisionLogCard(
     item: AttributionLogItem,
+    displayVoiceName: String = item.assignedVoiceName,
     onClick: () -> Unit
 ) {
     val palette = LocalBentoPalette.current
@@ -794,7 +850,7 @@ private fun DialogueDecisionLogCard(
                     BentoMiniTag("疑难", palette.amberSoft, palette.amber)
                 }
                 Text(
-                    text = item.assignedVoiceName,
+                    text = displayVoiceName,
                     fontSize = 12.sp,
                     color = palette.textSecondary,
                     maxLines = 1,
@@ -842,6 +898,7 @@ private fun QuickCorrectLogDialog(
     onlineVoiceIds: Set<String>,
     speakerUsageCounts: Map<String, Int>,
     auditioningVoiceId: String?,
+    voiceDisplayOptions: VoiceDisplayOptions = VoiceDisplayOptions(),
     onAuditionVoice: (VoiceProfile) -> Unit,
     onStopAudition: () -> Unit,
     onDismiss: () -> Unit,
@@ -921,17 +978,31 @@ private fun QuickCorrectLogDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val chosenVoice = selectedVoice
                             Text(
-                                text = selectedVoice?.displayName ?: "点击搜索并指定音色（默认沿用角色音色）",
+                                text = chosenVoice?.let {
+                                    VoiceProfile.formatDisplayTitle(
+                                        rawDisplayName = it.displayName,
+                                        speakerCode = it.speakerCode,
+                                        customName = it.customName,
+                                        showSymbols = voiceDisplayOptions.showDecorativeSymbols
+                                    )
+                                } ?: "点击搜索并指定音色（默认沿用角色音色）",
                                 fontSize = 13.sp,
-                                fontWeight = if (selectedVoice != null) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selectedVoice != null) palette.accent else palette.textPrimary,
+                                fontWeight = if (chosenVoice != null) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chosenVoice != null) palette.accent else palette.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (selectedVoice != null) {
+                            if (chosenVoice != null) {
+                                val chosenSubtitle = buildList {
+                                    if (voiceDisplayOptions.showVoiceSource && chosenVoice.engineName.isNotBlank()) {
+                                        add(chosenVoice.engineName)
+                                    }
+                                    add(voiceDisplayOptions.labelFor(chosenVoice.pool))
+                                }.joinToString(" · ")
                                 Text(
-                                    text = "${selectedVoice!!.speakerName} · ${selectedVoice!!.pool.label}",
+                                    text = chosenSubtitle,
                                     fontSize = 11.sp,
                                     color = palette.textSecondary,
                                     maxLines = 1,
@@ -994,6 +1065,7 @@ private fun QuickCorrectLogDialog(
             selectedVoiceId = selectedVoice?.id,
             speakerUsageCounts = speakerUsageCounts,
             auditioningVoiceId = auditioningVoiceId,
+            displayOptions = voiceDisplayOptions,
             onAuditionVoice = onAuditionVoice,
             onStopAudition = onStopAudition,
             onReassignRole = null,

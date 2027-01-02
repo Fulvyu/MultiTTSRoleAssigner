@@ -59,6 +59,40 @@ enum class VoicePool(val label: String, val gender: Gender, val ageGroup: AgeGro
 }
 
 /**
+ * 8 大音色池分类的自定义覆盖（自定义分类显示名 + 是否参与自动配音）。
+ */
+@Serializable
+data class VoicePoolCustomConfig(
+    val customLabel: String = "",
+    val autoAssignEnabled: Boolean = true
+)
+
+/**
+ * 全应用统一的音色名称与分类显示配置。
+ */
+data class VoiceDisplayOptions(
+    val showDecorativeSymbols: Boolean = false,
+    val showVoiceSource: Boolean = false,
+    val poolConfigs: Map<VoicePool, VoicePoolCustomConfig> = emptyMap()
+) {
+    /** 解析音色分类的当前显示名称（优先使用用户自定义名，否则回退默认名） */
+    fun labelFor(pool: VoicePool): String {
+        return poolConfigs[pool]?.customLabel?.trim()?.takeIf { it.isNotEmpty() } ?: pool.label
+    }
+
+    /** 该音色分类是否参与批量与实时听书自动配音 */
+    fun isAutoAssignEnabled(pool: VoicePool): Boolean {
+        return poolConfigs[pool]?.autoAssignEnabled ?: true
+    }
+
+    /** 当前已关闭自动配音的分类集合 */
+    val excludedAutoAssignPools: Set<VoicePool>
+        get() = poolConfigs.entries
+            .filter { !it.value.autoAssignEnabled }
+            .mapTo(LinkedHashSet()) { it.key }
+}
+
+/**
  * 拟人度梯队评级。
  */
 @Serializable
@@ -113,19 +147,21 @@ data class VoiceProfile(
     val engineParam: String = "",
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
-    val volume: Float = 1.0f
+    val volume: Float = 1.0f,
+    val customName: String = ""
 ) {
-    /** 纯净短人名（去掉引擎前缀与装饰符号/表情，例如「百度离线•BDeTTS•★👸清妍」->「清妍」） */
+    /** 纯净短人名（优先返回用户自定义名，否则去掉引擎前缀与装饰符号/表情，例如「百度离线•BDeTTS•★👸清妍」->「清妍」） */
     val shortName: String
-        get() = cleanShortName(displayName.ifBlank { speakerName }, speakerCode)
+        get() = customName.trim().takeIf { it.isNotEmpty() }
+            ?: cleanShortName(displayName.ifBlank { speakerName }, speakerCode)
 
     companion object {
         private val DECORATIVE_SYMBOLS_REGEX = Regex(
-            "[★☆✦✧✩✪✫✬✭✮✯✰❤♥♡♦♣♠•·|｜/\\\\\\[\\]【】()（）<>《》♻️🌐🎙🔊🔇🔥❄⚡👑👸🤴👨👩👴👵🧓👦👧🏻🏼🏽🏾🏿\u200D\uFE0F]"
+            "[★☆✦✧✩✪✫✬✭✮✯✰❤♥♡♦♣♠•·※◉⦿●○◎◇◆□■△▲▽▼|｜/\\\\\\[\\]【】()（）<>《》♻️🌐🎙🔊🔇🔥❄⚡👑👸🤴👨👩👴👵🧓👦👧🏻🏼🏽🏾🏿\u200D\uFE0E\uFE0F\u20E3]"
         )
 
-        /** 清理语音名中的引擎前缀与非文字表情符号，仅保留简洁人名 */
-        fun cleanShortName(raw: String, fallback: String = ""): String {
+        /** 仅剥离语音名中的引擎前缀（如「百度离线•BDeTTS•💕清妍」->「💕清妍」），完整保留原名里的所有装饰符号与表情 */
+        fun stripEnginePrefix(raw: String, fallback: String = ""): String {
             var s = raw.trim()
             if (s.contains('•')) {
                 s = s.substringAfterLast('•').trim()
@@ -134,23 +170,96 @@ data class VoiceProfile(
                 val tail = s.substringAfterLast('·').trim()
                 if (tail.length >= 2) s = tail
             }
-            // 过滤掉 UTF-16 代理对表情符号（如 👸 👩🏻 👴）和常见装饰符号
+            return s.ifBlank { fallback.ifBlank { raw.trim() } }
+        }
+
+        /** 清理语音名中的引擎前缀与所有装饰符号/表情（含 💕、◉、⦿、★、👸 等），仅保留简洁人名 */
+        fun cleanShortName(raw: String, fallback: String = ""): String {
+            val s = stripEnginePrefix(raw, fallback)
             val sb = StringBuilder(s.length)
             var i = 0
             while (i < s.length) {
                 val cp = s.codePointAt(i)
                 val charCount = Character.charCount(cp)
-                val isEmojiBlock = cp in 0x1F000..0x1FAFF ||
+                val isDecorativeBlock = cp in 0x1F000..0x1FAFF ||
                     cp in 0x2600..0x27BF ||
                     cp in 0x2300..0x23FF ||
-                    cp == 0xFE0F || cp == 0x200D
-                if (!isEmojiBlock) {
+                    cp in 0x25A0..0x25FF ||
+                    cp in 0x2980..0x29FF ||
+                    cp in 0x2B00..0x2BFF ||
+                    cp == 0xFE0E || cp == 0xFE0F || cp == 0x200D || cp == 0x20E3
+                if (!isDecorativeBlock) {
                     sb.appendCodePoint(cp)
                 }
                 i += charCount
             }
             val cleaned = DECORATIVE_SYMBOLS_REGEX.replace(sb.toString(), "").trim()
-            return cleaned.ifBlank { raw.substringAfterLast('•').trim().ifBlank { fallback.ifBlank { raw } } }
+            return cleaned.ifBlank { s.ifBlank { fallback.ifBlank { raw } } }
+        }
+
+        /**
+         * 按全局设置格式化音色主标题：
+         *   - 存在用户自定义名称时原样优先显示（不受隐藏符号开关过滤）；
+         *   - 未改名时，开启 showSymbols 保留原名自带的全部装饰符号与表情，关闭则统一隐藏。
+         */
+        fun formatDisplayTitle(
+            rawDisplayName: String,
+            speakerCode: String = "",
+            customName: String = "",
+            showSymbols: Boolean = false
+        ): String {
+            val userNamed = customName.trim()
+            if (userNamed.isNotEmpty()) return userNamed
+            return if (showSymbols) {
+                stripEnginePrefix(rawDisplayName, speakerCode)
+            } else {
+                cleanShortName(rawDisplayName, speakerCode)
+            }
+        }
+
+        /**
+         * 单行展示用音色标签（适用于角色卡片、听书记录、提示语等单行处）：
+         * 开启「显示语音来源」且引擎名非空时拼为「来源 · 音色名」。
+         */
+        fun formatSingleLineLabel(
+            rawDisplayName: String,
+            speakerCode: String = "",
+            customName: String = "",
+            engineName: String = "",
+            options: VoiceDisplayOptions = VoiceDisplayOptions()
+        ): String {
+            val title = formatDisplayTitle(
+                rawDisplayName = rawDisplayName,
+                speakerCode = speakerCode,
+                customName = customName,
+                showSymbols = options.showDecorativeSymbols
+            )
+            val src = engineName.trim()
+            return if (options.showVoiceSource && src.isNotEmpty()) {
+                "$src · $title"
+            } else {
+                title
+            }
+        }
+
+        /**
+         * 当仅持有历史存储的 `speakerName`（如「BDeTTS•💕清妍」）而音色库暂未找到实体时的格式化兜底。
+         */
+        fun formatFallbackSpeakerLabel(
+            storedSpeakerName: String,
+            speakerIdFallback: String = "",
+            options: VoiceDisplayOptions = VoiceDisplayOptions()
+        ): String {
+            val raw = storedSpeakerName.trim()
+            if (raw.isEmpty()) return speakerIdFallback
+            val inferredEngine = if (raw.contains('•')) raw.substringBefore('•').trim() else ""
+            return formatSingleLineLabel(
+                rawDisplayName = raw,
+                speakerCode = speakerIdFallback,
+                customName = "",
+                engineName = inferredEngine,
+                options = options
+            )
         }
     }
 }
@@ -323,7 +432,8 @@ data class AssignOptions(
     val recycleSafeGapChars: Int = 100_000,
     val bookTotalChars: Long = 0L,
     val tierCutoffs: TierCutoffs = TierCutoffs(),
-    val voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL
+    val voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL,
+    val excludedAutoAssignPools: Set<VoicePool> = emptySet()
 )
 
 /**

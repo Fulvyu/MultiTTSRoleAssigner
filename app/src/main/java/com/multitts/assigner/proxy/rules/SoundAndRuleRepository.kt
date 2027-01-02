@@ -58,9 +58,37 @@ class SoundAndRuleRepository(
     private val _packAudioAssets = MutableStateFlow<List<AudioEffectAssetEntry>>(emptyList())
     val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = _packAudioAssets.asStateFlow()
 
+    /** 检测到疑似被旧版误归类到「音效触发规则」里的非音效文本替换规则条数（供朗读规则页一键自救迁回或清空） */
+    private val _misplacedReadingRuleCount = MutableStateFlow(0)
+    val misplacedReadingRuleCount: StateFlow<Int> = _misplacedReadingRuleCount.asStateFlow()
+
     private val rulesVersionCounter = java.util.concurrent.atomic.AtomicLong(1L)
 
     fun currentRulesVersion(): Long = rulesVersionCounter.get()
+
+    fun currentCustomRules(): List<CustomReadingRule> = _customRules.value
+
+    /** 从全量 JSON 备份合并恢复用户手动新增的自定义朗读规则（不覆盖外部导入的大体量多音词/日期包） */
+    suspend fun mergeCustomRulesFromBackup(rules: List<CustomReadingRule>): Int = withContext(Dispatchers.IO) {
+        if (rules.isEmpty()) return@withContext 0
+        ensureInitialized()
+        val existing = _customRules.value.toMutableList()
+        val existingKeys = existing.mapTo(HashSet()) { "${it.source}::${it.target}::${it.isRegex}" }
+        var added = 0
+        for (r in rules) {
+            if (r.source.isEmpty()) continue
+            val k = "${r.source}::${r.target}::${r.isRegex}"
+            if (k !in existingKeys) {
+                existing.add(r)
+                existingKeys.add(k)
+                added++
+            }
+        }
+        if (added > 0) {
+            persistAndApplyCustomRules(existing)
+        }
+        added
+    }
 
     @Volatile
     private var rawAudiosReplaces: List<ReplaceRuleItem> = emptyList()
@@ -210,6 +238,100 @@ class SoundAndRuleRepository(
         savePackBytesAndReload(expectedKind, fileName, rawBytes, yamls)
     }
 
+    /**
+     * 专供「朗读修正与多音词规则」页导入使用：
+     * 强制只归类到日期/金额或多音词规则，绝不会因注释或个别字段出现“音效)”而误归进音效触发规则。
+     */
+    suspend fun importReadingRulesZipOrYaml(fileName: String, inputStream: InputStream): ImportPackResult =
+        withContext(Dispatchers.IO) {
+            val rawBytes = readBytesLimited(inputStream, MAX_PACK_IMPORT_BYTES)
+            val yaml = MultiTtsRuleCodec.extractReadingReplacesYaml(fileName, rawBytes)
+            val parsed = MultiTtsRuleCodec.parseReplacesYaml(yaml)
+            if (parsed.isEmpty()) {
+                throw IllegalArgumentException("未在「$fileName」中解析出有效的替换规则条目，请确认文件格式为 MultiTTS replaces.yaml 或包含该文件的 .zip")
+            }
+            val kind = if (yaml.contains("朗读修正（主规则") || yaml.contains("人民币金额")) {
+                ImportedPackKind.READING_DATETIME
+            } else {
+                ImportedPackKind.READING_POLYPHONE
+            }
+            savePackBytesAndReload(kind, fileName, rawBytes, mapOf("replaces.yaml" to yaml))
+        }
+
+    /** 将误归类到「音效触发规则」里的非音效文本替换规则一键迁回多音词规则库 */
+    suspend fun migrateMisplacedSoundTriggerRulesToPolyphone(): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val (soundOnly, misplaced) = partitionAudiosReplaces(rawAudiosReplaces)
+        if (misplaced.isEmpty()) return@withContext (0 to false)
+
+        val mergedPolyphone = currentSources.polyphoneRules.toMutableList()
+        val existingKeys = mergedPolyphone.mapTo(HashSet()) { "${it.source}::${it.target}::${it.regex}" }
+        var movedCount = 0
+        for (item in misplaced) {
+            val key = "${item.source}::${item.target}::${item.regex}"
+            if (key !in existingKeys) {
+                mergedPolyphone.add(item)
+                existingKeys.add(key)
+                movedCount++
+            }
+        }
+        File(baseDir, CUSTOM_POLYPHONE_JSON).writeText(json.encodeToString(mergedPolyphone), StandardCharsets.UTF_8)
+
+        if (soundOnly.isEmpty()) {
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_YAML).delete()
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_JSON).delete()
+        } else {
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_JSON).writeText(json.encodeToString(soundOnly), StandardCharsets.UTF_8)
+        }
+        reloadAllInternal()
+        val hasRealSoundLeft = _stats.value.audioAssetsCount > 0 ||
+            _userSoundEffects.value.isNotEmpty() ||
+            soundOnly.isNotEmpty()
+        movedCount.coerceAtLeast(misplaced.size) to !hasRealSoundLeft
+    }
+
+    /** 仅清空误归类到「音效触发规则」里的非音效文本替换规则（保留真实音效规则） */
+    suspend fun clearMisplacedSoundTriggerRules(): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val (soundOnly, misplaced) = partitionAudiosReplaces(rawAudiosReplaces)
+        if (misplaced.isEmpty()) return@withContext (0 to false)
+
+        if (soundOnly.isEmpty()) {
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_YAML).delete()
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_JSON).delete()
+        } else {
+            File(baseDir, CUSTOM_AUDIOS_REPLACES_JSON).writeText(json.encodeToString(soundOnly), StandardCharsets.UTF_8)
+        }
+        reloadAllInternal()
+        val hasRealSoundLeft = _stats.value.audioAssetsCount > 0 ||
+            _userSoundEffects.value.isNotEmpty() ||
+            soundOnly.isNotEmpty()
+        misplaced.size to !hasRealSoundLeft
+    }
+
+    private fun partitionAudiosReplaces(
+        list: List<ReplaceRuleItem>
+    ): Pair<List<ReplaceRuleItem>, List<ReplaceRuleItem>> {
+        if (list.isEmpty()) return emptyList<ReplaceRuleItem>() to emptyList()
+        val soundOnly = ArrayList<ReplaceRuleItem>()
+        val misplaced = ArrayList<ReplaceRuleItem>()
+        for (item in list) {
+            val isComment = item.source.trim().isEmpty() ||
+                item.source.trim() == "// 注释" ||
+                item.source.contains("₱₱₱₱₱") ||
+                item.source.startsWith("⚠️ 写在开头") ||
+                item.source.contains("这条正则并无任何作用") ||
+                item.target.contains("看什么看，我只是个分类开头")
+            if (isComment) continue
+            if (MultiTtsRuleCodec.isLikelyAudiosSoundReplaceRule(item)) {
+                soundOnly.add(item)
+            } else {
+                misplaced.add(item)
+            }
+        }
+        return soundOnly to misplaced
+    }
+
     /** 自动识别并导入 MultiTTS `.zip` 或 `.yaml`（兼容多选批量导入） */
     suspend fun importZipOrYaml(fileName: String, inputStream: InputStream): ImportPackResult =
         withContext(Dispatchers.IO) {
@@ -267,23 +389,29 @@ class SoundAndRuleRepository(
 
             ImportedPackKind.READING_DATETIME -> {
                 val yaml = yamls["replaces.yaml"] ?: error("未在文件内找到 replaces.yaml")
+                val parsed = MultiTtsRuleCodec.parseReplacesYaml(yaml)
+                if (parsed.isEmpty()) error("未解析出有效的日期/金额替换规则，请检查文件格式")
                 File(baseDir, CUSTOM_DATETIME_YAML).writeText(yaml, StandardCharsets.UTF_8)
                 File(baseDir, CUSTOM_DATETIME_JSON).delete()
                 reloadAllInternal()
-                val count = _stats.value.datetimeActiveCount
-                ImportPackResult(kind, count, "已导入日期/时间/金额朗读规则（$count 条主规则）")
+                val activeCount = _stats.value.datetimeActiveCount
+                val totalCount = currentSources.datetimeRules.size
+                ImportPackResult(kind, totalCount, "已导入日期/时间/金额朗读规则（共 $totalCount 条，已启用 $activeCount 条）")
             }
 
             ImportedPackKind.READING_POLYPHONE -> {
                 val yaml = yamls["replaces.yaml"] ?: error("未在文件内找到 replaces.yaml")
+                val parsed = MultiTtsRuleCodec.parseReplacesYaml(yaml)
+                if (parsed.isEmpty()) error("未解析出有效的多音词替换规则，请检查文件格式")
                 File(baseDir, CUSTOM_POLYPHONE_YAML).writeText(yaml, StandardCharsets.UTF_8)
                 File(baseDir, CUSTOM_POLYPHONE_JSON).delete()
                 reloadAllInternal()
                 val counts = engine.getCurrentRuleCounts()
+                val totalCount = currentSources.polyphoneRules.size
                 ImportPackResult(
                     kind,
-                    counts.polyphoneSafeCount + counts.polyphonePinyinCount,
-                    "已导入多音词规则（安全 ${counts.polyphoneSafeCount} 条，屏蔽高危空格 ${counts.polyphoneBlockedSpaceCount} 条）"
+                    totalCount,
+                    "已导入多音词规则共 $totalCount 条（安全生效 ${counts.polyphoneSafeCount} 条，拦截高危空格 ${counts.polyphoneBlockedSpaceCount} 条）"
                 )
             }
         }
@@ -744,6 +872,7 @@ class SoundAndRuleRepository(
             CUSTOM_AUDIOS_REPLACES_YAML
         )
         rawAudiosReplaces = audiosReplaces
+        _misplacedReadingRuleCount.value = partitionAudiosReplaces(audiosReplaces).second.size
         _soundTriggerRules.value = audiosReplaces.mapIndexed { idx, r ->
             EditableSoundTriggerRule(
                 id = "sfxrule_$idx",

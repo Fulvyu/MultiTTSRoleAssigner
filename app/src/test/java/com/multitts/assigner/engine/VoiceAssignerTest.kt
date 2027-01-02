@@ -191,6 +191,73 @@ class VoiceAssignerTest {
         assertEquals("清妍", VoiceProfile.cleanShortName("百度离线•BDeTTS•★👸清妍", "bdetts_qingyan111"))
         assertEquals("芷嫣", VoiceProfile.cleanShortName("百度离线•BDeTTS•★👸芷嫣", "bdetts_zhiyan"))
         assertEquals("云希", VoiceProfile.cleanShortName("微软语音•云希", "yunxi"))
+        assertEquals("小艺", VoiceProfile.cleanShortName("BDeTTS•💕◉⦿小艺", "xiaoyi"))
+        assertEquals("清妍", VoiceProfile.cleanShortName("◉清妍⦿💕", "qingyan"))
+    }
+
+    @Test
+    fun formatDisplayTitleAndSourceRespectSwitchesAndCustomNamePriority() {
+        // 默认关闭符号：隐藏 💕◉⦿★👸
+        assertEquals(
+            "清妍",
+            VoiceProfile.formatDisplayTitle("百度离线•BDeTTS•💕◉⦿清妍", "qingyan", customName = "", showSymbols = false)
+        )
+        // 开启符号：剥离引擎前缀但保留原名自带符号
+        assertEquals(
+            "💕◉⦿清妍",
+            VoiceProfile.formatDisplayTitle("百度离线•BDeTTS•💕◉⦿清妍", "qingyan", customName = "", showSymbols = true)
+        )
+        // 手动改名原样优先显示，不受关闭符号开关过滤
+        assertEquals(
+            "💕女主专用",
+            VoiceProfile.formatDisplayTitle("百度离线•BDeTTS•清妍", "qingyan", customName = "💕女主专用", showSymbols = false)
+        )
+
+        val withSource = com.multitts.assigner.data.model.VoiceDisplayOptions(
+            showDecorativeSymbols = false,
+            showVoiceSource = true
+        )
+        assertEquals(
+            "BDeTTS · 清妍",
+            VoiceProfile.formatSingleLineLabel("BDeTTS•💕◉⦿清妍", "qingyan", customName = "", engineName = "BDeTTS", options = withSource)
+        )
+        val withoutSource = com.multitts.assigner.data.model.VoiceDisplayOptions(
+            showDecorativeSymbols = false,
+            showVoiceSource = false
+        )
+        assertEquals(
+            "清妍",
+            VoiceProfile.formatSingleLineLabel("BDeTTS•💕◉⦿清妍", "qingyan", customName = "", engineName = "BDeTTS", options = withoutSource)
+        )
+    }
+
+    @Test
+    fun excludedAutoAssignPoolIsSkippedByAssignerAndBorrowsSameGenderPool() {
+        val voices = listOf(
+            VoiceProfile(
+                id = "dialect_mature_f", engineCode = "bytedance", engineName = "字节", speakerCode = "df",
+                displayName = "东北大姨", speakerName = "字节•东北大姨",
+                gender = Gender.FEMALE, pool = VoicePool.MATURE_FEMALE, tier = VoiceTier.S, naturalnessScore = 99.0
+            ),
+            VoiceProfile(
+                id = "normal_young_f", engineCode = "bytedance", engineName = "字节", speakerCode = "yf",
+                displayName = "温柔青女", speakerName = "字节•温柔青女",
+                gender = Gender.FEMALE, pool = VoicePool.YOUNG_FEMALE, tier = VoiceTier.B, naturalnessScore = 75.0
+            )
+        )
+        val roles = listOf(
+            RoleItem(name = "王姨", dialogueCount = 30, totalCount = 50, gender = Gender.FEMALE, ageGroup = AgeGroup.MATURE)
+        )
+        val res = VoiceAssigner.assign(
+            roles = roles,
+            voices = voices,
+            preferences = emptyMap(),
+            options = AssignOptions(
+                enabledEngines = setOf("bytedance"),
+                excludedAutoAssignPools = setOf(VoicePool.MATURE_FEMALE)
+            )
+        )
+        assertEquals("关闭自动配音的分类应被跳过并顺延同性别开启分类", "normal_young_f", res.roles.first().speakerId)
     }
 
     private fun buildTestPoolVoices(): List<VoiceProfile> = listOf(

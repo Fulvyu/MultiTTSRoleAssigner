@@ -95,6 +95,8 @@ fun BooksScreen(
     unreadableLocalBookIds: Set<Long> = emptySet(),
     layoutMode: BookshelfLayoutMode = BookshelfLayoutMode.LIST,
     onToggleLayoutMode: () -> Unit = {},
+    selectedSubTab: Int = 0,
+    onSelectSubTab: (Int) -> Unit = {},
     // 阅读书架联动
     legadoState: LegadoBridgeState = LegadoBridgeState(),
     appSettings: AppSettings = AppSettings(),
@@ -108,7 +110,7 @@ fun BooksScreen(
     onStopBackgroundScan: () -> Unit = {}
 ) {
     val palette = LocalBentoPalette.current
-    var booksSubTab by remember { mutableStateOf(0) } // 0 = 我的书库, 1 = 阅读书架
+    val booksSubTab = selectedSubTab.coerceIn(0, 1)
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -291,7 +293,7 @@ fun BooksScreen(
                         "阅读书架"
                     }
                 },
-                onSelect = { booksSubTab = it }
+                onSelect = { onSelectSubTab(it) }
             )
 
             if (searchExpanded) {

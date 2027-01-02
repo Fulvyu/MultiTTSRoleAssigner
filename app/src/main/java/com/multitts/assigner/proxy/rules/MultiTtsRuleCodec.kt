@@ -12,9 +12,36 @@ import java.util.zip.ZipInputStream
  */
 object MultiTtsRuleCodec {
 
-    private val BLOCK_SPLIT_REGEX = Regex("""(?m)^(?=- activate:)""")
-    private val FIELD_LINE_REGEX = Regex("""^(?:- |  )([a-zA-Z0-9_]+):(?:\s(.*))?$""")
     private val CONFIG_FIELD_REGEX = Regex("""^\s+([a-zA-Z0-9_]+):\s*(.*)$""")
+    private val LIST_ITEM_KV_REGEX = Regex("""^(\s*)-\s+([a-zA-Z0-9_]+):(?:\s(.*))?$""")
+    private val PLAIN_KV_REGEX = Regex("""^(\s+)([a-zA-Z0-9_]+):(?:\s(.*))?$""")
+    private val KNOWN_YAML_LIST_KEYS = setOf(
+        "activate", "group", "name", "regex", "source", "target",
+        "speakerId", "speakerName", "mode", "isAbstract", "matchAfter", "matchBefore", "message"
+    )
+
+    /**
+     * 判断单条替换规则是否真正属于 Audios 音效触发/调度规则，
+     * 避免多音词规则注释或说明文字偶然包含“音效)”时把整份规则包误归到音效库。
+     */
+    fun isLikelyAudiosSoundReplaceRule(item: ReplaceRuleItem): Boolean {
+        val src = item.source.trim()
+        val tgt = item.target.trim()
+        val grp = item.group.trim()
+        val nm = item.name.trim()
+        if (src.isEmpty() || src == "// 注释" || src.contains("₱₱₱₱₱") ||
+            src.startsWith("⚠️ 写在开头") || src.contains("这条正则并无任何作用") ||
+            tgt.contains("看什么看，我只是个分类开头")
+        ) {
+            return false
+        }
+        return tgt.contains("音效)") ||
+            tgt.contains("衔接标题音效") ||
+            tgt.contains("衔接正文音效") ||
+            tgt.contains("系统对话音效") ||
+            grp.contains("Audios音效") ||
+            nm.contains("裁判调度方案")
+    }
 
     /** 解析 MultiTTS `replaces.yaml`（严格处理 `|-` 多行文本、单双引号转义与缩进续行） */
     fun parseReplacesYaml(yamlText: String): List<ReplaceRuleItem> {
@@ -156,11 +183,56 @@ object MultiTtsRuleCodec {
     }
 
     /**
+     * 专供「朗读修正与多音词规则」页面导入使用：
+     * 提取 `.zip` 中的 `replaces.yaml`（或任意包含替换规则的 `.yaml`/`.yml`）或直接读取文本，
+     * 自动去除 UTF-8 BOM，绝不误判为音效引擎/音效触发规则。
+     */
+    fun extractReadingReplacesYaml(fileName: String, rawBytes: ByteArray): String {
+        val lower = fileName.lowercase()
+        if (!lower.endsWith(".zip")) {
+            val text = rawBytes.toString(StandardCharsets.UTF_8).removePrefix("\uFEFF")
+            if (text.contains("org.nobody.multitts.tts.role.RoleConfig") && !text.contains("source:")) {
+                throw IllegalArgumentException("该文件是角色配置（roles.yaml），请在书库或音效库导入")
+            }
+            if (text.contains("org.nobody.multitts.tts.speaker.Speaker") && !text.contains("source:")) {
+                throw IllegalArgumentException("该文件是发音人配置（config.yaml），请在音色库导入")
+            }
+            return text
+        }
+
+        var exactReplaces: String? = null
+        val otherYamls = ArrayList<Pair<String, String>>()
+        ZipInputStream(rawBytes.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val base = entry.name.replace('\\', '/').substringAfterLast('/').lowercase()
+                    if (base == "replaces.yaml") {
+                        exactReplaces = readUtf8(zis).removePrefix("\uFEFF")
+                    } else if ((base.endsWith(".yaml") || base.endsWith(".yml")) &&
+                        base != "engines.yaml" && base != "config.yaml" && base != "roles.yaml"
+                    ) {
+                        otherYamls.add(base to readUtf8(zis).removePrefix("\uFEFF"))
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        if (!exactReplaces.isNullOrBlank()) return exactReplaces!!
+        val fallback = otherYamls.firstOrNull { (_, txt) ->
+            txt.contains("source:") || txt.contains("target:") || txt.contains("activate:")
+        }?.second ?: otherYamls.firstOrNull()?.second
+        return fallback ?: throw IllegalArgumentException("压缩包中未找到替换规则 .yaml 文件：$fileName")
+    }
+
+    /**
      * 读取导入的字节流并自动识别其所属 5 类配置包。
      */
     fun inspectImportedBytes(fileName: String, rawBytes: ByteArray): Pair<ImportedPackKind, Map<String, String>> {
         val lower = fileName.lowercase()
         val yamls = LinkedHashMap<String, String>()
+        val extraYamls = ArrayList<Pair<String, String>>()
         var hasAudioFiles = false
         if (lower.endsWith(".zip")) {
             ZipInputStream(rawBytes.inputStream()).use { zis ->
@@ -173,7 +245,10 @@ object MultiTtsRuleCodec {
                                 hasAudioFiles = true
                             }
                             base == "engines.yaml" || base == "config.yaml" || base == "roles.yaml" || base == "replaces.yaml" -> {
-                                yamls[base] = readUtf8(zis)
+                                yamls[base] = readUtf8(zis).removePrefix("\uFEFF")
+                            }
+                            base.endsWith(".yaml") || base.endsWith(".yml") -> {
+                                extraYamls.add(base to readUtf8(zis).removePrefix("\uFEFF"))
                             }
                         }
                     }
@@ -181,8 +256,16 @@ object MultiTtsRuleCodec {
                     entry = zis.nextEntry
                 }
             }
+            if (!yamls.containsKey("replaces.yaml") && !yamls.containsKey("roles.yaml") && !yamls.containsKey("config.yaml")) {
+                val guessed = extraYamls.firstOrNull { (_, txt) ->
+                    txt.contains("source:") || txt.contains("target:") || txt.contains("activate:")
+                }?.second
+                if (!guessed.isNullOrBlank()) {
+                    yamls["replaces.yaml"] = guessed
+                }
+            }
         } else {
-            val text = rawBytes.toString(StandardCharsets.UTF_8)
+            val text = rawBytes.toString(StandardCharsets.UTF_8).removePrefix("\uFEFF")
             when {
                 text.contains("org.nobody.multitts.tts.role.RoleConfig") -> yamls["roles.yaml"] = text
                 text.contains("org.nobody.multitts.tts.speaker.Speaker") -> yamls["config.yaml"] = text
@@ -197,8 +280,13 @@ object MultiTtsRuleCodec {
                 ImportedPackKind.AUDIOS_ROLES
             yamls.containsKey("replaces.yaml") -> {
                 val rep = yamls["replaces.yaml"].orEmpty()
+                val parsedItems = parseReplacesYaml(rep)
+                val nonEmptyItems = parsedItems.filter { it.source.isNotBlank() && it.source.trim() != "// 注释" }
+                val soundRuleCount = nonEmptyItems.count { isLikelyAudiosSoundReplaceRule(it) }
+                val looksLikeAudiosReplaces = soundRuleCount >= 3 ||
+                    (soundRuleCount > 0 && nonEmptyItems.isNotEmpty() && soundRuleCount * 2 >= nonEmptyItems.size)
                 when {
-                    rep.contains("Audios音效") || rep.contains("音效)") -> ImportedPackKind.AUDIOS_REPLACES
+                    looksLikeAudiosReplaces -> ImportedPackKind.AUDIOS_REPLACES
                     rep.contains("朗读修正（主规则") || rep.contains("人民币金额") -> ImportedPackKind.READING_DATETIME
                     else -> ImportedPackKind.READING_POLYPHONE
                 }
@@ -249,45 +337,122 @@ object MultiTtsRuleCodec {
         return sb.toString()
     }
 
+    /**
+     * 兼容多种 MultiTTS YAML 变体的列表对象解析器：
+     *   - 自动剥离 UTF-8 BOM；
+     *   - 兼容 `- activate:` 开头、任意字段顺序开头（如 `- name:` / `- group:` / `- source:`）、缩进列表及 `- !!org.nobody...` 类标签；
+     *   - 严格支持 `|-` / `|` / `>-` / `>` 多行块与缩进续行。
+     */
     private fun parseTopLevelListMaps(yamlText: String): List<Map<String, String>> {
-        val blocks = BLOCK_SPLIT_REGEX.split(yamlText)
-        val list = ArrayList<Map<String, String>>(blocks.size)
-        for (block in blocks) {
-            if (!block.startsWith("- activate:")) continue
-            val map = LinkedHashMap<String, String>()
-            val lines = block.split(Regex("""\r?\n"""))
-            var i = 0
-            while (i < lines.size) {
-                val ln = lines[i]
-                val mat = FIELD_LINE_REGEX.matchEntire(ln)
-                if (mat != null) {
-                    val key = mat.groupValues[1]
-                    val valRaw = mat.groupValues[2]
-                    if (valRaw == "|-" || valRaw == "|" || valRaw == ">-" || valRaw == ">") {
-                        val sb = StringBuilder()
-                        i++
-                        while (i < lines.size && (lines[i].startsWith("    ") || lines[i].isEmpty())) {
-                            if (lines[i].startsWith("    ")) {
-                                sb.append(lines[i].substring(4))
-                            }
-                            sb.append('\n')
-                            i++
-                        }
-                        map[key] = sb.toString().trimEnd('\r', '\n')
+        val cleaned = yamlText.removePrefix("\uFEFF")
+        val lines = cleaned.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val list = ArrayList<Map<String, String>>()
+        var currentMap: LinkedHashMap<String, String>? = null
+        var currentItemIndent = 0
+        var i = 0
+
+        fun flushCurrent() {
+            val m = currentMap ?: return
+            if (m.isNotEmpty()) list.add(m)
+            currentMap = null
+        }
+
+        fun consumeValue(
+            map: LinkedHashMap<String, String>,
+            key: String,
+            valRaw: String,
+            fieldIndent: Int
+        ): Int {
+            val trimmedVal = valRaw.trim()
+            if (trimmedVal == "|-" || trimmedVal == "|" || trimmedVal == ">-" || trimmedVal == ">") {
+                val sb = StringBuilder()
+                var j = i + 1
+                var blockIndent = -1
+                while (j < lines.size) {
+                    val nxt = lines[j]
+                    if (nxt.isEmpty()) {
+                        sb.append('\n')
+                        j++
                         continue
-                    } else {
-                        val valBuf = StringBuilder(valRaw)
-                        while (i + 1 < lines.size && lines[i + 1].startsWith("    ")) {
-                            i++
-                            valBuf.append(lines[i].trimStart())
-                        }
-                        map[key] = decodeScalar(valBuf.toString())
+                    }
+                    val ind = nxt.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) nxt.length else it }
+                    if (ind <= fieldIndent) break
+                    if (blockIndent < 0) blockIndent = ind
+                    val cut = minOf(blockIndent, ind)
+                    sb.append(nxt.substring(cut)).append('\n')
+                    j++
+                }
+                map[key] = sb.toString().trimEnd('\r', '\n')
+                return j
+            } else {
+                val valBuf = StringBuilder(valRaw)
+                var j = i + 1
+                while (j < lines.size) {
+                    val nxt = lines[j]
+                    if (nxt.isEmpty()) break
+                    val ind = nxt.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+                    val nxtTrim = nxt.trimStart()
+                    if (ind <= fieldIndent || nxtTrim.startsWith("- ") || nxtTrim.startsWith("#")) break
+                    // 仅当下一行不是新的同级字段键时才拼作续行
+                    val kvCheck = PLAIN_KV_REGEX.matchEntire(nxt)
+                    if (kvCheck != null && kvCheck.groupValues[1].length == fieldIndent && kvCheck.groupValues[2] in KNOWN_YAML_LIST_KEYS) {
+                        break
+                    }
+                    valBuf.append(nxtTrim)
+                    j++
+                }
+                map[key] = decodeScalar(valBuf.toString())
+                return j
+            }
+        }
+
+        while (i < lines.size) {
+            val ln = lines[i]
+            val trimmed = ln.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                i++
+                continue
+            }
+
+            // 兼容 `- !!org.nobody.multitts...` 或 `!!org.nobody.multitts...` 列表项头
+            if (trimmed.startsWith("- !!org.nobody.multitts") || trimmed.startsWith("- !!")) {
+                flushCurrent()
+                currentItemIndent = ln.indexOf('-').coerceAtLeast(0)
+                currentMap = LinkedHashMap()
+                i++
+                continue
+            }
+
+            // 兼容任意缩进的 `- key: value` 新条目起始
+            val listKv = LIST_ITEM_KV_REGEX.matchEntire(ln)
+            if (listKv != null && listKv.groupValues[2] in KNOWN_YAML_LIST_KEYS) {
+                flushCurrent()
+                val dashIndent = listKv.groupValues[1].length
+                currentItemIndent = dashIndent
+                val newMap = LinkedHashMap<String, String>()
+                currentMap = newMap
+                val key = listKv.groupValues[2]
+                val valRaw = listKv.groupValues[3]
+                i = consumeValue(newMap, key, valRaw, fieldIndent = dashIndent + 2)
+                continue
+            }
+
+            val map = currentMap
+            if (map != null) {
+                val plainKv = PLAIN_KV_REGEX.matchEntire(ln)
+                if (plainKv != null) {
+                    val ind = plainKv.groupValues[1].length
+                    if (ind > currentItemIndent) {
+                        val key = plainKv.groupValues[2]
+                        val valRaw = plainKv.groupValues[3]
+                        i = consumeValue(map, key, valRaw, fieldIndent = ind)
+                        continue
                     }
                 }
-                i++
             }
-            list.add(map)
+            i++
         }
+        flushCurrent()
         return list
     }
 

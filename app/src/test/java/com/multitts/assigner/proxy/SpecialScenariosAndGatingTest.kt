@@ -219,4 +219,60 @@ class SpecialScenariosAndGatingTest {
         assertTrue(json.contains("speakText"))
         assertTrue(uri.startsWith("legado://import/httpTTS?src="))
     }
+
+    @Test
+    fun test_local_llm_timeouts_update_hot_without_recreating_backend_and_unlock_limits() = runTest {
+        val nerModel = resolveAssetFile("ner_model.json").inputStream().use { NerModelData.load(it) }
+        val voices = resolveFixtureFile("voice_catalog.json").inputStream().use { VoicePackCodec.loadCatalogJson(it) }
+
+        // 1. 生产实例修改实时/离线超时时热更新同一个后端实例，绝不重建/重载模型
+        val mgr = ModelLifecycleManager(null, nerModel)
+        val s1 = ProxySettings(
+            localLlmEndpoint = "http://127.0.0.1:8080",
+            ggufModelPath = "",
+            localLlmTimeoutMs = 2_500L,
+            localLlmOfflineTimeoutMs = 45_000L
+        )
+        val backend1 = mgr.acquireLocalLlmOrNull(s1) as LocalLlamaServerBackend
+        assertEquals(2_500L, backend1.currentRealtimeTimeoutMs())
+        assertEquals(45_000L, backend1.currentOfflineTimeoutMs())
+
+        val s2 = s1.copy(localLlmTimeoutMs = 25_000L, localLlmOfflineTimeoutMs = 240_000L)
+        val backend2 = mgr.acquireLocalLlmOrNull(s2) as LocalLlamaServerBackend
+        assertTrue("仅修改超时不应重建 LocalLlamaServerBackend 实例", backend1 === backend2)
+        assertEquals(25_000L, backend2.currentRealtimeTimeoutMs())
+        assertEquals(240_000L, backend2.currentOfflineTimeoutMs())
+
+        // 2. 智能协同模式不再硬锁 1200ms：设为 2500ms 且推理耗时 1500ms 时应成功命中端侧大模型
+        val reg = RoleRegistry(nerModel, initialVoices = voices)
+        val sm = DialogueStateMachine(nerModel, reg)
+        val hybridMgr = ModelLifecycleManager(null, nerModel)
+        hybridMgr.customLlmFactory = {
+            object : LocalLlmBackend {
+                override suspend fun chooseSpeaker(
+                    recentAnnotatedLines: List<String>,
+                    targetUtterance: String,
+                    candidates: List<Pair<String, String>>,
+                    currentParagraph: String?,
+                    allowBlockForLock: Boolean,
+                    fewShotExamples: List<com.multitts.assigner.proxy.attribution.CorrectionLearningEngine.FewShotCorrectionExample>
+                ): Pair<String, String>? {
+                    delay(1_500L)
+                    return "陈默" to "慢速端侧裁判"
+                }
+
+                override suspend fun probeReady(): Boolean = true
+                override fun release() {}
+            }
+        }
+        val coord = AttributionCoordinator(reg, sm, hybridMgr)
+        val hybridSettings = ProxySettings(
+            inferenceMode = InferenceMode.SMART_HYBRID,
+            localLlmTimeoutMs = 2_500L
+        )
+        coord.attributeParagraph("宽超时书", "赵明、陈默和周林在院中对峙。", hybridSettings)
+        val res = coord.attributeParagraph("宽超时书", "“都先别动。”", hybridSettings)
+        assertEquals("放宽实时超时后，1500ms 推理不应再被旧版 1200ms 硬上限截断", InferenceTier.LOCAL_LLM, res[0].tierUsed)
+        assertEquals("陈默", res[0].speakerKey)
+    }
 }

@@ -9,9 +9,12 @@ import com.multitts.assigner.data.db.CharacterRoleEntity
 import com.multitts.assigner.data.db.CorrectionSampleEntity
 import com.multitts.assigner.data.db.EngineStateEntity
 import com.multitts.assigner.data.db.VoiceProfileEntity
+import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoicePoolCustomConfig
 import com.multitts.assigner.data.repo.AppRepository
 import com.multitts.assigner.data.repo.OnlineEngineConfigStore
 import com.multitts.assigner.data.repo.OnlineEngineRegistrySnapshot
+import com.multitts.assigner.data.repo.SettingsStore
 import com.multitts.assigner.proxy.ProxyBridgeSync
 import com.multitts.assigner.proxy.data.ProxySettingsStore
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +55,8 @@ data class BackupVoiceEntry(
     val discoveredAtMs: Long = 0L,
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
-    val volume: Float = 1.0f
+    val volume: Float = 1.0f,
+    val customName: String = ""
 ) {
     fun toEntity(isMissingInMultiTts: Boolean = false): VoiceProfileEntity = VoiceProfileEntity(
         id = id,
@@ -83,7 +87,8 @@ data class BackupVoiceEntry(
         speed = speed,
         pitch = pitch,
         volume = volume,
-        isMissingInMultiTts = isMissingInMultiTts
+        isMissingInMultiTts = isMissingInMultiTts,
+        customName = customName
     )
 
     companion object {
@@ -115,7 +120,8 @@ data class BackupVoiceEntry(
             discoveredAtMs = e.discoveredAtMs,
             speed = e.speed,
             pitch = e.pitch,
-            volume = e.volume
+            volume = e.volume,
+            customName = e.customName
         )
     }
 }
@@ -233,14 +239,23 @@ data class BackupProxyVoicePrefs(
     val globalVoicePitch: Float = 1.0f,
     val globalVoiceVolume: Float = 1.0f,
     val narratorFollowsMultiTtsDefault: Boolean = true,
-    val activeBookTitle: String = ""
+    val activeBookTitle: String = "",
+    val localLlmTimeoutMs: Long? = null,
+    val localLlmOfflineTimeoutMs: Long? = null
+)
+
+@Serializable
+data class BackupVoiceDisplayPrefs(
+    val showVoiceDecorativeSymbols: Boolean = false,
+    val showVoiceSource: Boolean = false,
+    val voicePoolConfigs: Map<String, VoicePoolCustomConfig> = emptyMap()
 )
 
 @Serializable
 data class AppBackupPayload(
     val schemaVersion: Int = 1,
     val exportedAtMs: Long = System.currentTimeMillis(),
-    val appVersion: String = "8.10.0",
+    val appVersion: String = "8.10.2",
     val voices: List<BackupVoiceEntry> = emptyList(),
     val engines: List<BackupEngineEntry> = emptyList(),
     val onlineEngines: OnlineEngineRegistrySnapshot = OnlineEngineRegistrySnapshot(),
@@ -249,7 +264,9 @@ data class AppBackupPayload(
     val correctionSamples: List<BackupCorrectionEntry> = emptyList(),
     val proxyVoicePrefs: BackupProxyVoicePrefs = BackupProxyVoicePrefs(),
     val adCustomRules: List<com.multitts.assigner.proxy.rules.CustomAdFilterRule> = emptyList(),
-    val adWhitelist: List<com.multitts.assigner.proxy.rules.AdWhitelistEntry> = emptyList()
+    val adWhitelist: List<com.multitts.assigner.proxy.rules.AdWhitelistEntry> = emptyList(),
+    val voiceDisplayPrefs: BackupVoiceDisplayPrefs? = null,
+    val customReadingRules: List<com.multitts.assigner.proxy.rules.CustomReadingRule> = emptyList()
 )
 
 data class BackupImportSummary(
@@ -349,7 +366,9 @@ object AppBackupManager {
         db: AppDatabase,
         onlineStore: OnlineEngineConfigStore,
         proxySettingsStore: ProxySettingsStore,
-        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null
+        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null,
+        settingsStore: SettingsStore? = null,
+        soundAndRuleRepository: com.multitts.assigner.proxy.rules.SoundAndRuleRepository? = null
     ): String = withContext(Dispatchers.IO) {
         val voices = db.voiceDao().getAll().map { BackupVoiceEntry.fromEntity(it) }
         val engines = db.voiceDao().getEngines().map {
@@ -412,8 +431,18 @@ object AppBackupManager {
             globalVoicePitch = ps.globalVoicePitch,
             globalVoiceVolume = ps.globalVoiceVolume,
             narratorFollowsMultiTtsDefault = ps.narratorFollowsMultiTtsDefault,
-            activeBookTitle = ps.activeBookTitle
+            activeBookTitle = ps.activeBookTitle,
+            localLlmTimeoutMs = ps.localLlmTimeoutMs,
+            localLlmOfflineTimeoutMs = ps.localLlmOfflineTimeoutMs
         )
+        val appSt = settingsStore?.settings?.value
+        val displayPrefs = appSt?.let { s ->
+            BackupVoiceDisplayPrefs(
+                showVoiceDecorativeSymbols = s.showVoiceDecorativeSymbols,
+                showVoiceSource = s.showVoiceSource,
+                voicePoolConfigs = s.voicePoolConfigs.mapKeys { it.key.name }
+            )
+        }
         val payload = AppBackupPayload(
             schemaVersion = 1,
             exportedAtMs = System.currentTimeMillis(),
@@ -425,7 +454,9 @@ object AppBackupManager {
             correctionSamples = corrections,
             proxyVoicePrefs = voicePrefs,
             adCustomRules = adFilterRepository?.currentCustomRules().orEmpty(),
-            adWhitelist = adFilterRepository?.currentWhitelist().orEmpty()
+            adWhitelist = adFilterRepository?.currentWhitelist().orEmpty(),
+            voiceDisplayPrefs = displayPrefs,
+            customReadingRules = soundAndRuleRepository?.currentCustomRules().orEmpty()
         )
         prettyJson.encodeToString(payload)
     }
@@ -438,7 +469,9 @@ object AppBackupManager {
         rawJson: String,
         installedVoiceIdsOverride: Set<String>? = null,
         legadoBookshelfFetcher: (suspend () -> List<com.multitts.assigner.data.model.LegadoBookInfo>)? = null,
-        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null
+        adFilterRepository: com.multitts.assigner.proxy.rules.AdFilterRepository? = null,
+        settingsStore: SettingsStore? = null,
+        soundAndRuleRepository: com.multitts.assigner.proxy.rules.SoundAndRuleRepository? = null
     ): BackupImportSummary = withContext(Dispatchers.IO) {
         if (rawJson.length > MAX_BACKUP_JSON_CHARS) {
             throw IllegalArgumentException("备份文件体积过大，拒绝导入")
@@ -697,7 +730,9 @@ object AppBackupManager {
                 globalVoiceVolume = prefs.globalVoiceVolume.coerceIn(0.3f, 1.5f),
                 narratorFollowsMultiTtsDefault = prefs.narratorFollowsMultiTtsDefault,
                 activeBookId = restoredActiveBook?.id ?: cur.activeBookId,
-                activeBookTitle = restoredActiveBook?.title ?: prefs.activeBookTitle.ifBlank { cur.activeBookTitle }
+                activeBookTitle = restoredActiveBook?.title ?: prefs.activeBookTitle.ifBlank { cur.activeBookTitle },
+                localLlmTimeoutMs = prefs.localLlmTimeoutMs?.coerceIn(300L, 120_000L) ?: cur.localLlmTimeoutMs,
+                localLlmOfflineTimeoutMs = prefs.localLlmOfflineTimeoutMs?.coerceIn(5_000L, 600_000L) ?: cur.localLlmOfflineTimeoutMs
             )
         }
 
@@ -706,6 +741,27 @@ object AppBackupManager {
                 rules = payload.adCustomRules,
                 whitelistEntries = payload.adWhitelist
             )
+        }
+
+        if (soundAndRuleRepository != null && payload.customReadingRules.isNotEmpty()) {
+            soundAndRuleRepository.mergeCustomRulesFromBackup(payload.customReadingRules)
+        }
+
+        val restoredDisplayPrefs = payload.voiceDisplayPrefs
+        val targetSettingsStore = settingsStore ?: repository.settingsStore
+        if (restoredDisplayPrefs != null) {
+            val restoredPoolConfigs = LinkedHashMap<VoicePool, VoicePoolCustomConfig>()
+            for ((k, cfg) in restoredDisplayPrefs.voicePoolConfigs) {
+                val pool = runCatching { VoicePool.valueOf(k) }.getOrNull() ?: continue
+                restoredPoolConfigs[pool] = cfg
+            }
+            targetSettingsStore.update { cur ->
+                cur.copy(
+                    showVoiceDecorativeSymbols = restoredDisplayPrefs.showVoiceDecorativeSymbols,
+                    showVoiceSource = restoredDisplayPrefs.showVoiceSource,
+                    voicePoolConfigs = restoredPoolConfigs
+                )
+            }
         }
 
         BackupImportSummary(

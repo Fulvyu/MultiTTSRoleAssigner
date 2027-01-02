@@ -700,9 +700,9 @@ class AttributionCoordinator(
         }
         val afterCtx = listOfNotNull(lookaheadParagraph?.takeIf { it.isNotBlank() })
         val timeoutMs = if (isBackgroundPreload) {
-            3500L
+            settings.localLlmOfflineTimeoutMs.coerceIn(5_000L, 600_000L)
         } else {
-            settings.localLlmTimeoutMs.coerceIn(500L, 1200L)
+            settings.localLlmTimeoutMs.coerceIn(300L, 120_000L)
         }
         val directive = withTimeoutOrNull(timeoutMs) {
             backend.judgeNoiseParagraph(
@@ -787,8 +787,7 @@ class AttributionCoordinator(
             maxExamples = 3
         ).orEmpty()
 
-        val maxTimeout = if (settings.inferenceMode == InferenceMode.SMART_HYBRID) 1200L else 4000L
-        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(400L, maxTimeout)
+        val timeoutMs = settings.localLlmTimeoutMs.coerceIn(300L, 120_000L)
         return withTimeoutOrNull(timeoutMs) {
             backend.chooseSpeaker(
                 recentAnnotatedLines = historyForPrompt,

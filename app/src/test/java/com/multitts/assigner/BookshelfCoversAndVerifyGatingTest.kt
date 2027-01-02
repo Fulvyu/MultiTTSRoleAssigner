@@ -1,6 +1,8 @@
 package com.multitts.assigner
 
 import com.multitts.assigner.data.db.BookProjectEntity
+import com.multitts.assigner.data.model.BookshelfLayoutMode
+import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.engine.BookChapterLocator
 import com.multitts.assigner.engine.BookCoverStore
 import com.multitts.assigner.engine.LegadoClient
@@ -198,5 +200,15 @@ class BookshelfCoversAndVerifyGatingTest {
         } finally {
             tempGguf.delete()
         }
+    }
+
+    @Test
+    fun appSettingsPreservesBookshelfLayoutAndSubTabAcrossUnrelatedUpdates() {
+        val gridOnLegado = AppSettings()
+            .copy(bookshelfLayoutMode = BookshelfLayoutMode.GRID, lastBooksSubTab = 1)
+        val afterSync = gridOnLegado.copy(lastMultiTtsSyncMs = 123456789L)
+        assertEquals(BookshelfLayoutMode.GRID, afterSync.bookshelfLayoutMode)
+        assertEquals(1, afterSync.lastBooksSubTab)
+        assertEquals(123456789L, afterSync.lastMultiTtsSyncMs)
     }
 }

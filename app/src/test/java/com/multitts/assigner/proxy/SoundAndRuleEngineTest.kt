@@ -465,4 +465,93 @@ class SoundAndRuleEngineTest {
         )
         assertTrue(offDecs.none { it.segment.type == SegmentType.SOUND_EFFECT })
     }
+
+    @Test
+    fun test_polyphone_yaml_with_sound_comment_is_not_misclassified_as_audios() {
+        val polyphoneWithSoundComment = """
+            # 说明：本多音词表兼容 Audios音效，请勿误删 (示例音效) 注释
+            - activate: true
+              group: '多音词（配合Audios音效使用）'
+              name: '⚠️ 写在开头说明'
+              regex: false
+              source: '// 注释'
+              target: '本包用于修正多音词，不影响(雷声音效)'
+            - activate: true
+              group: '常用多音词'
+              name: '干嘛'
+              regex: false
+              source: '干嘛'
+              target: '淦蔴'
+            - activate: true
+              group: '常用多音词'
+              name: '银行'
+              regex: false
+              source: '银行'
+              target: '银航'
+        """.trimIndent()
+
+        val zipBytes = buildSingleEntryZip("多音词规则.yaml", polyphoneWithSoundComment)
+        val (kind, yamls) = MultiTtsRuleCodec.inspectImportedBytes("polyphone.zip", zipBytes)
+        assertEquals("含音效注释的多音词包不应被误判为音效触发规则", ImportedPackKind.READING_POLYPHONE, kind)
+        assertTrue(yamls.containsKey("replaces.yaml"))
+
+        val extracted = MultiTtsRuleCodec.extractReadingReplacesYaml("polyphone.zip", zipBytes)
+        val parsed = MultiTtsRuleCodec.parseReplacesYaml(extracted)
+        assertEquals(3, parsed.size)
+        assertEquals("银航", parsed.last().target)
+    }
+
+    @Test
+    fun test_yaml_parser_supports_bom_class_tag_indented_list_and_any_field_order() {
+        val exoticYaml = "\uFEFF" + """
+            replaces:
+              - !!org.nobody.multitts.tts.replace.ReplaceRule
+                name: '重来'
+                source: '重来'
+                target: '崇来'
+                regex: false
+                activate: true
+                group: '类标签分组'
+              - name: '调换顺序字段'
+                group: '乱序分组'
+                source: '血泊'
+                target: '血泼'
+                regex: false
+                activate: true
+              - source: '行长'
+                target: '航长'
+                activate: false
+        """.trimIndent()
+
+        val parsed = MultiTtsRuleCodec.parseReplacesYaml(exoticYaml)
+        assertEquals("应完整解析带 BOM、缩进、类标签及任意字段顺序的全部 3 条规则", 3, parsed.size)
+        assertEquals("重来", parsed[0].name)
+        assertEquals("崇来", parsed[0].target)
+        assertEquals("类标签分组", parsed[0].group)
+        assertEquals("血泼", parsed[1].target)
+        assertEquals("乱序分组", parsed[1].group)
+        assertEquals("航长", parsed[2].target)
+        assertFalse(parsed[2].activate)
+    }
+
+    @Test
+    fun test_disabled_datetime_main_rule_stays_off() {
+        val disabledMainRule = MultiTtsRuleCodec.parseReplacesYaml(
+            """
+            - activate: false
+              group: '主规则-推荐启用'
+              name: '人民币金额'
+              regex: true
+              source: '￥(\d+)'
+              target: '${'$'}1元'
+            """.trimIndent()
+        )
+        val engine = SoundAndRuleEngine(initialDatetimeRules = disabledMainRule)
+        assertEquals("用户已关闭的主规则不应被强行编译启用", 0, engine.getCurrentRuleCounts().datetimeActiveCount)
+        val (spoken, _) = engine.applyReadingRulesToSpeechText(
+            text = "他付了￥500。",
+            settings = ProxySettings(enableReadingRules = true, enableDatetimeRules = true)
+        )
+        assertEquals("关闭后不应再替换￥500", "他付了￥500。", spoken)
+    }
 }

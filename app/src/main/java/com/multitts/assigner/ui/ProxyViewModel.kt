@@ -17,6 +17,7 @@ import com.multitts.assigner.data.db.VoiceProfileEntity
 import com.multitts.assigner.data.model.AssignOptions
 import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.VoiceProfile
+import com.multitts.assigner.data.repo.AppSettings
 import com.multitts.assigner.engine.VoiceAssigner
 import com.multitts.assigner.proxy.attribution.AttributionCoordinator
 import com.multitts.assigner.proxy.attribution.DialogueStateMachine
@@ -111,6 +112,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     val soundTriggerRules: StateFlow<List<EditableSoundTriggerRule>> = app.soundAndRuleRepository.soundTriggerRules
     val userSoundEffects: StateFlow<List<UserSoundEffectItem>> = app.soundAndRuleRepository.userSoundEffects
     val packAudioAssets: StateFlow<List<AudioEffectAssetEntry>> = app.soundAndRuleRepository.packAudioAssets
+    val misplacedReadingRuleCount: StateFlow<Int> = app.soundAndRuleRepository.misplacedReadingRuleCount
     val adCustomRules: StateFlow<List<com.multitts.assigner.proxy.rules.CustomAdFilterRule>> = app.adFilterRepository.customRules
     val adWhitelist: StateFlow<List<com.multitts.assigner.proxy.rules.AdWhitelistEntry>> = app.adFilterRepository.whitelist
     val adRecentLogs: StateFlow<List<com.multitts.assigner.proxy.rules.AdFilterLogEntry>> = app.adFilterRepository.recentLogs
@@ -153,6 +155,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
 
     val blacklistWords: StateFlow<List<String>> = app.repository.observeBlacklist()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val appSettings: StateFlow<AppSettings> = app.settingsStore.settings
 
     private val _serviceRunning = MutableStateFlow(app.httpServer.isRunning)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
@@ -748,12 +752,19 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         auditionJob = viewModelScope.launch {
             _isAuditioning.value = true
             _auditioningVoiceId.value = voice.id
-            val cleanName = VoiceProfile.cleanShortName(voice.displayName, voice.speakerCode)
+            val opts = app.settingsStore.settings.value.voiceDisplayOptions
+            val shownName = VoiceProfile.formatDisplayTitle(
+                rawDisplayName = voice.displayName,
+                speakerCode = voice.speakerCode,
+                customName = voice.customName,
+                showSymbols = opts.showDecorativeSymbols
+            )
+            val cleanSpeakName = VoiceProfile.cleanShortName(voice.customName.ifBlank { voice.displayName }, voice.speakerCode)
             val resolvedOnline = voice.isOnline ||
                 app.onlineEngineConfigStore.isVoiceOnline(voice.id, voice.engineCode, voice.speakerCode)
             postNotice(
-                if (resolvedOnline) "正在通过原生在线引擎合成「$cleanName」..."
-                else "正在通过原版 MultiTTS 合成「$cleanName」..."
+                if (resolvedOnline) "正在通过原生在线引擎合成「$shownName」..."
+                else "正在通过原版 MultiTTS 合成「$shownName」..."
             )
             val curSettings = settings.value
             val effSpeed = (50f * curSettings.globalVoiceSpeed * voice.speed).toInt().coerceIn(25, 100)
@@ -762,7 +773,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             val outcome = try {
                 withContext(Dispatchers.IO) {
                     app.downstreamClient.synthesizeSegmentWithDiagnostics(
-                        text = "你好，我是${cleanName}，正在为你智能配音朗读小说。",
+                        text = "你好，我是${cleanSpeakName}，正在为你智能配音朗读小说。",
                         voiceId = voice.id,
                         voiceCode = voice.effectiveVoiceKey(),
                         voiceDisplayName = voice.displayName,
@@ -784,18 +795,18 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 _auditioningVoiceId.value = null
                 val reason = when {
                     resolvedOnline -> "在线引擎暂无响应，请检查网络连接或引擎配置"
-                    outcome.detail.isNotBlank() -> "「$cleanName」试听失败：${outcome.detail}"
+                    outcome.detail.isNotBlank() -> "「$shownName」试听失败：${outcome.detail}"
                     else -> "未收到音频响应，请先打开一次原版 MultiTTS 确认已安装该语音包"
                 }
                 postNotice(reason, showToast = false)
                 _failedAuditionPrompt.value = FailedAuditionPrompt(
                     voiceId = voice.id,
-                    displayName = cleanName,
+                    displayName = shownName,
                     reason = reason
                 )
                 return@launch
             }
-            postNotice("「$cleanName」${outcome.detail}，正在播放...")
+            postNotice("「$shownName」${outcome.detail}，正在播放...")
             AuditionPlayer.playWavBytes(app, outcome.wavBytes) { ok, err ->
                 if (gen != auditionGeneration.get()) return@playWavBytes
                 _isAuditioning.value = false
@@ -803,7 +814,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 if (!ok && err != null) {
                     postNotice("试听播放失败：$err", showToast = true)
                 } else if (outcome.status != VoiceSwitchStatus.VOICE_REJECTED_FALLBACK) {
-                    postNotice("「$cleanName」试听完成（${outcome.detail}）")
+                    postNotice("「$shownName」试听完成（${outcome.detail}）")
                 }
             }
         }
@@ -958,12 +969,26 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 SpecialVoiceSlot.SYSTEM -> it.copy(systemSpeakerId = profile.id)
             }
         }
-        postNotice("已将${slot.label}设为「${profile.displayName}」", showToast = true)
+        val shown = VoiceProfile.formatSingleLineLabel(
+            rawDisplayName = profile.displayName,
+            speakerCode = profile.speakerCode,
+            customName = profile.customName,
+            engineName = profile.engineName,
+            options = app.settingsStore.settings.value.voiceDisplayOptions
+        )
+        postNotice("已将${slot.label}设为「$shown」", showToast = true)
     }
 
     fun setNarratorVoice(voice: VoiceSpeaker) {
         app.proxySettingsStore.update { it.copy(narratorSpeakerId = voice.id) }
-        postNotice("已将默认旁白设为「${voice.displayName}」", showToast = true)
+        val shown = VoiceProfile.formatSingleLineLabel(
+            rawDisplayName = voice.displayName,
+            speakerCode = voice.speakerCode,
+            customName = voice.customName,
+            engineName = voice.engineName,
+            options = app.settingsStore.settings.value.voiceDisplayOptions
+        )
+        postNotice("已将默认旁白设为「$shown」", showToast = true)
     }
 
     /** 在角色表中直接为指定角色修改并锁定音色（自动双向回写 Room 书库） */
@@ -971,7 +996,14 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             app.roleRegistry.lockRoleVoice(role.group, role.name, voice)
             refreshRolesSnapshot()
-            postNotice("已为「${role.name}」锁定音色：${voice.displayName}", showToast = true)
+            val shown = VoiceProfile.formatSingleLineLabel(
+                rawDisplayName = voice.displayName,
+                speakerCode = voice.speakerCode,
+                customName = voice.customName,
+                engineName = voice.engineName,
+                options = app.settingsStore.settings.value.voiceDisplayOptions
+            )
+            postNotice("已为「${role.name}」锁定音色：$shown", showToast = true)
         }
     }
 
@@ -991,9 +1023,23 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         refreshRolesSnapshot()
                         if (v != null && outcome.changed) {
-                            postNotice("已为「${outcome.roleName}」重分音色：${v.shortName}（${v.tier.badge}）", showToast = true)
+                            val label = VoiceProfile.formatSingleLineLabel(
+                                rawDisplayName = v.displayName,
+                                speakerCode = v.speakerCode,
+                                customName = v.customName,
+                                engineName = v.engineName,
+                                options = appSettings.voiceDisplayOptions
+                            )
+                            postNotice("已为「${outcome.roleName}」重分音色：$label（${v.tier.badge}）", showToast = true)
                         } else if (v != null) {
-                            postNotice("「${outcome.roleName}」当前池无其他可替换音色，保持：${v.shortName}", showToast = true)
+                            val label = VoiceProfile.formatSingleLineLabel(
+                                rawDisplayName = v.displayName,
+                                speakerCode = v.speakerCode,
+                                customName = v.customName,
+                                engineName = v.engineName,
+                                options = appSettings.voiceDisplayOptions
+                            )
+                            postNotice("「${outcome.roleName}」当前池无其他可替换音色，保持：$label", showToast = true)
                         }
                     }
                     .onFailure { err ->
@@ -1049,7 +1095,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 enableIntervalRecycle = appSettings.enableIntervalRecycle,
                 recycleSafeGapChars = appSettings.recycleSafeGapChars,
                 tierCutoffs = appSettings.tierCutoffs,
-                voiceSourceScope = appSettings.defaultVoiceSourceScope
+                voiceSourceScope = appSettings.defaultVoiceSourceScope,
+                excludedAutoAssignPools = appSettings.voiceDisplayOptions.excludedAutoAssignPools
             )
             val res = VoiceAssigner.reassignSingleRole(
                 targetRole = targetDomain,
@@ -1071,10 +1118,17 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
                 persistToDb = true
             )
             refreshRolesSnapshot()
+            val assignedLabel = VoiceProfile.formatSingleLineLabel(
+                rawDisplayName = assigned.displayName,
+                speakerCode = assigned.speakerCode,
+                customName = assigned.customName,
+                engineName = assigned.engineName,
+                options = appSettings.voiceDisplayOptions
+            )
             if (res.changed) {
-                postNotice("已为「${role.name}」重分音色：${assigned.shortName}（${assigned.tier.badge}）", showToast = true)
+                postNotice("已为「${role.name}」重分音色：$assignedLabel（${assigned.tier.badge}）", showToast = true)
             } else {
-                postNotice("「${role.name}」当前池无其他可替换音色，保持：${assigned.shortName}", showToast = true)
+                postNotice("「${role.name}」当前池无其他可替换音色，保持：$assignedLabel", showToast = true)
             }
         }
     }
@@ -1473,6 +1527,112 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 专供「朗读修正与多音词规则」页导入，强制归入朗读规则，绝不误分流到音效触发规则 */
+    fun importReadingRuleUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _importingRules.value = true
+            val summaries = ArrayList<String>()
+            val errors = ArrayList<String>()
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val fileName = queryFileName(uri) ?: "replaces.yaml"
+                    val res = runCatching {
+                        app.contentResolver.openInputStream(uri)?.use { stream ->
+                            app.soundAndRuleRepository.importReadingRulesZipOrYaml(fileName, stream)
+                        } ?: error("无法打开文件")
+                    }
+                    res.onSuccess { summaries.add(it.message) }
+                        .onFailure { errors.add("$fileName: ${errMsg(it)}") }
+                }
+            }
+            if (summaries.isNotEmpty()) {
+                updateSettings { it.copy(enableReadingRules = true) }
+            }
+            app.chapterAudioPreloader.invalidateCache()
+            _importingRules.value = false
+            val finalMsg = buildString {
+                if (summaries.isNotEmpty()) append(summaries.joinToString("；"))
+                if (errors.isNotEmpty()) {
+                    if (isNotEmpty()) append(" | 失败：")
+                    append(errors.joinToString("；"))
+                }
+            }.ifBlank { "未导入任何朗读规则" }
+            postNotice(finalMsg, showToast = true)
+        }
+    }
+
+    /** 一键将旧版误归类到音效触发规则里的非音效文本替换规则迁回多音词规则列表 */
+    fun migrateMisplacedReadingRulesFromSoundTriggers() {
+        viewModelScope.launch {
+            _importingRules.value = true
+            val (moved, shouldDisableSfx) = app.soundAndRuleRepository.migrateMisplacedSoundTriggerRulesToPolyphone()
+            if (moved > 0) {
+                updateSettings {
+                    it.copy(
+                        enableReadingRules = true,
+                        enableSoundEffects = if (shouldDisableSfx) false else it.enableSoundEffects
+                    )
+                }
+            }
+            app.chapterAudioPreloader.invalidateCache()
+            _importingRules.value = false
+            if (moved > 0) {
+                val extra = if (shouldDisableSfx) "（已同步关闭误开启的音效开关）" else ""
+                postNotice("已将 $moved 条规则迁回「多音词」列表，现在可自由开关与删除$extra", showToast = true)
+            } else {
+                postNotice("未检测到可迁移的误归类规则", showToast = true)
+            }
+        }
+    }
+
+    /** 一键清空旧版误归类到音效触发规则里的非音效文本替换规则 */
+    fun clearMisplacedSoundTriggerRules() {
+        viewModelScope.launch {
+            _importingRules.value = true
+            val (removed, shouldDisableSfx) = app.soundAndRuleRepository.clearMisplacedSoundTriggerRules()
+            if (shouldDisableSfx) {
+                updateSettings { it.copy(enableSoundEffects = false) }
+            }
+            app.chapterAudioPreloader.invalidateCache()
+            _importingRules.value = false
+            if (removed > 0) {
+                postNotice("已清理 $removed 条误归类的文本替换规则", showToast = true)
+            } else {
+                postNotice("未检测到误归类规则", showToast = true)
+            }
+        }
+    }
+
+    fun setReadingRulesEnabled(enabled: Boolean) {
+        updateSettings { it.copy(enableReadingRules = enabled) }
+        app.chapterAudioPreloader.invalidateCache()
+    }
+
+    fun setAllowLatinPinyinRules(enabled: Boolean) {
+        updateSettings { it.copy(allowLatinPinyinRules = enabled) }
+        app.chapterAudioPreloader.invalidateCache()
+    }
+
+    /** 热更新端侧大模型实时与离线/后台推理超时（毫秒），不重载已驻留内存的模型 */
+    fun updateLocalLlmTimeouts(realtimeMs: Long, offlineMs: Long) {
+        val clampedRealtime = realtimeMs.coerceIn(
+            com.multitts.assigner.proxy.inference.LocalLlamaServerBackend.MIN_REALTIME_TIMEOUT_MS,
+            com.multitts.assigner.proxy.inference.LocalLlamaServerBackend.MAX_REALTIME_TIMEOUT_MS
+        )
+        val clampedOffline = offlineMs.coerceIn(
+            com.multitts.assigner.proxy.inference.LocalLlamaServerBackend.MIN_OFFLINE_TIMEOUT_MS,
+            com.multitts.assigner.proxy.inference.LocalLlamaServerBackend.MAX_OFFLINE_TIMEOUT_MS
+        )
+        updateSettings {
+            it.copy(
+                localLlmTimeoutMs = clampedRealtime,
+                localLlmOfflineTimeoutMs = clampedOffline
+            )
+        }
+        app.modelLifecycleManager.updateLocalLlmTimeouts(clampedRealtime, clampedOffline)
+    }
+
     /** 批量导入 MultiTTS 音效引擎 / 音效角色 / 音效替换 / 日期时间 / 多音词 配置包 (.zip / .yaml) */
     fun importSoundOrRuleUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -1749,6 +1909,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             _importingRules.value = true
             app.soundAndRuleRepository.clearAllReadingRules()
             updateSettings { it.copy(enableReadingRules = false) }
+            app.chapterAudioPreloader.invalidateCache()
             _importingRules.value = false
             postNotice("已清空全部朗读修正与多音词规则", showToast = true)
         }

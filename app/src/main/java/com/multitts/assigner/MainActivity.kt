@@ -434,6 +434,7 @@ class MainActivity : ComponentActivity() {
                                 onlineVoiceIds = onlineVoiceIds,
                                 auditioningVoiceId = auditioningVoiceId,
                                 excludeAllNarrators = settings.excludeAllNarrators,
+                                voiceDisplayOptions = settings.voiceDisplayOptions,
                                 voiceSourceScope = settings.defaultVoiceSourceScope,
                                 isActiveListening = (activeBook.id == activeBookId),
                                 onSetActiveBook = { proxyViewModel.setActiveListeningBook(activeBook.id) },
@@ -676,6 +677,8 @@ class MainActivity : ComponentActivity() {
                                         unreadableLocalBookIds = unreadableLocalBookIds,
                                         layoutMode = settings.bookshelfLayoutMode,
                                         onToggleLayoutMode = { viewModel.toggleBookshelfLayoutMode() },
+                                        selectedSubTab = settings.lastBooksSubTab,
+                                        onSelectSubTab = { tab -> viewModel.setBooksSubTab(tab) },
                                         legadoState = legadoState,
                                         appSettings = settings,
                                         onRefreshLegado = { viewModel.refreshLegadoBookshelf() },
@@ -699,6 +702,22 @@ class MainActivity : ComponentActivity() {
                                         onlineVoiceIds = onlineVoiceIds,
                                         excludeAllNarrators = settings.excludeAllNarrators,
                                         tierCutoffs = settings.tierCutoffs,
+                                        voiceDisplayOptions = settings.voiceDisplayOptions,
+                                        onToggleShowVoiceSymbols = { show ->
+                                            viewModel.setShowVoiceDecorativeSymbols(show)
+                                        },
+                                        onToggleShowVoiceSource = { show ->
+                                            viewModel.setShowVoiceSource(show)
+                                        },
+                                        onUpdatePoolConfig = { pool, customLabel, autoEnabled ->
+                                            viewModel.updateVoicePoolConfig(pool, customLabel, autoEnabled)
+                                        },
+                                        onResetAllPoolConfigs = {
+                                            viewModel.resetAllVoicePoolConfigs()
+                                        },
+                                        onUpdateVoiceCustomName = { id, customName ->
+                                            viewModel.updateVoiceCustomName(id, customName)
+                                        },
                                         auditioningVoiceId = auditioningVoiceId,
                                         failedAuditionPrompt = failedAuditionPrompt,
                                         onDismissFailedAuditionPrompt = { proxyViewModel.dismissFailedAuditionPrompt() },

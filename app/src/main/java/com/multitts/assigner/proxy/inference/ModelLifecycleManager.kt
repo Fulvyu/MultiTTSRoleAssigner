@@ -70,6 +70,7 @@ class ModelLifecycleManager(
     private var onnxAttributor: OnnxDialogueAttributor? = null
     private var localLlm: LocalLlmBackend? = null
     private var currentLlmKey: String = ""
+    private var currentCustomFactory: ((ProxySettings) -> LocalLlmBackend)? = null
     @Volatile
     private var lastActivityMs: Long = System.currentTimeMillis()
     @Volatile
@@ -381,8 +382,12 @@ class ModelLifecycleManager(
             }
         }
         val factory = customLlmFactory
-        val key = "${settings.localLlmEndpoint}|${settings.ggufModelPath}|${settings.localLlmTimeoutMs}"
-        if (localLlm != null && currentLlmKey == key) {
+        val key = "${settings.localLlmEndpoint}|${settings.ggufModelPath}"
+        if (localLlm != null && currentLlmKey == key && currentCustomFactory === factory) {
+            localLlm!!.updateTimeouts(
+                realtimeTimeoutMs = settings.localLlmTimeoutMs,
+                offlineTimeoutMs = settings.localLlmOfflineTimeoutMs
+            )
             ensureWatchdogRunning()
             publishStatus()
             return localLlm
@@ -395,13 +400,21 @@ class ModelLifecycleManager(
                 endpointBaseUrl = settings.localLlmEndpoint,
                 ggufModelPath = settings.ggufModelPath,
                 timeoutMs = settings.localLlmTimeoutMs,
+                offlineTimeoutMs = settings.localLlmOfflineTimeoutMs,
                 onActivityPulse = { touchActivity() }
             )
         }
         currentLlmKey = key
+        currentCustomFactory = factory
         ensureWatchdogRunning()
         publishStatus()
         return localLlm
+    }
+
+    /** 热更新已驻留内存的端侧大模型超时配置（0 重载，立即生效） */
+    @Synchronized
+    fun updateLocalLlmTimeouts(realtimeTimeoutMs: Long, offlineTimeoutMs: Long) {
+        localLlm?.updateTimeouts(realtimeTimeoutMs, offlineTimeoutMs)
     }
 
     @Synchronized
@@ -425,6 +438,7 @@ class ModelLifecycleManager(
         runCatching { localLlm?.release() }
         localLlm = null
         currentLlmKey = ""
+        currentCustomFactory = null
         stopWatchdogIfIdle()
         val afterMb = readNativeAllocatedMbSafe()
         val freed = (beforeMb - afterMb).coerceAtLeast(0)

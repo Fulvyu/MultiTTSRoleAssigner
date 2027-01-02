@@ -118,7 +118,14 @@ object VoiceTierResolver {
 
     val entityComparator: Comparator<VoiceProfileEntity> = compareBy<VoiceProfileEntity> { resolveEntityTier(it).ordinal }
         .thenByDescending { it.isPinned }
-        .thenBy { com.multitts.assigner.data.model.VoiceProfile.cleanShortName(it.displayName, it.speakerCode) }
+        .thenBy {
+            com.multitts.assigner.data.model.VoiceProfile.formatDisplayTitle(
+                rawDisplayName = it.displayName,
+                speakerCode = it.speakerCode,
+                customName = it.customName,
+                showSymbols = false
+            )
+        }
         .thenBy { it.id }
 
     /**

@@ -2489,6 +2489,13 @@ class AppRepository(
         db.voiceDao().updateVoiceGrouping(voiceId, pool.name, gender.name, isNarrator)
     }
 
+    suspend fun updateVoiceCustomName(
+        voiceId: String,
+        customName: String
+    ) = withContext(Dispatchers.IO) {
+        db.voiceDao().updateVoiceCustomName(voiceId, customName.trim().take(40))
+    }
+
     suspend fun updateVoiceAudioParams(
         voiceId: String,
         speed: Float,
@@ -2641,7 +2648,12 @@ class AppRepository(
             val all = db.voiceDao().getAll()
             val target = all.firstOrNull { it.id == voiceId }
                 ?: throw IllegalArgumentException("未找到该音色")
-            val shortName = VoiceProfile.cleanShortName(target.displayName, target.speakerCode)
+            val shortName = VoiceProfile.formatDisplayTitle(
+                rawDisplayName = target.displayName,
+                speakerCode = target.speakerCode,
+                customName = target.customName,
+                showSymbols = settingsStore.settings.value.showVoiceDecorativeSymbols
+            )
             var sourceNote = ""
             if (alsoDeleteSourceFile) {
                 val shizukuStatus = com.multitts.assigner.engine.ShizukuMultiTtsBridge.inspectStatus(context)
@@ -2900,6 +2912,7 @@ class AppRepository(
             VoiceProfileEntity.fromProfile(
                 profile = profile,
                 pref = old?.toPreference(),
+                existing = old,
                 isMissingInMultiTtsOverride = false
             )
         }
@@ -2981,7 +2994,8 @@ class AppRepository(
             recycleSafeGapChars = settings.recycleSafeGapChars,
             bookTotalChars = totalCharsOverride ?: book?.totalChars ?: 0L,
             tierCutoffs = settings.tierCutoffs,
-            voiceSourceScope = voiceSourceScopeOverride ?: settings.defaultVoiceSourceScope
+            voiceSourceScope = voiceSourceScopeOverride ?: settings.defaultVoiceSourceScope,
+            excludedAutoAssignPools = settings.voiceDisplayOptions.excludedAutoAssignPools
         )
     }
 

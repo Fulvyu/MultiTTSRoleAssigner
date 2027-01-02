@@ -584,14 +584,10 @@ class SoundAndRuleEngine(
             fallbackB2Map.getOrPut(prefix2) { ArrayList() }.add(idx)
         }
 
-        // 4. 时间/日期/金额规则（默认启用“主规则-推荐启用”与“忽略不可见字符”）
+        // 4. 时间/日期/金额规则（严格遵循每条规则的实际 activate 开关，确保用户可关闭）
         val compiledDt = ArrayList<CompiledReplaceRule>()
         for (item in datetimeRules) {
-            if (isCommentOrHeaderRule(item.source, item.target)) continue
-            val defaultActive = item.activate ||
-                item.group.contains("主规则") ||
-                item.name.contains("忽略不可见字符")
-            if (!defaultActive) continue
+            if (!item.activate || isCommentOrHeaderRule(item.source, item.target)) continue
             compileReplaceRule(compiledDt.size, item)?.let { compiledDt.add(it) }
         }
 

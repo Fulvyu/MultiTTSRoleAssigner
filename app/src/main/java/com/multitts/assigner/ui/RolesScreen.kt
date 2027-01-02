@@ -109,6 +109,7 @@ import com.multitts.assigner.data.model.Gender
 import com.multitts.assigner.data.model.RoleItem
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.TierCutoffs
+import com.multitts.assigner.data.model.VoiceDisplayOptions
 import com.multitts.assigner.data.model.VoicePool
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
@@ -154,6 +155,7 @@ fun RolesScreen(
     onlineVoiceIds: Set<String> = emptySet(),
     auditioningVoiceId: String? = null,
     excludeAllNarrators: Boolean,
+    voiceDisplayOptions: VoiceDisplayOptions = VoiceDisplayOptions(),
     voiceSourceScope: VoiceSourceScope = VoiceSourceScope.ALL,
     isActiveListening: Boolean = false,
     onSetActiveBook: () -> Unit = {},
@@ -257,7 +259,7 @@ fun RolesScreen(
     }
     val currentSort = runCatching { SortMetric.valueOf(book.sortMetric) }.getOrDefault(SortMetric.DIALOGUE_COUNT)
 
-    val filteredRoles = remember(roles, filterTab, searchQuery, currentSort) {
+    val filteredRoles = remember(roles, filterTab, searchQuery, currentSort, voiceById, voiceDisplayOptions) {
         roles.filter { r ->
             val matchTab = when (filterTab) {
                 RoleFilterTab.ALL -> !r.isHidden
@@ -266,10 +268,22 @@ fun RolesScreen(
                 RoleFilterTab.UNKNOWN -> !r.isHidden && r.gender == Gender.UNKNOWN
                 RoleFilterTab.HIDDEN -> r.isHidden
             }
+            val liveVoice = r.speakerId?.let { voiceById[it] }
+            val liveVoiceLabel = liveVoice?.let {
+                VoiceProfile.formatSingleLineLabel(
+                    rawDisplayName = it.displayName,
+                    speakerCode = it.speakerCode,
+                    customName = it.customName,
+                    engineName = it.engineName,
+                    options = voiceDisplayOptions
+                )
+            }
             val matchQuery = searchQuery.isBlank() ||
                 r.name.contains(searchQuery, ignoreCase = true) ||
                 r.aliases.any { it.contains(searchQuery, ignoreCase = true) } ||
-                (r.speakerName?.contains(searchQuery, ignoreCase = true) == true)
+                (r.speakerName?.contains(searchQuery, ignoreCase = true) == true) ||
+                (liveVoice?.customName?.contains(searchQuery, ignoreCase = true) == true) ||
+                (liveVoiceLabel?.contains(searchQuery, ignoreCase = true) == true)
             matchTab && matchQuery
         }.sortedWith(
             compareByDescending<RoleItem> {
@@ -779,6 +793,7 @@ fun RolesScreen(
                         rank = idx + 1,
                         role = role,
                         voiceEntity = voiceEntity,
+                        voiceDisplayOptions = voiceDisplayOptions,
                         dynamicTier = dynTier,
                         bookTotalChars = book.totalChars,
                         isIntervalReused = isReused,
@@ -1373,7 +1388,16 @@ fun RolesScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = manualVoice?.let { "指定音色：${it.speakerName}" } ?: "或点此手动指定专属音色（可选）",
+                                    text = manualVoice?.let {
+                                        val label = VoiceProfile.formatSingleLineLabel(
+                                            rawDisplayName = it.displayName,
+                                            speakerCode = it.speakerCode,
+                                            customName = it.customName,
+                                            engineName = it.engineName,
+                                            options = voiceDisplayOptions
+                                        )
+                                        "指定音色：$label"
+                                    } ?: "或点此手动指定专属音色（可选）",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (manualVoice != null) palette.accent else palette.textSecondary,
                                     fontWeight = if (manualVoice != null) FontWeight.SemiBold else FontWeight.Normal,
@@ -1470,6 +1494,7 @@ fun RolesScreen(
                 selectedVoiceId = manualVoice?.id,
                 speakerUsageCounts = speakerUsageCounts,
                 auditioningVoiceId = auditioningVoiceId,
+                displayOptions = voiceDisplayOptions,
                 onAuditionVoice = onAuditionVoice,
                 onStopAudition = onStopAudition,
                 onReassignRole = null,
@@ -1604,6 +1629,7 @@ fun RolesScreen(
             selectedVoiceId = latestTarget.speakerId,
             speakerUsageCounts = speakerUsageCounts,
             auditioningVoiceId = auditioningVoiceId,
+            displayOptions = voiceDisplayOptions,
             onAuditionVoice = onAuditionVoice,
             onStopAudition = onStopAudition,
             onReassignRole = {
@@ -2275,6 +2301,7 @@ private fun BentoRoleCard(
     rank: Int,
     role: RoleItem,
     voiceEntity: VoiceProfileEntity?,
+    voiceDisplayOptions: VoiceDisplayOptions = VoiceDisplayOptions(),
     dynamicTier: VoiceTier?,
     bookTotalChars: Long,
     isIntervalReused: Boolean,
@@ -2399,8 +2426,23 @@ private fun BentoRoleCard(
                         }
                         Spacer(modifier = Modifier.width(6.dp))
                     }
+                    val displayedVoiceLabel = when {
+                        voiceEntity != null -> VoiceProfile.formatSingleLineLabel(
+                            rawDisplayName = voiceEntity.displayName,
+                            speakerCode = voiceEntity.speakerCode,
+                            customName = voiceEntity.customName,
+                            engineName = voiceEntity.engineName,
+                            options = voiceDisplayOptions
+                        )
+                        !role.speakerName.isNullOrBlank() -> VoiceProfile.formatFallbackSpeakerLabel(
+                            storedSpeakerName = role.speakerName,
+                            speakerIdFallback = role.speakerId.orEmpty(),
+                            options = voiceDisplayOptions
+                        )
+                        else -> "未分配（低于阈值）"
+                    }
                     Text(
-                        text = role.speakerName ?: "未分配（低于阈值）",
+                        text = displayedVoiceLabel,
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textPrimary,
                         maxLines = 1,

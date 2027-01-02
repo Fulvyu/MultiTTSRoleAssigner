@@ -22,6 +22,7 @@ import com.multitts.assigner.data.model.ScanMode
 import com.multitts.assigner.data.model.ScanProgress
 import com.multitts.assigner.data.model.SortMetric
 import com.multitts.assigner.data.model.VoicePool
+import com.multitts.assigner.data.model.VoicePoolCustomConfig
 import com.multitts.assigner.data.model.VoiceProfile
 import com.multitts.assigner.data.model.VoiceSourceScope
 import com.multitts.assigner.data.model.VoiceTier
@@ -223,12 +224,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBookshelfLayoutMode() {
-        val next = if (settings.value.bookshelfLayoutMode == BookshelfLayoutMode.GRID) {
-            BookshelfLayoutMode.LIST
-        } else {
-            BookshelfLayoutMode.GRID
+        settingsStore.update { cur ->
+            val next = if (cur.bookshelfLayoutMode == BookshelfLayoutMode.GRID) {
+                BookshelfLayoutMode.LIST
+            } else {
+                BookshelfLayoutMode.GRID
+            }
+            cur.copy(bookshelfLayoutMode = next)
         }
-        settingsStore.update { it.copy(bookshelfLayoutMode = next) }
+    }
+
+    fun setBooksSubTab(tab: Int) {
+        settingsStore.update { it.copy(lastBooksSubTab = tab.coerceIn(0, 1)) }
     }
 
     fun updateBookMetadata(bookId: Long, title: String, author: String) {
@@ -281,7 +288,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     db = app.database,
                     onlineStore = app.onlineEngineConfigStore,
                     proxySettingsStore = app.proxySettingsStore,
-                    adFilterRepository = app.adFilterRepository
+                    adFilterRepository = app.adFilterRepository,
+                    settingsStore = app.settingsStore,
+                    soundAndRuleRepository = app.soundAndRuleRepository
                 )
             }.onSuccess { rawJson ->
                 onReady(AppBackupManager.suggestedFileName(), rawJson)
@@ -312,10 +321,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onlineStore = app.onlineEngineConfigStore,
                     proxySettingsStore = app.proxySettingsStore,
                     rawJson = rawJson,
-                    adFilterRepository = app.adFilterRepository
+                    adFilterRepository = app.adFilterRepository,
+                    settingsStore = app.settingsStore,
+                    soundAndRuleRepository = app.soundAndRuleRepository
                 )
             }
             importRes.onSuccess { summary ->
+                val curProxy = app.proxySettingsStore.currentSettings()
+                app.modelLifecycleManager.updateLocalLlmTimeouts(
+                    realtimeTimeoutMs = curProxy.localLlmTimeoutMs,
+                    offlineTimeoutMs = curProxy.localLlmOfflineTimeoutMs
+                )
                 app.correctionLearningEngine.reloadFromDb()
                 app.proxyBridgeSync.syncAllBooksToRegistry()
                 app.chapterAudioPreloader.invalidateCache()
@@ -743,10 +759,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.reassignSingleRole(roleId, voiceSourceScope)
                 .onSuccess { outcome ->
                     val v = outcome.voice
+                    val opts = settingsStore.settings.value.voiceDisplayOptions
                     if (v != null && outcome.changed) {
-                        _toastEvent.tryEmit("已为「${outcome.roleName}」重分音色：${v.shortName}（${v.tier.badge}）")
+                        val label = VoiceProfile.formatSingleLineLabel(
+                            rawDisplayName = v.displayName,
+                            speakerCode = v.speakerCode,
+                            customName = v.customName,
+                            engineName = v.engineName,
+                            options = opts
+                        )
+                        _toastEvent.tryEmit("已为「${outcome.roleName}」重分音色：$label（${v.tier.badge}）")
                     } else if (v != null) {
-                        _toastEvent.tryEmit("「${outcome.roleName}」当前池无其他可替换音色，保持：${v.shortName}")
+                        val label = VoiceProfile.formatSingleLineLabel(
+                            rawDisplayName = v.displayName,
+                            speakerCode = v.speakerCode,
+                            customName = v.customName,
+                            engineName = v.engineName,
+                            options = opts
+                        )
+                        _toastEvent.tryEmit("「${outcome.roleName}」当前池无其他可替换音色，保持：$label")
                     }
                 }
                 .onFailure { err ->
@@ -1179,8 +1210,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             repo.updateVoiceGrouping(voiceId, pool, gender, isNarrator)
-            _toastEvent.tryEmit("已将「$displayName」移至 ${pool.label}（刷新目录时保持此分组）")
+            val poolLabel = settingsStore.settings.value.voiceDisplayOptions.labelFor(pool)
+            _toastEvent.tryEmit("已将「$displayName」移至 $poolLabel（刷新目录时保持此分组）")
         }
+    }
+
+    fun updateVoiceCustomName(voiceId: String, customName: String) {
+        viewModelScope.launch {
+            val cleaned = customName.trim().take(40)
+            repo.updateVoiceCustomName(voiceId, cleaned)
+            if (cleaned.isEmpty()) {
+                _toastEvent.tryEmit("已恢复该音色默认名称")
+            } else {
+                _toastEvent.tryEmit("已将音色名称修改为「$cleaned」")
+            }
+        }
+    }
+
+    fun setShowVoiceDecorativeSymbols(show: Boolean) {
+        settingsStore.update { it.copy(showVoiceDecorativeSymbols = show) }
+    }
+
+    fun setShowVoiceSource(show: Boolean) {
+        settingsStore.update { it.copy(showVoiceSource = show) }
+    }
+
+    fun updateVoicePoolConfig(pool: VoicePool, customLabel: String, autoAssignEnabled: Boolean) {
+        val cleanLabel = customLabel.trim().take(24)
+        settingsStore.update { cur ->
+            val nextMap = cur.voicePoolConfigs.toMutableMap()
+            val normalizedLabel = if (cleanLabel == pool.label) "" else cleanLabel
+            if (normalizedLabel.isEmpty() && autoAssignEnabled) {
+                nextMap.remove(pool)
+            } else {
+                nextMap[pool] = VoicePoolCustomConfig(
+                    customLabel = normalizedLabel,
+                    autoAssignEnabled = autoAssignEnabled
+                )
+            }
+            cur.copy(voicePoolConfigs = nextMap)
+        }
+        val finalLabel = cleanLabel.ifEmpty { pool.label }
+        val modeNote = if (autoAssignEnabled) "参与自动配音" else "仅手动选用"
+        _toastEvent.tryEmit("已更新分类「$finalLabel」（$modeNote）")
+    }
+
+    fun resetAllVoicePoolConfigs() {
+        settingsStore.update { it.copy(voicePoolConfigs = emptyMap()) }
+        _toastEvent.tryEmit("已恢复全部 8 个音色分类的默认名称与自动配音设置")
     }
 
     fun updateVoiceAudioParams(

@@ -133,6 +133,8 @@ class ProxyBridgeSync(
                 val flaggedProfiles = repository.onlineEngineConfigStore.applyOnlineFlags(rawSpeakers)
                 val allSpeakers = flaggedProfiles.map { it.toVoiceSpeaker() }
                 val profileById = flaggedProfiles.associateBy { it.id }
+                val excludedPoolNames = appSettings.voiceDisplayOptions.excludedAutoAssignPools
+                    .mapTo(HashSet()) { it.name }
                 val selectableIds = voiceEntities.filter { v ->
                     val isOnline = profileById[v.id]?.isOnline == true
                     val scopeAllowed = when (appSettings.defaultVoiceSourceScope) {
@@ -143,6 +145,7 @@ class ProxyBridgeSync(
                     scopeAllowed &&
                         !v.isMissingInMultiTts &&
                         v.engineCode in enabledEngineCodes &&
+                        v.pool !in excludedPoolNames &&
                         v.isEnabled &&
                         !v.isBlacklisted &&
                         !v.isPendingReview &&
@@ -216,7 +219,8 @@ class ProxyBridgeSync(
                 recycleSafeGapChars = appSettings.recycleSafeGapChars,
                 bookTotalChars = book.totalChars,
                 tierCutoffs = appSettings.tierCutoffs,
-                voiceSourceScope = appSettings.defaultVoiceSourceScope
+                voiceSourceScope = appSettings.defaultVoiceSourceScope,
+                excludedAutoAssignPools = appSettings.voiceDisplayOptions.excludedAutoAssignPools
             )
             val assignedSorted = visibleRoles
                 .filter { !it.speakerId.isNullOrBlank() }

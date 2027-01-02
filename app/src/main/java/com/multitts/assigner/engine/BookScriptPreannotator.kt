@@ -605,7 +605,7 @@ class BookScriptPreannotator(
                     contextAfter = ctxAfter,
                     allowBlockForLock = true,
                     lowPriority = true,
-                    timeoutMs = 15_000L
+                    timeoutMs = settings.localLlmOfflineTimeoutMs.coerceIn(5_000L, 600_000L)
                 )
             }.getOrNull()
             if (verdict != null) {

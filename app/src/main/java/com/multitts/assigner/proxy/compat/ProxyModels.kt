@@ -54,7 +54,8 @@ data class VoiceSpeaker(
     val engineParam: String = "",
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
-    val volume: Float = 1.0f
+    val volume: Float = 1.0f,
+    val customName: String = ""
 ) {
     /** 提取原版 MultiTTS 常用转发标识或 speakerCode */
     fun effectiveVoiceKey(): String = speakerCode.ifBlank { id }
@@ -79,7 +80,8 @@ data class VoiceSpeaker(
         engineParam = engineParam,
         speed = speed,
         pitch = pitch,
-        volume = volume
+        volume = volume,
+        customName = customName
     )
 }
 
@@ -103,7 +105,8 @@ fun VoiceProfile.toVoiceSpeaker(): VoiceSpeaker = VoiceSpeaker(
     engineParam = engineParam,
     speed = speed,
     pitch = pitch,
-    volume = volume
+    volume = volume,
+    customName = customName
 )
 
 /** MultiTTS 角色条目（兼容原版 roles.yaml 与智能状态机扩展属性） */
@@ -316,7 +319,10 @@ data class ProxySettings(
     val downstreamPort: Int = 8774,
     val downstreamPathTemplate: String = "/forward?text={{text}}&speed={{speed}}&voice={{voice}}",
     val localLlmEndpoint: String = "http://127.0.0.1:8080",
+    /** 实时听书端侧大模型推理超时（毫秒，0.3s ~ 120s，默认 1000ms） */
     val localLlmTimeoutMs: Long = 1000L,
+    /** 离线与后台任务端侧大模型单次推理超时（毫秒，5s ~ 600s，默认 30000ms，覆盖预读/预标注/人物复核/实测） */
+    val localLlmOfflineTimeoutMs: Long = 30_000L,
     val ggufModelPath: String = "",
     val ggufModelName: String = "",
     val ggufModelSizeMb: Long = 0L,

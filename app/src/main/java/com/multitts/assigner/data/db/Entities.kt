@@ -154,7 +154,8 @@ data class VoiceProfileEntity(
     val speed: Float = 1.0f,
     val pitch: Float = 1.0f,
     val volume: Float = 1.0f,
-    val isMissingInMultiTts: Boolean = false
+    val isMissingInMultiTts: Boolean = false,
+    val customName: String = ""
 ) {
     fun toProfile(): VoiceProfile = VoiceProfile(
         id = id,
@@ -174,7 +175,8 @@ data class VoiceProfileEntity(
         isCustomImported = isCustomImported,
         speed = speed,
         pitch = pitch,
-        volume = volume
+        volume = volume,
+        customName = customName
     )
 
     fun toPreference(): VoicePreference = VoicePreference(
@@ -234,7 +236,8 @@ data class VoiceProfileEntity(
                 speed = existing?.speed ?: profile.speed,
                 pitch = existing?.pitch ?: profile.pitch,
                 volume = existing?.volume ?: profile.volume,
-                isMissingInMultiTts = isMissingInMultiTtsOverride ?: pref?.isMissingInMultiTts ?: existing?.isMissingInMultiTts ?: false
+                isMissingInMultiTts = isMissingInMultiTtsOverride ?: pref?.isMissingInMultiTts ?: existing?.isMissingInMultiTts ?: false,
+                customName = existing?.customName?.trim()?.takeIf { it.isNotEmpty() } ?: profile.customName.trim()
             )
         }
     }
